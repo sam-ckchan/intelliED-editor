@@ -87,6 +87,11 @@ def main():
             ("Git open (once)", ("keys", "cmd-9")),
             ("Git branches tree", ("click", "--text", "Local")),
             ("Git close (once)", ("keys", "cmd-9")),
+            # In the Commit tool window: switch to the Shelf tab and back.
+            ("Commit open (once)", ("click", "--text", "Commit")),
+            ("Shelf tab (once)", ("click", "--id", "shelf-tab")),
+            ("Commit tab (once)", ("click", "--id", "commit-tab")),
+            ("Commit close (once)", ("click", "--text", "Commit")),
             ("Terminal mode key", ("keys", "alt-shift-f12")),
             ("zoom", ("action", "workspace::ToggleZoom")),
             ("tool window names", ("action", "workspace::ToggleToolWindowNames")),

@@ -11,13 +11,15 @@ pub enum GitPanelSortBy {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum GitPanelGroupBy {
     None,
+    /// IntelliJ's changelists, with untracked files under "Unversioned Files".
     #[default]
+    Changelist,
     Status,
     Staging,
 }
 
 /// How the git panel and the project diff list changed files. Session-wide and
-/// not persisted: every window starts with the tree view grouped by status.
+/// not persisted: every window starts with the tree view grouped by changelist.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GitPanelViewOptions {
     pub sort_by: GitPanelSortBy,
@@ -27,7 +29,7 @@ pub struct GitPanelViewOptions {
 
 impl Default for GitPanelViewOptions {
     fn default() -> Self {
-        Self { sort_by: GitPanelSortBy::Path, group_by: GitPanelGroupBy::Status, tree_view: true }
+        Self { sort_by: GitPanelSortBy::Path, group_by: GitPanelGroupBy::Changelist, tree_view: true }
     }
 }
 
@@ -57,10 +59,14 @@ mod tests {
     use super::GitPanelViewOptions;
 
     #[test]
-    fn test_default_is_tree_grouped_by_status() {
+    fn test_default_is_tree_grouped_by_changelist() {
         assert_eq!(
             GitPanelViewOptions::default(),
-            GitPanelViewOptions { sort_by: GitPanelSortBy::Path, group_by: GitPanelGroupBy::Status, tree_view: true }
+            GitPanelViewOptions {
+                sort_by: GitPanelSortBy::Path,
+                group_by: GitPanelGroupBy::Changelist,
+                tree_view: true
+            }
         );
     }
 }

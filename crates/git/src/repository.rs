@@ -858,6 +858,24 @@ pub trait GitRepository: Send + Sync {
 
     fn stash_staged(&self, message: Option<String>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
 
+    /// A binary-safe patch of `tracked` paths' changes against HEAD (staged and
+    /// unstaged together) followed by `untracked` files as new files.
+    fn create_patch(
+        &self,
+        tracked: Vec<RepoPath>,
+        untracked: Vec<RepoPath>,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>>;
+
+    /// Applies the patch file at `patch` to the working tree (not the index), or
+    /// reverts it with `reverse`. All or nothing: a hunk that doesn't apply changes nothing.
+    fn apply_patch(
+        &self,
+        patch: PathBuf,
+        reverse: bool,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
     fn stash_pop(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
 
     fn stash_apply(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
@@ -2210,6 +2228,74 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn create_patch(
+        &self,
+        tracked: Vec<RepoPath>,
+        untracked: Vec<RepoPath>,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let mut patch = String::new();
+                if !tracked.is_empty() {
+                    let output = git
+                        .build_command(&patch_diff_args(false))
+                        .envs(env.iter())
+                        .args(tracked.iter().map(|p| p.as_unix_str()))
+                        .output()
+                        .await?;
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "Failed to create patch:\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    patch.push_str(&String::from_utf8(output.stdout)?);
+                }
+                for path in &untracked {
+                    let output = git
+                        .build_command(&patch_diff_args(true))
+                        .envs(env.iter())
+                        .args(["/dev/null", path.as_unix_str()])
+                        .output()
+                        .await?;
+                    // `--no-index` exits with 1 when the files differ, which they always do here.
+                    anyhow::ensure!(
+                        output.status.code() == Some(1),
+                        "Failed to create patch for {}:\n{}",
+                        path.as_unix_str(),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    patch.push_str(&String::from_utf8(output.stdout)?);
+                }
+                Ok(patch)
+            })
+            .boxed()
+    }
+
+    fn apply_patch(
+        &self,
+        patch: PathBuf,
+        reverse: bool,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let output =
+                    git.build_command(&apply_patch_args(reverse)).envs(env.iter()).arg(&patch).output().await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to apply patch:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(())
+            })
+            .boxed()
+    }
+
     fn stash_drop(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         self.executor
@@ -2891,6 +2977,42 @@ fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
     args
 }
 
+/// `git diff` arguments for a patch `git apply` can always read back, whatever
+/// the user's diff config (prefixes, colour, external tools, textconv, renames).
+/// `no_index` diffs an untracked file against `/dev/null`; both are followed by paths.
+fn patch_diff_args(no_index: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if no_index {
+        args.extend(["--no-index", "--"]);
+    } else {
+        args.extend(["HEAD", "--"]);
+    }
+    args
+}
+
+/// `git apply` arguments, followed by the patch file. Text before the first
+/// `diff --git` line (a shelf's header) is skipped by git.
+fn apply_patch_args(reverse: bool) -> Vec<&'static str> {
+    let mut args = vec!["apply", "--binary", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    args
+}
+
 pub(crate) struct GitBinary {
     git_binary_path: PathBuf,
     working_directory: PathBuf,
@@ -3174,6 +3296,70 @@ mod tests {
         assert_eq!(RebaseAction::Abort.flag(), "--abort");
         assert_eq!(RebaseAction::Continue.name(), "rebase continue");
         assert_eq!(RebaseAction::Abort.name(), "rebase abort");
+    }
+
+    /// Runs git in `dir` with `args` and returns its output, as `GitBinary` would.
+    #[allow(clippy::disallowed_methods)]
+    fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "diff.noprefix=true", "-c", "color.ui=always"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_patch_args_round_trip_shelf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("modified.txt"), "a\n").unwrap();
+        std::fs::write(root.join("deleted.txt"), "d\n").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 1, 2, 255]).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "init"]);
+
+        std::fs::write(root.join("modified.txt"), "a\nb\n").unwrap();
+        git(root, &["add", "modified.txt"]);
+        std::fs::write(root.join("modified.txt"), "a\nb\nc\n").unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("image.bin"), [9u8, 0, 8]).unwrap();
+        std::fs::write(root.join("staged new.txt"), "s\n").unwrap();
+        git(root, &["add", "staged new.txt"]);
+        std::fs::write(root.join("untracked.txt"), "u\n").unwrap();
+
+        let tracked = ["modified.txt", "deleted.txt", "image.bin", "staged new.txt"];
+        let mut patch = String::from("Subject: --- not a diff\n\n");
+        let mut args = super::patch_diff_args(false);
+        args.extend(tracked);
+        let output = git(root, &args);
+        assert!(output.status.success());
+        patch.push_str(&String::from_utf8(output.stdout).unwrap());
+        let mut args = super::patch_diff_args(true);
+        args.extend(["/dev/null", "untracked.txt"]);
+        let output = git(root, &args);
+        assert_eq!(output.status.code(), Some(1));
+        patch.push_str(&String::from_utf8(output.stdout).unwrap());
+        let patch_file = dir.path().join(".git/shelved.patch");
+        std::fs::write(&patch_file, patch).unwrap();
+
+        let mut args = super::apply_patch_args(true);
+        args.push(patch_file.to_str().unwrap());
+        assert!(git(root, &args).status.success());
+        let mut args = vec!["reset", "--quiet", "--"];
+        args.extend(tracked);
+        assert!(git(root, &args).status.success());
+        assert_eq!(git(root, &["status", "--porcelain"]).stdout, b"");
+
+        let mut args = super::apply_patch_args(false);
+        args.push(patch_file.to_str().unwrap());
+        assert!(git(root, &args).status.success());
+        assert_eq!(std::fs::read_to_string(root.join("modified.txt")).unwrap(), "a\nb\nc\n");
+        assert!(!root.join("deleted.txt").exists());
+        assert_eq!(std::fs::read(root.join("image.bin")).unwrap(), [9u8, 0, 8]);
+        assert_eq!(std::fs::read_to_string(root.join("staged new.txt")).unwrap(), "s\n");
+        assert_eq!(std::fs::read_to_string(root.join("untracked.txt")).unwrap(), "u\n");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use gpui::Action;
+use gpui::AnyElement;
 use gpui::AnyView;
 use gpui::App;
 use gpui::AppContext as _;
@@ -98,6 +99,10 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
         None
     }
+    /// Replaces the name in the tool window header, e.g. with the tool window's tabs.
+    fn render_title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
     }
@@ -133,6 +138,7 @@ pub trait PanelHandle: Send + Sync {
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
+    fn render_title(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     /// See `Panel::activation_focus_handle`.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -207,6 +213,10 @@ where
 
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String> {
         self.read(cx).icon_label(window, cx)
+    }
+
+    fn render_title(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.update(cx, |this, cx| this.render_title(window, cx))
     }
 
     fn to_any(&self) -> AnyView {
@@ -804,6 +814,13 @@ impl Render for Dock {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let title = is_tool_window_island(position).then(|| {
+                entry.panel.render_title(window, cx).unwrap_or_else(|| {
+                    Label::new(entry.panel.icon_tooltip(window, cx).unwrap_or_default())
+                        .weight(gpui::FontWeight::MEDIUM)
+                        .into_any_element()
+                })
+            });
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
@@ -880,8 +897,7 @@ impl Render for Dock {
                         .size_full()
                         // A side tool window is an island with a title header; the bottom dock's panes
                         // (the terminal) are islands themselves.
-                        .when(is_tool_window_island(position), |this| {
-                            let title = entry.panel.icon_tooltip(window, cx).unwrap_or_default();
+                        .when_some(title, |this, title| {
                             this.rounded(crate::ISLAND_RADIUS)
                                 .bg(cx.theme().colors().panel_background)
                                 .p(crate::ISLAND_INSET)
@@ -909,7 +925,7 @@ const fn is_tool_window_island(position: DockPosition) -> bool {
 
 /// A tool window's header, as in IntelliJ: its title, and a Hide button at the end.
 fn render_tool_window_header(
-    title: &'static str,
+    title: AnyElement,
     position: DockPosition,
     workspace: WeakEntity<Workspace>,
 ) -> impl IntoElement {
@@ -920,7 +936,7 @@ fn render_tool_window_header(
         .pl_2()
         .pr_1()
         .justify_between()
-        .child(Label::new(title).weight(gpui::FontWeight::MEDIUM))
+        .child(title)
         .child(
             ui::IconButton::new("hide-tool-window", ui::IconName::Dash)
                 .icon_size(IconSize::Small)

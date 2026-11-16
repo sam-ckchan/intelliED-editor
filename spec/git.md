@@ -108,8 +108,9 @@ repository's `$PATH`; if none is found, the repository is not opened.
   - Trade-off: staged changes come back unstaged, and local merge commits are
     linearised.
 
-- The panel shows only changes: no tab bar, no "Changes" title and no History
-  tab. Commit history lives in Git History mode only.
+- The Commit tool window has IntelliJ's two tabs, "Commit" and "Shelf", in
+  its header in place of the title (`Panel::render_title`). There is no
+  History tab: commit history lives in Git History mode only.
 - The commit message editor is a box in the editor colour
   (`editor_background`, slightly rounded), spanning the dock's full width
   (no extra inset). The branch row and commit
@@ -130,12 +131,65 @@ repository's `$PATH`; if none is found, the repository is not opened.
   secondary-click opens the single-file diff. The commit editor starts
   expanded. `git init` falls back to `main` when git has no
   `init.defaultBranch`. Untracked files are not folded in the project diff.
-- View options (tree/list, sort by path/name, group by none/status/staging)
-  are session-wide state shared by every git panel and project diff, not
-  persisted; each launch starts in tree view grouped by status.
+- View options (tree/list, sort by path/name, group by
+  changelist/none/status/staging) are session-wide state shared by every git
+  panel and project diff, not persisted; each launch starts in tree view
+  grouped by changelist.
 - Removing untracked files uses "Delete" wording everywhere (menu items,
   prompts, errors, `git::DeleteUntrackedFiles`), matching the project panel,
   even though files are moved to the system trash. Never say "Trash".
+
+## Changelists
+
+IntelliJ's changelists: named groups of changed files, purely local
+bookkeeping that git never sees.
+
+- Stored per repository (per linked worktree) in
+  `<git dir>/intellied/changelists.json`, not in the project's `.intellied/`,
+  so they never show up as an untracked file. One panel owns them; a second
+  window on the same repository would overwrite the other's edits.
+- There is always at least one changelist ("Changes" at first) and exactly one
+  active, shown in bold. A changed tracked file belongs to the changelist it
+  was moved to, else to the one that was active when it first changed; files
+  are forgotten once they have no changes (committed, reverted, shelved), so
+  they go to the active list when they change again. Statuses that are still
+  empty (before the first scan) never clear the assignments.
+- Grouped by changelist, the list shows Conflicts, then every changelist in
+  order (empty ones too, unless the only one is the default and nothing
+  changed), then "Unversioned Files" (untracked only; a staged new file is in
+  a changelist).
+- Checkboxes stay git staging: a changelist's header checkbox stages or
+  unstages its files, and committing commits what is staged. With nothing
+  staged, "Commit Tracked" still commits every changelist's tracked files.
+- A changelist header's context menu: New Changelist…, Delete Changelist (not
+  the active one; its files move to the active list), Set Active Changelist,
+  Edit Changelist… (rename, `f2`), Shelve Changes…. Names are trimmed,
+  non-empty and unique.
+- A file's context menu adds Move Files to Another Changelist… (`cmd-shift-m`:
+  a picker of the other changelists plus "New Changelist…"), New Changelist…
+  and Shelve Changes…. Moving untracked files stages them (IntelliJ's "add to
+  VCS").
+
+## Shelf
+
+IntelliJ's shelf, separate from git's stash.
+
+- A shelved changelist is one patch file,
+  `<common git dir>/intellied/shelf/<unix ms>.patch`: a `Subject: <name>`
+  line, then a binary-safe `git diff HEAD` of the tracked files (staged and
+  unstaged together, no rename detection, prefixes and colour forced so the
+  user's diff config can't break it) and a `/dev/null` diff for each
+  untracked file. `git apply` skips the header. Its file list is read from
+  the `diff --git` lines.
+- Shelve Changes… (selection or a whole changelist; name defaults to the
+  changelist's) saves dirty buffers, writes the patch, then reverts it from
+  the working tree (`git apply --reverse`) and resets those paths in the
+  index. If the revert fails nothing changed, so the patch is deleted again.
+- The Shelf tab lists shelves newest first (name, file count, relative date),
+  expandable to their files. Context menu: Unshelve (`git apply`, all or
+  nothing; on success the patch is deleted, the files come back unstaged and
+  into the active changelist), Open Patch (also double click), Delete (asks
+  first).
 
 ## Git History mode
 

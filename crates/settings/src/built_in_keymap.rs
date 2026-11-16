@@ -659,6 +659,8 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("shift-space", "git::StageRange"),
             KeyBindingSpec::new("cmd-y", "git::StageFile"),
             KeyBindingSpec::new("cmd-shift-y", "git::UnstageFile"),
+            KeyBindingSpec::new("cmd-shift-m", "git_panel::MoveToChangelist"),
+            KeyBindingSpec::new("f2", "git_panel::EditChangelist"),
             KeyBindingSpec::new("cmd-alt-c", "workspace::CopyPath"),
             KeyBindingSpec::new("alt-cmd-shift-c", "workspace::CopyRelativePath"),
             KeyBindingSpec::new("alt-down", "git_panel::FocusEditor"),

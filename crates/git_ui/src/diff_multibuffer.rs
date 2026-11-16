@@ -788,7 +788,8 @@ const NEW_SORT_PREFIX: u64 = 3;
 /// buffer's own `File`.
 pub(crate) fn project_diff_path_key(repo: &Repository, repo_path: &RepoPath, status: FileStatus, cx: &App) -> PathKey {
     let view_options = GitPanelViewOptions::get(cx);
-    let sort_prefix = if view_options.group_by != GitPanelGroupBy::Status {
+    // Changelist grouping also lists conflicts first and untracked files last.
+    let sort_prefix = if !matches!(view_options.group_by, GitPanelGroupBy::Status | GitPanelGroupBy::Changelist) {
         TRACKED_SORT_PREFIX
     } else if repo.had_conflict_on_last_merge_head_change(repo_path) {
         CONFLICT_SORT_PREFIX

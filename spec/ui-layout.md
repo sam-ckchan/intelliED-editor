@@ -131,7 +131,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   that one mask. If the radius grows, the inset must grow so that
   inset >= radius × (1 − 1/√2).
 - A side tool window island starts with a 34px header: its title (Project,
-  Commit, Structure: the panel's `icon_tooltip`) and a Hide button at the end. The bottom dock
+  Structure: the panel's `icon_tooltip`), or the panel's own tabs
+  (`Panel::render_title`; Commit's "Commit" / "Shelf", the selected one
+  underlined in the accent colour), and a Hide button at the end. The bottom dock
   holds panes, which draw their own islands.
 - Tabs are pills inside the editor island's 40px top row: 28px high, 6px
   corners, 10px padding, 2px apart, every label at full contrast (or its git

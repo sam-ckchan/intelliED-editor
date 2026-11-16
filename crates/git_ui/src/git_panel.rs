@@ -5,6 +5,7 @@ use std::future::Future;
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,6 +192,7 @@ use util::markdown::MarkdownInlineCode;
 use util::paths;
 use workspace::Item;
 use workspace::ModalView;
+use workspace::OpenOptions;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 use workspace::dock::Panel;
@@ -199,6 +201,7 @@ use workspace::dock::SIDEBAR_MIN_WIDTH;
 use workspace::notifications::DetachAndPromptErr;
 use workspace::notifications::NotifyTaskExt;
 
+use crate::changelists::Changelists;
 use crate::clone;
 use crate::commit_tooltip;
 use crate::commit_tooltip::CommitTooltip;
@@ -216,6 +219,8 @@ use crate::remote_output::RemoteAction;
 use crate::remote_output::SuccessMessage;
 use crate::remote_output::{self};
 use crate::render_remote_button;
+use crate::shelf;
+use crate::shelf::ShelvedChangelist;
 use crate::solo_diff_view::SoloDiffView;
 use crate::staged_diff::StagedDiff;
 use crate::unstaged_diff::UnstagedDiff;
@@ -265,6 +270,20 @@ actions!(
         SetGroupByStatus,
         /// Groups entries by staging state.
         SetGroupByStaging,
+        /// Groups entries by changelist.
+        SetGroupByChangelist,
+        /// Creates a changelist.
+        NewChangelist,
+        /// Renames the selected row's changelist.
+        EditChangelist,
+        /// Deletes the selected row's changelist, moving its files to the active one.
+        DeleteChangelist,
+        /// Makes the selected row's changelist the one new changes go to.
+        SetActiveChangelist,
+        /// Moves the selected files to another changelist.
+        MoveToChangelist,
+        /// Shelves the selected files' changes.
+        ShelveChanges,
         /// Toggles showing entries in tree vs flat view.
         ToggleTreeView,
         /// Expands the selected entry to show its children.
@@ -396,6 +415,8 @@ fn git_panel_context_menu(
     ContextMenu::build(window, cx, |context_menu, _, _| {
         context_menu
             .context(focus_handle.clone())
+            .action("New Changelist…", NewChangelist.boxed_clone())
+            .separator()
             .action_disabled_when(!has_unstaged_changes, "Stage All", StageAll.boxed_clone())
             .action_disabled_when(!has_staged_changes, "Unstage All", UnstageAll.boxed_clone())
             .action_disabled_when(!has_staged_tracked_changes, "Restore All Changes", RestoreTrackedFiles.boxed_clone())
@@ -496,6 +517,18 @@ fn git_panel_view_options_menu(focus_handle: FocusHandle, window: &mut Window, c
             })
             .separator()
             .header("Group By")
+            .item({
+                let view_options_menu_state = view_options_menu_state.clone();
+                ContextMenuEntry::new("Changelists")
+                    .toggle(IconPosition::End, state.group_by == GitPanelGroupBy::Changelist)
+                    .handler(move |window, cx| {
+                        if state.group_by != GitPanelGroupBy::Changelist {
+                            view_options_menu_state
+                                .set(GitPanelViewOptions { group_by: GitPanelGroupBy::Changelist, ..state });
+                            window.dispatch_action(Box::new(SetGroupByChangelist), cx);
+                        }
+                    })
+            })
             .item({
                 let view_options_menu_state = view_options_menu_state.clone();
                 ContextMenuEntry::new("None")
@@ -608,6 +641,10 @@ pub enum Event {
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 enum Section {
     Conflict,
+    /// A changelist, by id (`changelists.rs`).
+    Changelist(u32),
+    /// Untracked files, in the changelist grouping.
+    Unversioned,
     Tracked,
     New,
     Staged,
@@ -680,11 +717,18 @@ enum DiffTarget {
 }
 
 impl GitHeaderEntry {
-    pub fn contains(&self, status_entry: &GitStatusEntry, repo: &Repository) -> bool {
+    pub fn contains(&self, status_entry: &GitStatusEntry, repo: &Repository, changelists: &Changelists) -> bool {
         let this = &self.header;
         let status = status_entry.status;
+        let is_conflict = || repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path);
         match this {
-            Section::Conflict => repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path),
+            Section::Conflict => is_conflict(),
+            Section::Changelist(id) => {
+                !is_conflict()
+                    && !status.is_untracked()
+                    && changelists.list_of(status_entry.repo_path.as_unix_str()) == *id
+            }
+            Section::Unversioned => !is_conflict() && status.is_untracked(),
             Section::Tracked => !status.is_created(),
             Section::New => status.is_created(),
             // Conflicted files render only under the Conflict section, so the
@@ -701,9 +745,20 @@ impl GitHeaderEntry {
             }
         }
     }
-    pub const fn title(&self) -> &'static str {
+    pub fn title(&self, changelists: &Changelists) -> SharedString {
         match self.header {
+            Section::Changelist(id) => {
+                changelists.get(id).map_or_else(|| SharedString::from("Changes"), |list| list.name.clone().into())
+            }
+            section => Self::fixed_title(section).into(),
+        }
+    }
+
+    const fn fixed_title(section: Section) -> &'static str {
+        match section {
             Section::Conflict => "Conflicts",
+            Section::Changelist(_) => "Changes",
+            Section::Unversioned => "Unversioned Files",
             Section::Tracked => "Tracked",
             Section::New => "Untracked",
             Section::Staged => "Staged",
@@ -1082,6 +1137,29 @@ pub struct GitPanel {
     commit_menu_handle: PopoverMenuHandle<ContextMenu>,
     changes_actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     remote_action_menu_handle: PopoverMenuHandle<ContextMenu>,
+    /// The active repository's changelists, saved to `repository_files.changelists`.
+    changelists: Changelists,
+    /// Where the active repository's changelists and shelf live; `None` without a repository.
+    repository_files: Option<RepositoryFiles>,
+    load_repository_files_task: Task<()>,
+    tab: GitPanelTab,
+    shelf: Vec<ShelvedChangelist>,
+    expanded_shelves: FxHashSet<u64>,
+    selected_shelf: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitPanelTab {
+    Commit,
+    Shelf,
+}
+
+struct RepositoryFiles {
+    repo_id: RepositoryId,
+    changelists: PathBuf,
+    shelf: PathBuf,
+    /// Until the saved changelists are read, they are neither synced nor saved.
+    loaded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1275,6 +1353,13 @@ impl GitPanel {
                 commit_menu_handle: PopoverMenuHandle::default(),
                 changes_actions_menu_handle: PopoverMenuHandle::default(),
                 remote_action_menu_handle: PopoverMenuHandle::default(),
+                changelists: Changelists::default(),
+                repository_files: None,
+                load_repository_files_task: Task::ready(()),
+                tab: GitPanelTab::Commit,
+                shelf: Vec::new(),
+                expanded_shelves: FxHashSet::default(),
+                selected_shelf: None,
             };
 
             this.schedule_update(window, cx);
@@ -2694,12 +2779,12 @@ impl GitPanel {
                     let goal_staged_state = match intent {
                         StageIntent::Stage => true,
                         StageIntent::Unstage => false,
-                        StageIntent::Toggle => !self.header_state(section.header).selected(),
+                        StageIntent::Toggle => !self.header_state(section.header, cx).selected(),
                     };
                     let entries = self
                         .change_entries_by_path()
                         .filter(|status_entry| {
-                            section.contains(status_entry, repo)
+                            section.contains(status_entry, repo, &self.changelists)
                                 && GitPanel::stage_status_for_entry(status_entry, repo).as_bool()
                                     != Some(goal_staged_state)
                         })
@@ -3746,6 +3831,10 @@ impl GitPanel {
         }
     }
 
+    fn set_group_by_changelist(&mut self, _: &SetGroupByChangelist, _: &mut Window, cx: &mut Context<Self>) {
+        GitPanelViewOptions::update(cx, |options| options.group_by = GitPanelGroupBy::Changelist);
+    }
+
     fn set_group_by_staging(&mut self, _: &SetGroupByStaging, _: &mut Window, cx: &mut Context<Self>) {
         GitPanelViewOptions::update(cx, |options| options.group_by = GitPanelGroupBy::Staging);
     }
@@ -3907,6 +3996,7 @@ impl GitPanel {
         let GitPanelViewOptions { sort_by, group_by, .. } = GitPanelViewOptions::get(cx);
         let group_by_file_status = group_by == GitPanelGroupBy::Status;
         let group_by_staging_state = group_by == GitPanelGroupBy::Staging;
+        let group_by_changelist = group_by == GitPanelGroupBy::Changelist;
         let is_tree_view = matches!(self.view_mode, GitPanelViewMode::Tree(_));
 
         if let Some(active_repo) = self.active_repository.as_ref()
@@ -3942,11 +4032,14 @@ impl GitPanel {
         let mut staged_entries = Vec::new();
         let mut unstaged_entries = Vec::new();
         let mut tracked_entries = Vec::new();
+        let mut changelist_entries: FxHashMap<u32, Vec<GitStatusEntry>> = FxHashMap::default();
         let mut single_staged_entry = None;
         let mut staged_count = 0;
         let mut seen_directories = FxHashSet::default();
         let mut max_width_estimate = 0usize;
         let mut max_width_item_index = None;
+
+        self.load_repository_files(window, cx);
 
         let Some(repo) = self.active_repository.as_ref() else {
             // Just clear entries if no repository is active.
@@ -3957,6 +4050,7 @@ impl GitPanel {
         let repo = repo.read(cx);
 
         self.stash_entries = repo.cached_stash();
+        self.sync_changelists(repo, cx);
 
         for status_entry in repo.cached_status() {
             self.changes_count += 1;
@@ -3995,6 +4089,13 @@ impl GitPanel {
                 if staging.has_unstaged() {
                     unstaged_entries.push(GitStatusEntry { diff_stat: status_entry.unstaged_diff_stat, ..entry });
                 }
+            } else if group_by_changelist && is_conflict {
+                conflict_entries.push(entry);
+            } else if group_by_changelist && entry.status.is_untracked() {
+                new_entries.push(entry);
+            } else if group_by_changelist {
+                let list = self.changelists.list_of(entry.repo_path.as_unix_str());
+                changelist_entries.entry(list).or_default().push(entry);
             } else if group_by_file_status && is_conflict {
                 conflict_entries.push(entry);
             } else if group_by_file_status && is_new {
@@ -4044,6 +4145,7 @@ impl GitPanel {
             sort_entries(&mut new_entries);
             sort_entries(&mut staged_entries);
             sort_entries(&mut unstaged_entries);
+            changelist_entries.values_mut().for_each(sort_entries);
         }
 
         let mut push_entry = |this: &mut Self,
@@ -4072,26 +4174,39 @@ impl GitPanel {
             this.entries.push(entry);
         };
 
-        let section_entries = if group_by_staging_state {
-            vec![
-                (Section::Conflict, mem::take(&mut conflict_entries)),
-                (Section::Staged, mem::take(&mut staged_entries)),
-                (Section::Unstaged, mem::take(&mut unstaged_entries)),
-            ]
-        } else {
-            vec![
-                (Section::Conflict, mem::take(&mut conflict_entries)),
-                (Section::Tracked, mem::take(&mut changed_entries)),
-                (Section::New, mem::take(&mut new_entries)),
-            ]
-        };
+        let section_entries =
+            if group_by_staging_state {
+                vec![
+                    (Section::Conflict, mem::take(&mut conflict_entries)),
+                    (Section::Staged, mem::take(&mut staged_entries)),
+                    (Section::Unstaged, mem::take(&mut unstaged_entries)),
+                ]
+            } else if group_by_changelist {
+                let mut sections = vec![(Section::Conflict, mem::take(&mut conflict_entries))];
+                sections.extend(self.changelists.lists.iter().map(|list| {
+                    (Section::Changelist(list.id), changelist_entries.remove(&list.id).unwrap_or_default())
+                }));
+                sections.push((Section::Unversioned, mem::take(&mut new_entries)));
+                sections
+            } else {
+                vec![
+                    (Section::Conflict, mem::take(&mut conflict_entries)),
+                    (Section::Tracked, mem::take(&mut changed_entries)),
+                    (Section::New, mem::take(&mut new_entries)),
+                ]
+            };
 
         // Keep Staged/Unstaged headers pinned even when empty (as long as there's
         // anything to show at all) so the layout stays stable while staging.
         let has_any_section_entries = section_entries.iter().any(|(_, entries)| !entries.is_empty());
         self.section_file_counts.extend(section_entries.iter().map(|(section, entries)| (*section, entries.len())));
-        let show_when_empty = |section: Section| {
-            group_by_staging_state && has_any_section_entries && matches!(section, Section::Staged | Section::Unstaged)
+        // Changelists show even when empty, as in IntelliJ, unless there is only the default one and
+        // nothing to list.
+        let show_empty_changelists = has_any_section_entries || self.changelists.lists.len() > 1;
+        let show_when_empty = |section: Section| match section {
+            Section::Staged | Section::Unstaged => group_by_staging_state && has_any_section_entries,
+            Section::Changelist(_) => show_empty_changelists,
+            _ => false,
         };
 
         match &mut self.view_mode {
@@ -4121,7 +4236,7 @@ impl GitPanel {
                         );
                     }
 
-                    if entries.is_empty() {
+                    if entries.is_empty() && !matches!(section, Section::Changelist(_)) {
                         push_entry(
                             self,
                             GitListEntry::EmptySection(section),
@@ -4156,7 +4271,7 @@ impl GitPanel {
                         push_entry(self, GitListEntry::Header(GitHeaderEntry { header: section }), section, true, None);
                     }
 
-                    if entries.is_empty() {
+                    if entries.is_empty() && !matches!(section, Section::Changelist(_)) {
                         push_entry(self, GitListEntry::EmptySection(section), section, true, None);
                     }
 
@@ -4217,8 +4332,9 @@ impl GitPanel {
         cx.notify();
     }
 
-    const fn header_state(&self, header_type: Section) -> ToggleState {
+    fn header_state(&self, header_type: Section, cx: &App) -> ToggleState {
         let (staged_count, count) = match header_type {
+            Section::Changelist(_) | Section::Unversioned => self.section_staged_counts(header_type, cx),
             Section::New => (self.new_staged_count, self.new_count),
             Section::Tracked => (self.tracked_staged_count, self.tracked_count),
             Section::Conflict => (self.conflicted_staged_count, self.conflicted_count),
@@ -4232,6 +4348,26 @@ impl GitPanel {
         } else {
             ToggleState::Indeterminate
         }
+    }
+
+    /// Staged and total files listed under `section`.
+    fn section_staged_counts(&self, section: Section, cx: &App) -> (usize, usize) {
+        let Some(repo) = self.active_repository.as_ref() else {
+            return (0, 0);
+        };
+        let repo = repo.read(cx);
+        let mut counts = (0, 0);
+        for projected in self.projected_entries_by_path.values().flatten() {
+            if projected.section == section
+                && let Some(entry) = self.entries.get(projected.index).and_then(GitListEntry::status_entry)
+            {
+                counts.1 += 1;
+                if GitPanel::stage_status_for_entry(entry, repo).has_staged() {
+                    counts.0 += 1;
+                }
+            }
+        }
+        counts
     }
 
     fn section_for_entry_index(&self, ix: usize) -> Option<Section> {
@@ -5334,7 +5470,7 @@ impl GitPanel {
         let weak = cx.weak_entity();
         let checkbox_weak = weak.clone();
         let stage_intent = StageIntent::for_section(section);
-        let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header));
+        let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header, cx));
         let is_collapsed = self.collapsed_sections.contains(&section);
 
         let all_conflicts_resolved = section == Section::Conflict
@@ -5366,7 +5502,15 @@ impl GitPanel {
                             .size(IconSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(Label::new(header.title()).color(Color::Muted).size(LabelSize::Small)),
+                    .child(match section {
+                        // Changelists read as IntelliJ's: full-size names, the active one in bold.
+                        Section::Changelist(_) | Section::Unversioned => Label::new(header.title(&self.changelists))
+                            .single_line()
+                            .when(section == Section::Changelist(self.changelists.active), |label| {
+                                label.weight(gpui::FontWeight::BOLD)
+                            }),
+                        _ => Label::new(header.title(&self.changelists)).color(Color::Muted).size(LabelSize::Small),
+                    }),
             )
             .when(file_count > 0, |this| this.child(Chip::new(file_count.to_string()).label_color(Color::Muted)))
             .child(if section_is_empty {
@@ -5408,6 +5552,21 @@ impl GitPanel {
                     checkbox.into_any_element()
                 }
             })
+            .when_some(
+                match section {
+                    Section::Changelist(id) => Some(id),
+                    _ => None,
+                },
+                |this, id| {
+                    this.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.deploy_changelist_context_menu(event.position, id, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                },
+            )
             .on_click(move |_, window, cx| {
                 weak.update(cx, |this, cx| {
                     this.toggle_section_collapsed(section, window, cx);
@@ -5484,6 +5643,10 @@ impl GitPanel {
                 .context(self.focus_handle.clone())
                 .action(stage_title, ToggleStaged.boxed_clone())
                 .action(restore_title.as_str(), RestoreFile::default().boxed_clone())
+                .separator()
+                .action("Move Files to Another Changelist…", MoveToChangelist.boxed_clone())
+                .action("New Changelist…", NewChangelist.boxed_clone())
+                .action("Shelve Changes…", ShelveChanges.boxed_clone())
                 .separator()
                 .action("Unstaged Changes", ViewUnstagedChanges.boxed_clone())
                 .action("Staged Changes", ViewStagedChanges.boxed_clone())
@@ -6082,6 +6245,754 @@ impl GitPanel {
     }
 }
 
+/// Changelists and the shelf.
+impl GitPanel {
+    /// Starts reading the active repository's changelists and shelf when it changes.
+    fn load_repository_files(&mut self, window: &Window, cx: &Context<Self>) {
+        let Some((repo_id, changelists_path, shelf_dir)) = self.active_repository.as_ref().map(|repo| {
+            let repo = repo.read(cx);
+            (
+                repo.id,
+                Changelists::file_path(&repo.repository_dir_abs_path),
+                shelf::shelf_dir(&repo.common_dir_abs_path),
+            )
+        }) else {
+            self.repository_files = None;
+            self.changelists = Changelists::default();
+            self.shelf.clear();
+            return;
+        };
+        if self.repository_files.as_ref().is_some_and(|files| files.repo_id == repo_id) {
+            return;
+        }
+        self.repository_files = Some(RepositoryFiles {
+            repo_id,
+            changelists: changelists_path.clone(),
+            shelf: shelf_dir.clone(),
+            loaded: false,
+        });
+        self.changelists = Changelists::default();
+        self.shelf.clear();
+        self.load_repository_files_task = cx.spawn_in(window, async move |this, cx| {
+            let (changelists, shelf) = cx
+                .background_spawn(async move { (Changelists::load(&changelists_path), shelf::load_shelf(&shelf_dir)) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(files) = this.repository_files.as_mut().filter(|files| files.repo_id == repo_id) else {
+                    return;
+                };
+                files.loaded = true;
+                this.changelists = changelists;
+                this.shelf = shelf;
+                this.update_visible_entries(window, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// Pins the repository's changed tracked files to changelists and saves them if that changed anything.
+    fn sync_changelists(&mut self, repo: &Repository, cx: &App) {
+        if !self.repository_files.as_ref().is_some_and(|files| files.loaded && files.repo_id == repo.id) {
+            return;
+        }
+        let (untracked, tracked): (Vec<RepoPath>, Vec<RepoPath>) = repo.cached_status().partition_map(|entry| {
+            if entry.status.is_untracked() {
+                itertools::Either::Left(entry.repo_path)
+            } else {
+                itertools::Either::Right(entry.repo_path)
+            }
+        });
+        // Statuses are empty until the first scan; that must not forget every file's changelist.
+        let has_status = !tracked.is_empty() || !untracked.is_empty();
+        if has_status
+            && self
+                .changelists
+                .sync(tracked.iter().map(|path| path.as_unix_str()), untracked.iter().map(|path| path.as_unix_str()))
+        {
+            self.save_changelists(cx);
+        }
+    }
+
+    fn save_changelists(&self, cx: &App) {
+        let Some(files) = self.repository_files.as_ref().filter(|files| files.loaded) else {
+            return;
+        };
+        let (changelists, path) = (self.changelists.clone(), files.changelists.clone());
+        cx.background_spawn(async move { changelists.save(&path).log_err() }).detach();
+    }
+
+    /// Applies `update` to the changelists, then saves and redraws them; errors become a toast.
+    fn update_changelists(
+        &mut self,
+        update: impl FnOnce(&mut Changelists) -> anyhow::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = update(&mut self.changelists) {
+            self.show_error_toast("changelist", error, cx);
+            return;
+        }
+        self.save_changelists(cx);
+        self.update_visible_entries(window, cx);
+    }
+
+    /// The changelist of the selected row, else the active one.
+    fn selected_changelist(&self) -> u32 {
+        match self.selected_entry.and_then(|ix| self.section_for_entry_index(ix)) {
+            Some(Section::Changelist(id)) => id,
+            _ => self.changelists.active,
+        }
+    }
+
+    /// Opens a one-line text prompt and runs `on_confirm` on the panel with the entered text.
+    fn prompt_for_text(
+        &self,
+        title: &'static str,
+        initial_text: String,
+        on_confirm: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
+        // Actions on the panel can be dispatched while `Workspace` is leased.
+        cx.defer_in(window, move |this, window, cx| {
+            this.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        TextPromptModal::new(title, initial_text, panel, Box::new(on_confirm), window, cx)
+                    });
+                })
+                .ok();
+        });
+    }
+
+    fn new_changelist(&mut self, _: &NewChangelist, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_for_new_changelist(Vec::new(), window, cx);
+    }
+
+    /// Creates a changelist named by the user and moves `files` into it.
+    fn prompt_for_new_changelist(&self, files: Vec<GitStatusEntry>, window: &Window, cx: &mut Context<Self>) {
+        self.prompt_for_text(
+            "New Changelist",
+            String::new(),
+            move |this, name, window, cx| {
+                let mut new_id = None;
+                this.update_changelists(
+                    |changelists| {
+                        new_id = Some(changelists.add(&name)?);
+                        Ok(())
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(id) = new_id
+                    && !files.is_empty()
+                {
+                    this.move_entries_to_changelist(files, id, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn edit_changelist(&mut self, _: &EditChangelist, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_to_rename_changelist(self.selected_changelist(), window, cx);
+    }
+
+    fn prompt_to_rename_changelist(&self, id: u32, window: &Window, cx: &mut Context<Self>) {
+        let Some(list) = self.changelists.get(id) else {
+            return;
+        };
+        self.prompt_for_text(
+            "Edit Changelist",
+            list.name.clone(),
+            move |this, name, window, cx| {
+                this.update_changelists(|changelists| changelists.rename(id, &name), window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn delete_changelist(&mut self, _: &DeleteChangelist, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.selected_changelist();
+        self.update_changelists(|changelists| changelists.remove(id), window, cx);
+    }
+
+    fn set_active_changelist(&mut self, _: &SetActiveChangelist, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.selected_changelist();
+        self.update_changelists(
+            |changelists| {
+                changelists.set_active(id);
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn move_to_changelist(&mut self, _: &MoveToChangelist, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.effective_status_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let current: FxHashSet<u32> = entries
+            .iter()
+            .filter(|entry| !entry.status.is_untracked())
+            .map(|entry| self.changelists.list_of(entry.repo_path.as_unix_str()))
+            .collect();
+        // Offer every other changelist; with all files in one list, that one is left out.
+        let targets: Vec<(u32, SharedString)> = self
+            .changelists
+            .lists
+            .iter()
+            .filter(|list| current.len() != 1 || !current.contains(&list.id))
+            .map(|list| (list.id, list.name.clone().into()))
+            .collect();
+        let mut options: Vec<SharedString> = targets.iter().map(|(_, name)| name.clone()).collect();
+        options.push("New Changelist…".into());
+        let choice = picker_prompt::prompt("Move to Changelist", options, self.workspace.clone(), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(choice) = choice.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match targets.get(choice) {
+                Some((id, _)) => this.move_entries_to_changelist(entries, *id, window, cx),
+                None => this.prompt_for_new_changelist(entries, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Moves files into a changelist. Untracked files are staged, as IntelliJ adds them to VCS.
+    fn move_entries_to_changelist(
+        &mut self,
+        entries: Vec<GitStatusEntry>,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let untracked: Vec<GitStatusEntry> =
+            entries.iter().filter(|entry| entry.status.is_untracked()).cloned().collect();
+        self.update_changelists(
+            |changelists| {
+                changelists.move_files(entries.iter().map(|entry| entry.repo_path.as_unix_str()), id);
+                Ok(())
+            },
+            window,
+            cx,
+        );
+        if !untracked.is_empty() {
+            self.change_file_stage(true, untracked, cx);
+        }
+    }
+
+    fn shelve_changes(&mut self, _: &ShelveChanges, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.effective_status_entries();
+        let id = self.selected_changelist();
+        let name = self.changelists.get(id).map(|list| list.name.clone()).unwrap_or_default();
+        self.prompt_to_shelve(entries, name, window, cx);
+    }
+
+    fn prompt_to_shelve(&self, entries: Vec<GitStatusEntry>, name: String, window: &Window, cx: &mut Context<Self>) {
+        if entries.is_empty() || self.rebase_in_progress(cx) {
+            return;
+        }
+        self.prompt_for_text(
+            "Shelve Changes",
+            name,
+            move |this, name, window, cx| this.shelve(entries, name, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    /// Saves the files' changes as a new shelf patch, then rolls them back.
+    fn shelve(&self, entries: Vec<GitStatusEntry>, name: String, window: &Window, cx: &mut Context<Self>) {
+        let (Some(repo), Some(shelf_dir)) =
+            (self.active_repository.clone(), self.repository_files.as_ref().map(|files| files.shelf.clone()))
+        else {
+            return;
+        };
+        let name = if name.trim().is_empty() { "Shelved changes".to_string() } else { name };
+        let (untracked, tracked): (Vec<RepoPath>, Vec<RepoPath>) =
+            entries.iter().unique_by(|entry| entry.repo_path.clone()).partition_map(|entry| {
+                if entry.status.is_untracked() {
+                    itertools::Either::Left(entry.repo_path.clone())
+                } else {
+                    itertools::Either::Right(entry.repo_path.clone())
+                }
+            });
+        let file_count = tracked.len() + untracked.len();
+        let save = match self.save_dirty_files(window, cx) {
+            Ok(save) => save,
+            Err(error) => return self.show_error_toast("shelve", error, cx),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result: anyhow::Result<()> = async {
+                if !save.await? {
+                    return Ok(());
+                }
+                let reset_paths = tracked.clone();
+                let patch = repo
+                    .update(cx, |repo, _| {
+                        repo.send_job(Some("Shelving changes".into()), move |state, _| async move {
+                            state.backend.create_patch(tracked, untracked, state.environment).await
+                        })
+                    })
+                    .await??;
+                let id = OffsetDateTime::now_utc().unix_timestamp_nanos() as u64 / 1_000_000;
+                let path =
+                    cx.background_spawn(async move { shelf::write_shelf(&shelf_dir, id, &name, &patch) }).await?;
+                let revert = repo
+                    .update(cx, |repo, _| {
+                        let path = path.clone();
+                        repo.send_job(None, move |state, _| async move {
+                            state.backend.apply_patch(path, true, state.environment.clone()).await?;
+                            state.backend.unstage_paths(reset_paths, state.environment).await
+                        })
+                    })
+                    .await?;
+                if let Err(error) = revert {
+                    // A patch that doesn't revert cleanly leaves the files untouched, so drop the copy.
+                    std::fs::remove_file(&path).log_err();
+                    return Err(error);
+                }
+                this.update(cx, |this, cx| {
+                    this.reload_shelf(cx);
+                    this.show_info_toast(
+                        format!("Shelved {file_count} {}", if file_count == 1 { "file" } else { "files" }),
+                        cx,
+                    );
+                })?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| this.show_error_toast("shelve", error, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn show_info_toast(&self, message: String, cx: &mut App) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let toast = StatusToast::new(message, cx, |this, _| {
+                    this.icon(Icon::new(IconName::Check).size(IconSize::Small).color(Color::Muted))
+                });
+                workspace.toggle_status_toast(toast, cx);
+            })
+            .ok();
+    }
+
+    fn reload_shelf(&self, cx: &Context<Self>) {
+        let Some(dir) = self.repository_files.as_ref().map(|files| files.shelf.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let shelf = cx
+                .background_spawn({
+                    let dir = dir.clone();
+                    async move { shelf::load_shelf(&dir) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.repository_files.as_ref().is_some_and(|files| files.shelf == dir) {
+                    this.shelf = shelf;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies a shelved changelist to the working tree and removes it from the shelf.
+    fn unshelve(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(repo), Some(shelved)) =
+            (self.active_repository.clone(), self.shelf.iter().find(|shelved| shelved.id == id).cloned())
+        else {
+            return;
+        };
+        let save = match self.save_dirty_files(window, cx) {
+            Ok(save) => save,
+            Err(error) => return self.show_error_toast("unshelve", error, cx),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result: anyhow::Result<()> = async {
+                if !save.await? {
+                    return Ok(());
+                }
+                let path = shelved.path.clone();
+                repo.update(cx, |repo, _| {
+                    repo.send_job(Some("Unshelving changes".into()), move |state, _| async move {
+                        state.backend.apply_patch(path, false, state.environment).await
+                    })
+                })
+                .await??;
+                let path = shelved.path.clone();
+                cx.background_spawn(async move { std::fs::remove_file(path) }).await?;
+                Ok(())
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.show_error_toast("unshelve", error, cx);
+                }
+                this.reload_shelf(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete_shelved(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shelved) = self.shelf.iter().find(|shelved| shelved.id == id).cloned() else {
+            return;
+        };
+        let answer = prompt::<DeleteCancel>(
+            &format!("Delete shelved changes \"{}\"?", shelved.name),
+            Some("The changes can't be restored."),
+            window,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(DeleteCancel::Delete) = answer.await {
+                cx.background_spawn(async move { std::fs::remove_file(shelved.path) }).await.log_err();
+                this.update(cx, |this, cx| this.reload_shelf(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn open_shelved_patch(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.shelf.iter().find(|shelved| shelved.id == id).map(|shelved| shelved.path.clone()) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.open_abs_path(path, OpenOptions::default(), window, cx).detach_and_log_err(cx);
+            })
+            .ok();
+    }
+
+    fn set_tab(&mut self, tab: GitPanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.context_menu.take();
+        if tab == GitPanelTab::Shelf {
+            self.reload_shelf(cx);
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The tool window title: IntelliJ's "Commit" and "Shelf" tabs.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = |id: &'static str, label: &'static str, tab: GitPanelTab, cx: &mut Context<Self>| {
+            let selected = self.tab == tab;
+            h_flex()
+                .id(id)
+                .h_full()
+                .px_1()
+                .border_b_2()
+                .border_color(if selected { cx.theme().colors().text_accent } else { gpui::transparent_black() })
+                .cursor_pointer()
+                .child(Label::new(label).weight(gpui::FontWeight::MEDIUM).color(if selected {
+                    Color::Default
+                } else {
+                    Color::Muted
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
+        };
+        h_flex()
+            .h_full()
+            .gap_2()
+            .child(tab("commit-tab", "Commit", GitPanelTab::Commit, cx))
+            .child(tab("shelf-tab", "Shelf", GitPanelTab::Shelf, cx))
+            .into_any_element()
+    }
+
+    fn deploy_changelist_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.changelists.active == id;
+        let files = self.section_status_entries(Section::Changelist(id));
+        let has_files = !files.is_empty();
+        let name = self.changelists.get(id).map(|list| list.name.clone()).unwrap_or_default();
+        let panel = cx.entity().downgrade();
+        let focus_handle = self.focus_handle.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            let on_panel = |f: fn(&mut Self, u32, &mut Window, &mut Context<Self>)| {
+                let panel = panel.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    panel.update(cx, |this, cx| f(this, id, window, cx)).ok();
+                }
+            };
+            let shelve = {
+                let panel = panel.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let (files, name) = (files.clone(), name.clone());
+                    panel.update(cx, |this, cx| this.prompt_to_shelve(files, name, window, cx)).ok();
+                }
+            };
+            menu.context(focus_handle)
+                .entry(
+                    "New Changelist…",
+                    Some(NewChangelist.boxed_clone()),
+                    on_panel(|this, _, window, cx| this.prompt_for_new_changelist(Vec::new(), window, cx)),
+                )
+                .item(ContextMenuEntry::new("Delete Changelist").disabled(is_active).handler(on_panel(
+                    |this, id, window, cx| this.update_changelists(|changelists| changelists.remove(id), window, cx),
+                )))
+                .item(
+                    ContextMenuEntry::new("Set Active Changelist")
+                        .action(SetActiveChangelist.boxed_clone())
+                        .disabled(is_active)
+                        .handler(on_panel(|this, id, window, cx| {
+                            this.update_changelists(
+                                |changelists| {
+                                    changelists.set_active(id);
+                                    Ok(())
+                                },
+                                window,
+                                cx,
+                            )
+                        })),
+                )
+                .entry(
+                    "Edit Changelist…",
+                    Some(EditChangelist.boxed_clone()),
+                    on_panel(|this, id, window, cx| this.prompt_to_rename_changelist(id, window, cx)),
+                )
+                .separator()
+                .item(ContextMenuEntry::new("Shelve Changes…").disabled(!has_files).handler(shelve))
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
+    /// The files listed under `section`.
+    fn section_status_entries(&self, section: Section) -> Vec<GitStatusEntry> {
+        let mut entries: Vec<(usize, GitStatusEntry)> = self
+            .projected_entries_by_path
+            .values()
+            .flatten()
+            .filter(|projected| projected.section == section)
+            .filter_map(|projected| Some((projected.index, self.entries.get(projected.index)?.status_entry()?.clone())))
+            .collect();
+        entries.sort_by_key(|(index, _)| *index);
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    fn deploy_shelf_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_shelf = Some(id);
+        let panel = cx.entity().downgrade();
+        let can_unshelve = !self.rebase_in_progress(cx);
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            let on_panel = |f: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
+                let panel = panel.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    panel.update(cx, |this, cx| f(this, id, window, cx)).ok();
+                }
+            };
+            menu.item(ContextMenuEntry::new("Unshelve").disabled(!can_unshelve).handler(on_panel(Self::unshelve)))
+                .entry("Open Patch", None, on_panel(|this, id, window, cx| this.open_shelved_patch(id, window, cx)))
+                .separator()
+                .entry("Delete", None, on_panel(Self::delete_shelved))
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
+    fn render_shelf(&self, cx: &Context<Self>) -> AnyElement {
+        if self.shelf.is_empty() {
+            return v_flex()
+                .id("shelf")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(Label::new("No shelved changes").color(Color::Muted))
+                .child(
+                    Label::new("Shelve changes from the Commit tab's context menu")
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
+                )
+                .into_any_element();
+        }
+        let now = OffsetDateTime::now_utc();
+        let timezone = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+        let row_height = self.list_item_height();
+        let hover = cx.theme().colors().ghost_element_hover;
+        let selected_bg = cx.theme().colors().ghost_element_selected;
+        let mut rows = Vec::new();
+        for shelved in &self.shelf {
+            let id = shelved.id;
+            let expanded = self.expanded_shelves.contains(&id);
+            let date = OffsetDateTime::from_unix_timestamp_nanos(i128::from(id) * 1_000_000).map_or_else(
+                |_| String::new(),
+                |date| {
+                    time_format::format_localized_timestamp(date, now, timezone, time_format::TimestampFormat::Relative)
+                },
+            );
+            let file_count = shelved.files.len();
+            rows.push(
+                h_flex()
+                    .id(ElementId::Name(format!("shelved-{id}").into()))
+                    .h(row_height)
+                    .w_full()
+                    .pl_1()
+                    .pr_2()
+                    .gap_1()
+                    .cursor_pointer()
+                    .when(self.selected_shelf == Some(id), |row| row.bg(selected_bg))
+                    .hover(|style| style.bg(hover))
+                    .child(
+                        Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(shelved.name.clone()).single_line().truncate())
+                    .child(
+                        Label::new(format!("{file_count} {}", if file_count == 1 { "file" } else { "files" }))
+                            .color(Color::Muted)
+                            .single_line(),
+                    )
+                    .child(div().flex_1())
+                    .child(Label::new(date).size(LabelSize::Small).color(Color::Muted).single_line())
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.selected_shelf = Some(id);
+                        if event.click_count() > 1 {
+                            this.open_shelved_patch(id, window, cx);
+                        } else if !this.expanded_shelves.remove(&id) {
+                            this.expanded_shelves.insert(id);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.deploy_shelf_context_menu(event.position, id, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+            if expanded {
+                for (ix, file) in shelved.files.iter().enumerate() {
+                    let path = Path::new(file);
+                    let file_name = path.file_name().map_or_else(|| file.clone(), |name| name.to_string_lossy().into());
+                    let parent = path.parent().map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default();
+                    let icon = FileIcons::get_icon(path, cx)
+                        .map_or_else(|| Icon::new(IconName::File), Icon::from_path)
+                        .size(IconSize::Small)
+                        .color(Color::Muted);
+                    rows.push(
+                        h_flex()
+                            .id(ElementId::Name(format!("shelved-{id}-{ix}").into()))
+                            .h(row_height)
+                            .w_full()
+                            .pl(px(TREE_INDENT + 4.))
+                            .pr_2()
+                            .gap_1p5()
+                            .hover(|style| style.bg(hover))
+                            .child(icon)
+                            .child(Label::new(file_name).single_line())
+                            .child(
+                                Label::new(parent).color(Color::Muted).size(LabelSize::Small).single_line().truncate(),
+                            )
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.selected_shelf = Some(id);
+                                if event.click_count() > 1 {
+                                    this.open_shelved_patch(id, window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        v_flex().id("shelf").size_full().overflow_y_scroll().children(rows).into_any_element()
+    }
+}
+
+/// A one-line text prompt (changelist names, shelf names); confirming hands the text to the panel.
+struct TextPromptModal {
+    editor: Entity<Editor>,
+    title: &'static str,
+    panel: WeakEntity<GitPanel>,
+    on_confirm: Option<TextPromptConfirm>,
+}
+
+type TextPromptConfirm = Box<dyn FnOnce(&mut GitPanel, String, &mut Window, &mut Context<GitPanel>)>;
+
+impl TextPromptModal {
+    fn new(
+        title: &'static str,
+        initial_text: String,
+        panel: WeakEntity<GitPanel>,
+        on_confirm: TextPromptConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text(initial_text, window, cx);
+            editor.select_all(&SelectAll, window, cx);
+            editor
+        });
+        Self { editor, title, panel, on_confirm: Some(on_confirm) }
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).text(cx).trim().to_owned();
+        if let Some(on_confirm) = self.on_confirm.take() {
+            self.panel.update(cx, |panel, cx| on_confirm(panel, text, window, cx)).ok();
+        }
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for TextPromptModal {}
+impl ModalView for TextPromptModal {}
+impl Focusable for TextPromptModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for TextPromptModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .key_context("GitTextPrompt")
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::confirm))
+            .elevation_2(cx)
+            .w(rems(34.))
+            .child(h_flex().px_3().pt_2().pb_1().child(Headline::new(self.title).size(HeadlineSize::XSmall)))
+            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+    }
+}
+
 impl Render for GitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_entries = !self.entries.is_empty();
@@ -6112,6 +7023,12 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stash_tracked))
                     .on_action(cx.listener(Self::stash_staged))
                     .on_action(cx.listener(Self::stash_pop))
+                    .on_action(cx.listener(Self::new_changelist))
+                    .on_action(cx.listener(Self::edit_changelist))
+                    .on_action(cx.listener(Self::delete_changelist))
+                    .on_action(cx.listener(Self::set_active_changelist))
+                    .on_action(cx.listener(Self::move_to_changelist))
+                    .on_action(cx.listener(Self::shelve_changes))
             })
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::collapse_selected_entry))
@@ -6141,6 +7058,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::set_group_by_none))
             .on_action(cx.listener(Self::set_group_by_status))
             .on_action(cx.listener(Self::set_group_by_staging))
+            .on_action(cx.listener(Self::set_group_by_changelist))
             .on_action(cx.listener(Self::toggle_tree_view))
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
@@ -6148,26 +7066,29 @@ impl Render for GitPanel {
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
-            .child(
-                v_flex()
-                    .size_full()
-                    .children(self.render_changes_header(window, cx))
-                    .when(!self.commit_editor_expanded, |this| {
-                        this.map(|this| {
-                            if let Some(repo) = self.active_repository.clone()
-                                && has_entries
-                            {
-                                this.child(self.render_entries(repo, window, cx))
-                            } else {
-                                this.child(self.render_empty_state(cx).into_any_element())
-                            }
+            .when(self.tab == GitPanelTab::Shelf, |this| this.child(self.render_shelf(cx)))
+            .when(self.tab == GitPanelTab::Commit, |this| {
+                this.child(
+                    v_flex()
+                        .size_full()
+                        .children(self.render_changes_header(window, cx))
+                        .when(!self.commit_editor_expanded, |this| {
+                            this.map(|this| {
+                                if let Some(repo) = self.active_repository.clone()
+                                    && has_entries
+                                {
+                                    this.child(self.render_entries(repo, window, cx))
+                                } else {
+                                    this.child(self.render_empty_state(cx).into_any_element())
+                                }
+                            })
                         })
-                    })
-                    .children(self.render_footer(window, cx))
-                    .when(self.amend_pending, |this| this.child(self.render_pending_amend(cx)))
-                    .when(!self.amend_pending, |this| this.children(self.render_previous_commit(window, cx)))
-                    .into_any_element(),
-            )
+                        .children(self.render_footer(window, cx))
+                        .when(self.amend_pending, |this| this.child(self.render_pending_amend(cx)))
+                        .when(!self.amend_pending, |this| this.children(self.render_previous_commit(window, cx)))
+                        .into_any_element(),
+                )
+            })
             .children(self.context_menu.as_ref().map(|context_menu| {
                 deferred(
                     anchored().position(context_menu.position).anchor(Anchor::TopLeft).child(context_menu.menu.clone()),
@@ -6245,6 +7166,10 @@ impl Panel for GitPanel {
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
         Some("Commit")
+    }
+
+    fn render_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(self.render_tabs(cx))
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
