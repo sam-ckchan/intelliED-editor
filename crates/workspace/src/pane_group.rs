@@ -747,12 +747,11 @@ impl PaneAxis {
             })
             .collect::<Vec<_>>();
 
-        let element =
-            pane_axis(self.axis, basis, self.flexes.clone(), self.bounding_boxes.clone(), render_cx.workspace.clone())
-                .with_leaf_panes(leaf_panes)
-                .children(rendered_children)
-                .with_active_pane(active_pane_ix)
-                .into_any_element();
+        let element = pane_axis(self.axis, basis, self.flexes.clone(), self.bounding_boxes.clone())
+            .with_leaf_panes(leaf_panes)
+            .children(rendered_children)
+            .with_active_pane(active_pane_ix)
+            .into_any_element();
 
         PaneRenderResult { element, contains_active_pane }
     }
@@ -843,7 +842,6 @@ mod element {
     use gpui::Point;
     use gpui::Size;
     use gpui::Style;
-    use gpui::WeakEntity;
     use gpui::Window;
     use gpui::px;
     use gpui::relative;
@@ -853,13 +851,11 @@ mod element {
     use ui::prelude;
     use ui::prelude::ActiveTheme;
     use ui::prelude::ElementId;
-    use util::ResultExt;
 
     use super::HANDLE_HITBOX_SIZE;
     use super::HORIZONTAL_MIN_SIZE;
     use super::VERTICAL_MIN_SIZE;
     use crate::Pane;
-    use crate::Workspace;
 
     /// Opacity of the overlay that dims inactive split panes.
     const INACTIVE_PANE_OPACITY: f32 = 0.7;
@@ -877,7 +873,6 @@ mod element {
         basis: usize,
         flexes: Arc<Mutex<Vec<f32>>>,
         bounding_boxes: Arc<Mutex<Vec<Option<Bounds<Pixels>>>>>,
-        workspace: WeakEntity<Workspace>,
     ) -> PaneAxisElement {
         PaneAxisElement {
             axis,
@@ -886,7 +881,6 @@ mod element {
             bounding_boxes,
             children: SmallVec::new(),
             active_pane_ix: None,
-            workspace,
             leaf_panes: Vec::new(),
         }
     }
@@ -900,7 +894,6 @@ mod element {
         bounding_boxes: Arc<Mutex<Vec<Option<Bounds<Pixels>>>>>,
         children: SmallVec<[AnyElement; 2]>,
         active_pane_ix: Option<usize>,
-        workspace: WeakEntity<Workspace>,
         // The pane of each child that is a leaf (Member::Pane), `None` for axes (Member::Axis)
         leaf_panes: Vec<Option<Entity<Pane>>>,
     }
@@ -940,7 +933,6 @@ mod element {
             axis: Axis,
             child_start: Point<Pixels>,
             container_size: Size<Pixels>,
-            workspace: WeakEntity<Workspace>,
             window: &mut Window,
             cx: &mut App,
         ) {
@@ -1017,7 +1009,6 @@ mod element {
                 proposed_current_pixel_change -= current_pixel_change;
             }
 
-            workspace.update(cx, |this, cx| this.serialize_workspace(window, cx)).log_err();
             cx.stop_propagation();
             window.refresh();
         }
@@ -1171,7 +1162,6 @@ mod element {
                     window.on_mouse_event({
                         let dragged_handle = layout.dragged_handle.clone();
                         let flexes = self.flexes.clone();
-                        let workspace = self.workspace.clone();
                         let handle_hitbox = handle.hitbox.clone();
                         move |e: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble() && handle_hitbox.is_hovered(window) {
@@ -1179,8 +1169,6 @@ mod element {
                                 if e.click_count >= 2 {
                                     let mut borrow = flexes.lock();
                                     *borrow = vec![1.; borrow.len()];
-                                    workspace.update(cx, |this, cx| this.serialize_workspace(window, cx)).log_err();
-
                                     window.refresh();
                                 }
                                 cx.stop_propagation();
@@ -1188,7 +1176,6 @@ mod element {
                         }
                     });
                     window.on_mouse_event({
-                        let workspace = self.workspace.clone();
                         let dragged_handle = layout.dragged_handle.clone();
                         let flexes = self.flexes.clone();
                         let child_bounds = child.bounds;
@@ -1203,7 +1190,6 @@ mod element {
                                     axis,
                                     child_bounds.origin,
                                     children_size(bounds.size, axis, len),
-                                    workspace.clone(),
                                     window,
                                     cx,
                                 )

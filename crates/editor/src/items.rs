@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use anyhow::Result;
-use anyhow::anyhow;
 use file_icons::FileIcons;
 use futures::channel::oneshot;
 use git::status::GitSummary;
@@ -86,7 +85,6 @@ use workspace::item::ItemEvent;
 use workspace::item::ProjectItem;
 use workspace::item::ProjectItemKind;
 use workspace::item::SaveOptions;
-use workspace::item::SerializableItem;
 use workspace::item::TabContentParams;
 use workspace::path_link::OpenTarget;
 use workspace::searchable::Direction;
@@ -110,7 +108,6 @@ use crate::NavigationData;
 use crate::SelectionEffects;
 use crate::ToPoint as _;
 use crate::display_map::HighlightKey;
-use crate::persistence::SerializedEditor;
 use crate::scroll::ScrollAnchor;
 use crate::scroll::ScrollOffset;
 
@@ -473,74 +470,6 @@ impl Item for Editor {
 
     fn preserve_preview(&self, cx: &App) -> bool {
         self.buffer.read(cx).preserve_preview(cx)
-    }
-}
-
-impl SerializableItem for Editor {
-    fn serialized_item_kind() -> &'static str {
-        "Editor"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        _workspace: WeakEntity<Workspace>,
-        state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        let serialized_editor = match serde_json::from_value::<SerializedEditor>(state) {
-            Ok(serialized_editor) => serialized_editor,
-            Err(error) => return Task::ready(Err(anyhow!(error).context("deserializing editor state"))),
-        };
-
-        let abs_path = serialized_editor.abs_path;
-        let opened_buffer = project.update(cx, |project, cx| {
-            let (worktree, path) = project.find_worktree(&abs_path, cx)?;
-            let project_path = ProjectPath { worktree_id: worktree.read(cx).id(), path };
-            Some(project.open_path(project_path, cx))
-        });
-
-        window.spawn(cx, async move |cx| {
-            let buffer = match opened_buffer {
-                Some(opened_buffer) => opened_buffer.await.context("Failed to open path in project")?.1,
-                // The file is not in any worktree (e.g., opened as a standalone file). Open the
-                // buffer directly rather than through `workspace.open_abs_path()`, which would also
-                // add it to a pane; the caller adds the returned item to the right pane.
-                None => project
-                    .update(cx, |project, cx| project.open_local_buffer(&abs_path, cx))
-                    .await
-                    .with_context(|| format!("Failed to open buffer for {abs_path:?}"))?,
-            };
-
-            cx.update(|window, cx| cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx)))
-        })
-    }
-
-    fn serialize(&self, _workspace: &Workspace, cx: &App) -> Option<serde_json::Value> {
-        if !self.serialize_buffer {
-            return None;
-        }
-        let project = self.project.clone()?;
-        let buffer = self.buffer().read(cx).as_singleton()?.read(cx);
-        // Untitled buffers aren't kept: closing the window prompts to save them.
-        let file = buffer.file()?;
-        let worktree_id = file.worktree_id(cx);
-        let abs_path = project
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .map(|worktree| worktree.read(cx).absolutize(file.path()))
-            .or_else(|| {
-                let full_path = file.full_path(cx);
-                let project_path = project.read(cx).find_project_path(&full_path, cx)?;
-                project.read(cx).absolute_path(&project_path, cx)
-            })?;
-        serde_json::to_value(SerializedEditor { abs_path }).log_err()
-    }
-
-    fn should_serialize(&self, event: &Self::Event) -> bool {
-        // A tab serializes to its file's path, so only gaining or changing a file
-        // (an untitled buffer saved, a file renamed) changes `workspace.json`.
-        self.serialize_buffer && matches!(event, EditorEvent::Saved | EditorEvent::FileHandleChanged)
     }
 }
 
@@ -1260,10 +1189,6 @@ fn path_for_file<'a>(
     }
 }
 
-/// Restores serialized buffer contents by overwriting the buffer with saved text.
-/// This is somewhat wasteful since we load the whole buffer from disk then overwrite it,
-/// but keeps implementation simple as we don't need to persist all metadata from loading
-/// (git diff base, etc.).
 fn chunk_search_range(
     buffer: BufferSnapshot,
     query: &SearchQuery,

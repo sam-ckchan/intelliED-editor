@@ -91,7 +91,6 @@ use workspace::item::ItemBufferKind;
 use workspace::item::ItemEvent;
 use workspace::item::ItemHandle;
 use workspace::item::SaveOptions;
-use workspace::item::SerializableItem;
 use workspace::item::TabContentParams;
 use workspace::notifications::NotifyResultExt;
 use workspace::notifications::NotifyTaskExt;
@@ -1600,64 +1599,4 @@ fn filter_non_rendered_matches(matches: Vec<Range<usize>>, non_rendered_ranges: 
             !non_rendered_ranges.get(candidate).is_some_and(|range| range.start < match_range.end)
         })
         .collect()
-}
-
-impl SerializableItem for MarkdownPreviewView {
-    fn serialized_item_kind() -> &'static str {
-        "MarkdownPreviewView"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        window.spawn(cx, async move |cx| {
-            let SerializedMarkdownPreview { abs_path, mode } =
-                serde_json::from_value(state).context("deserializing markdown preview state")?;
-
-            let (worktree, relative_path) = project
-                .update(cx, |project, cx| project.find_or_create_worktree(abs_path.clone(), false, cx))
-                .await
-                .context("Path not found")?;
-            let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-
-            let project_path = ProjectPath { worktree_id, path: relative_path };
-
-            let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx)).await?;
-
-            cx.update(|window, cx| {
-                let language_registry = project.read(cx).languages().clone();
-                let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
-                MarkdownPreviewView::new(mode, editor, workspace, language_registry, window, cx)
-            })
-        })
-    }
-
-    fn serialize(&self, workspace: &Workspace, cx: &App) -> Option<serde_json::Value> {
-        let editor = self.active_editor.as_ref()?.editor.clone();
-        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
-        let file = buffer.read(cx).file()?;
-        let worktree_id = file.worktree_id(cx);
-        let abs_path = workspace.project().read(cx).worktree_for_id(worktree_id, cx)?.read(cx).absolutize(file.path());
-        serde_json::to_value(SerializedMarkdownPreview { abs_path, mode: self.mode }).log_err()
-    }
-
-    fn should_serialize(&self, event: &Self::Event) -> bool {
-        matches!(event, MarkdownPreviewEvent::SourceEditorChanged | MarkdownPreviewEvent::SourceFileHandleChanged)
-    }
-}
-
-/// What `.intellied/workspace.json` keeps for a markdown preview tab.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SerializedMarkdownPreview {
-    abs_path: PathBuf,
-    #[serde(default = "default_preview_mode")]
-    mode: MarkdownPreviewMode,
-}
-
-const fn default_preview_mode() -> MarkdownPreviewMode {
-    MarkdownPreviewMode::Default
 }

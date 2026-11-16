@@ -11,24 +11,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use anyhow::Result;
 use fs::Fs;
 use gpui::App;
 use gpui::AppContext as _;
 use gpui::AsyncApp;
-use gpui::Entity;
 use gpui::Global;
 use gpui::Task;
 use parking_lot::Mutex;
-use project::Project;
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use serde::Serialize;
 use time::OffsetDateTime;
 use util::ResultExt;
-use util::rel_path::RelPath;
 
-use self::model::SerializedWorkspace;
 use self::model::SessionWorkspace;
 use crate::Workspace;
 use crate::path_list::PathList;
@@ -36,9 +31,6 @@ use crate::path_list::PathList;
 /// Name of the global file, under the data dir, that lists recent projects,
 /// marking the ones open when ed last quit.
 const PROJECTS_FILE_NAME: &str = "projects.json";
-/// Project-level folder holding per-project state.
-pub const WORKSPACE_STATE_DIR: &str = ".intellied";
-const WORKSPACE_STATE_FILE: &str = "workspace.json";
 const MAX_RECENT_PROJECTS: usize = 100;
 
 /// Where a project lives: its root folders, in the order they were opened.
@@ -278,45 +270,6 @@ pub fn last_session_workspaces(cx: &App) -> Vec<SessionWorkspace> {
     session
 }
 
-/// Whether `path`, relative to a root folder, is inside the project-level
-/// `.intellied` folder. Tabs on such files aren't persisted: `.intellied` is config, and
-/// recording a tab on `workspace.json` would rewrite the file it shows.
-pub fn is_in_workspace_state_dir(path: &RelPath) -> bool {
-    path.starts_with(RelPath::from_unix_str(WORKSPACE_STATE_DIR).unwrap())
-}
-
-/// Path of the state file for a project whose first root folder is `root`.
-pub fn workspace_state_path(root: &Path) -> PathBuf {
-    root.join(WORKSPACE_STATE_DIR).join(WORKSPACE_STATE_FILE)
-}
-
-/// Parses a `workspace.json`, ignoring unreadable contents.
-pub(crate) fn parse_workspace_state(text: &str) -> Option<SerializedWorkspace> {
-    serde_json::from_str(text).log_err()
-}
-
-pub(crate) async fn load_local_workspace_state(fs: &dyn Fs, root: &Path) -> Option<SerializedWorkspace> {
-    let text = fs.load(&workspace_state_path(root)).await.ok()?;
-    parse_workspace_state(&text)
-}
-
-/// Writes `json` to `.intellied/workspace.json` in the project's first root folder.
-pub(crate) fn write_workspace_state(
-    project: &Entity<Project>,
-    root: &Path,
-    json: String,
-    cx: &App,
-) -> Task<Result<()>> {
-    let fs = project.read(cx).fs().clone();
-    let path = workspace_state_path(root);
-    cx.background_spawn(async move {
-        if let Some(parent) = path.parent() {
-            fs.create_dir(parent).await?;
-        }
-        fs.atomic_write(path, json).await
-    })
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecentWorkspace {
     pub paths: PathList,
@@ -411,15 +364,12 @@ mod tests {
 
     use time::OffsetDateTime;
     use util::path_list::PathList;
-    use util::rel_path::RelPath;
 
     use super::ProjectLocation;
     use super::ProjectsFile;
     use super::RecentProject;
     use super::RecentWorkspace;
     use super::dedupe_recent_workspaces;
-    use super::is_in_workspace_state_dir;
-    use super::workspace_state_path;
 
     fn local(paths: &[&str]) -> ProjectLocation {
         ProjectLocation { paths: paths.iter().map(PathBuf::from).collect() }
@@ -527,20 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_in_workspace_state_dir() {
-        fn rel(path: &str) -> &RelPath {
-            RelPath::from_unix_str(path).unwrap()
-        }
-        assert!(is_in_workspace_state_dir(rel(".intellied")));
-        assert!(is_in_workspace_state_dir(rel(".intellied/workspace.json")));
-        assert!(is_in_workspace_state_dir(rel(".intellied/sub/settings.json")));
-        assert!(!is_in_workspace_state_dir(rel(".editorconfig")));
-        assert!(!is_in_workspace_state_dir(rel("src/.intellied/a.rs")));
-        assert!(!is_in_workspace_state_dir(rel("src/main.rs")));
-        assert!(!is_in_workspace_state_dir(rel("")));
-    }
-
-    #[test]
     fn test_open_flag_serialized_only_when_set() {
         let mut file = ProjectsFile::default();
         file.record_recent(local(&["/a"]), 1);
@@ -555,11 +491,6 @@ mod tests {
         let location = ProjectLocation::new(&paths);
         assert_eq!(location.paths, [PathBuf::from("/b"), PathBuf::from("/a")]);
         assert_eq!(location.path_list(), paths);
-    }
-
-    #[test]
-    fn test_workspace_state_paths() {
-        assert_eq!(workspace_state_path("/p".as_ref()), PathBuf::from("/p/.intellied/workspace.json"));
     }
 
     #[test]

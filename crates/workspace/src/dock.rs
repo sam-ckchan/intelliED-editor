@@ -518,11 +518,6 @@ impl Dock {
             }
         }
 
-        self.workspace
-            .update(cx, |workspace, cx| {
-                workspace.serialize_workspace(window, cx);
-            })
-            .ok();
         cx.notify();
     }
 
@@ -839,11 +834,6 @@ impl Render for Dock {
                         cx.listener(|dock, e: &MouseUpEvent, window, cx| {
                             if e.click_count == 2 {
                                 dock.reset_panel_sizes(window, cx);
-                                dock.workspace
-                                    .update(cx, |workspace, cx| {
-                                        workspace.serialize_workspace(window, cx);
-                                    })
-                                    .ok();
                                 cx.stop_propagation();
                             }
                         }),

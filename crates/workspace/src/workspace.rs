@@ -50,7 +50,6 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context as _;
@@ -109,8 +108,6 @@ pub use history_manager::*;
 pub use item::Item;
 pub use item::ItemHandle;
 pub use item::ProjectItem;
-pub use item::SerializableItem;
-pub use item::SerializableItemHandle;
 pub use item::WeakItemHandle;
 use itertools::Itertools;
 use language::LanguageRegistry;
@@ -137,7 +134,6 @@ pub use persistence::delete_recent_workspace_group;
 pub use persistence::last_session_workspaces;
 pub use persistence::model::DockData;
 pub use persistence::model::DockStructure;
-use persistence::model::SerializedWorkspace;
 pub use persistence::model::SessionWorkspace;
 pub use persistence::recent_project_workspaces;
 use project::DirectoryLister;
@@ -189,16 +185,11 @@ use crate::item::ItemBufferKind;
 use crate::mode::DockMotion;
 use crate::mode::GIT_HISTORY_SIDEBAR_WIDTH;
 use crate::mode::ModeView;
-use crate::mode::TerminalLayout;
 pub use crate::mode::TerminalModeDelegate;
 use crate::mode::is_dragged_terminal;
 pub use crate::mode::set_terminal_mode_delegate;
 use crate::notifications::NotificationId;
-use crate::persistence::model::SerializedItem;
-use crate::persistence::model::SerializedPane;
-use crate::persistence::model::SerializedPaneGroup;
 
-pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
 
 pub use ui::utils::ISLAND_GAP;
@@ -651,8 +642,6 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     persistence::init(app_state.fs.clone(), cx);
     history_manager::init(app_state.fs.clone(), cx);
 
-    cx.on_app_quit(flush_windows_serialization_on_quit).detach();
-
     cx.on_action(|_: &CloseWindow, cx| Workspace::close_global(cx))
         .on_action(|_: &Reload, cx| reload(cx))
         .on_action(|action: &Open, cx: &mut App| {
@@ -769,70 +758,6 @@ impl Global for ProjectItemRegistry {}
 /// was added last.
 pub fn register_project_item<I: ProjectItem>(cx: &mut App) {
     cx.default_global::<ProjectItemRegistry>().register::<I>();
-}
-
-#[derive(Copy, Clone)]
-struct SerializableItemDescriptor {
-    #[allow(clippy::type_complexity)]
-    deserialize: fn(
-        Entity<Project>,
-        WeakEntity<Workspace>,
-        serde_json::Value,
-        &mut Window,
-        &mut Context<Pane>,
-    ) -> Task<Result<Box<dyn ItemHandle>>>,
-    view_to_serializable_item: fn(AnyView) -> Box<dyn SerializableItemHandle>,
-}
-
-#[derive(Default)]
-struct SerializableItemRegistry {
-    descriptors_by_kind: FxHashMap<Arc<str>, SerializableItemDescriptor>,
-    descriptors_by_type: HashMap<TypeId, SerializableItemDescriptor, TypeIdHashBuilder>,
-}
-
-impl Global for SerializableItemRegistry {}
-
-impl SerializableItemRegistry {
-    fn deserialize(
-        item_kind: &str,
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut Context<Pane>,
-    ) -> Task<Result<Box<dyn ItemHandle>>> {
-        let Some(descriptor) = Self::descriptor(item_kind, cx) else {
-            return Task::ready(Err(anyhow!("cannot deserialize {}, descriptor not found", item_kind)));
-        };
-
-        (descriptor.deserialize)(project, workspace, state, window, cx)
-    }
-
-    fn view_to_serializable_item_handle(view: AnyView, cx: &App) -> Option<Box<dyn SerializableItemHandle>> {
-        let this = cx.try_global::<Self>()?;
-        let descriptor = this.descriptors_by_type.get(&view.entity_type())?;
-        Some((descriptor.view_to_serializable_item)(view))
-    }
-
-    fn descriptor(item_kind: &str, cx: &App) -> Option<SerializableItemDescriptor> {
-        let this = cx.try_global::<Self>()?;
-        this.descriptors_by_kind.get(item_kind).copied()
-    }
-}
-
-pub fn register_serializable_item<I: SerializableItem>(cx: &mut App) {
-    let serialized_item_kind = I::serialized_item_kind();
-
-    let registry = cx.default_global::<SerializableItemRegistry>();
-    let descriptor = SerializableItemDescriptor {
-        deserialize: |project, workspace, state, window, cx| {
-            let task = I::deserialize(project, workspace, state, window, cx);
-            cx.foreground_executor().spawn(async { Ok(Box::new(task.await?) as Box<_>) })
-        },
-        view_to_serializable_item: |view| Box::new(view.downcast::<I>().unwrap()),
-    };
-    registry.descriptors_by_kind.insert(Arc::from(serialized_item_kind), descriptor);
-    registry.descriptors_by_type.insert(TypeId::of::<I>(), descriptor);
 }
 
 pub struct AppState {
@@ -1037,7 +962,8 @@ pub struct Workspace {
     /// or `panes`.
     terminal_center: PaneGroup,
     active_terminal_pane: Entity<Pane>,
-    terminal_layout: TerminalLayout,
+    /// Whether terminal mode has been shown in this window yet.
+    terminal_mode_shown: bool,
     terminal_mode_view: Entity<ModeView>,
     window_header: Entity<window_header::WindowHeader>,
 
@@ -1059,8 +985,6 @@ pub struct Workspace {
     double_shift: double_shift::DoubleShift,
     _subscriptions: Vec<Subscription>,
 
-    _schedule_serialize_workspace: Option<Task<()>>,
-    _serialize_workspace_task: Option<Task<()>>,
     pane_history_timestamp: Arc<AtomicUsize>,
     /// One back/forward history shared by every center and Git History pane.
     nav_history: NavHistory,
@@ -1071,16 +995,13 @@ pub struct Workspace {
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
     terminal_provider: Option<Box<dyn TerminalProvider>>,
-    /// The `.intellied/workspace.json` contents last written, to skip identical writes.
-    last_serialized_state: Option<String>,
     scheduled_tasks: Vec<Task<()>>,
     removing: bool,
     _panels_task: Option<Task<Result<()>>>,
     active_worktree_creation: ActiveWorktreeCreation,
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
-    persisted_recent_navigation_history: Vec<PathBuf>,
+    recent_navigation_paths: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
-    restoring_workspace: bool,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -1105,27 +1026,22 @@ impl Workspace {
             match event {
                 &project::Event::WorktreeRemoved(_) => {
                     this.update_window_title(window, cx);
-                    this.serialize_workspace(window, cx);
                     this.update_history(cx);
                 }
 
                 &project::Event::WorktreeAdded(id) => {
                     this.update_window_title(window, cx);
                     if this.project().read(cx).worktree_for_id(id, cx).is_some_and(|wt| wt.read(cx).is_visible()) {
-                        this.serialize_workspace(window, cx);
                         this.update_history(cx);
                     }
                 }
                 project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
                     this.remove_deleted_navigation_history(*worktree_id, changes, cx);
                     this.update_window_title(window, cx);
-                    this.serialize_workspace(window, cx);
                 }
 
                 project::Event::EntryRenamed { old_abs_path, new_abs_path, .. } => {
-                    if this.rename_persisted_navigation_history_paths(old_abs_path, new_abs_path) {
-                        this.serialize_workspace(window, cx);
-                    }
+                    this.rename_recent_navigation_paths(old_abs_path, new_abs_path);
                 }
 
                 project::Event::Closed => {
@@ -1290,7 +1206,7 @@ impl Workspace {
             git_history_view,
             terminal_center: PaneGroup::new(terminal_pane.clone()),
             active_terminal_pane: terminal_pane,
-            terminal_layout: TerminalLayout::Pending(None),
+            terminal_mode_shown: false,
             terminal_mode_view,
             window_header,
 
@@ -1319,9 +1235,6 @@ impl Workspace {
 
             app_state,
 
-            _schedule_serialize_workspace: None,
-            _serialize_workspace_task: None,
-
             _subscriptions: subscriptions,
             pane_history_timestamp,
             nav_history,
@@ -1332,15 +1245,13 @@ impl Workspace {
             on_prompt_for_new_path: None,
             on_prompt_for_open_path: None,
             terminal_provider: None,
-            last_serialized_state: None,
 
             scheduled_tasks: Vec::new(),
             removing: false,
             active_worktree_creation: ActiveWorktreeCreation::default(),
             deferred_save_items: Vec::new(),
-            persisted_recent_navigation_history: Vec::new(),
+            recent_navigation_paths: Vec::new(),
             last_active_project_path: None,
-            restoring_workspace: false,
         }
     }
 
@@ -1364,11 +1275,6 @@ impl Workspace {
                     paths_to_open.push(path)
                 }
             }
-
-            let serialized_workspace = match paths_to_open.first() {
-                Some(root) => persistence::load_local_workspace_state(app_state.fs.as_ref(), root).await,
-                None => None,
-            };
 
             // Get project paths for all of the abs_paths
             let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> = Vec::with_capacity(paths_to_open.len());
@@ -1427,10 +1333,8 @@ impl Workspace {
                     (window, workspace)
                 };
 
-            let opened_items = window
-                .update(cx, |_, window, cx| open_items(serialized_workspace, project_paths, window, cx))?
-                .await
-                .unwrap_or_default();
+            let opened_items =
+                window.update(cx, |_, window, cx| open_items(project_paths, window, cx))?.await.unwrap_or_default();
 
             window
                 .update(cx, |workspace, window, cx| {
@@ -1750,7 +1654,7 @@ impl Workspace {
         let mut seen_paths =
             recent_history.iter().map(|(project_path, _)| project_path.clone()).collect::<FxHashSet<_>>();
         let project = self.project.read(cx);
-        for abs_path in &self.persisted_recent_navigation_history {
+        for abs_path in &self.recent_navigation_paths {
             let Some(project_path) = project.project_path_for_absolute_path(abs_path, cx) else {
                 continue;
             };
@@ -1767,13 +1671,12 @@ impl Workspace {
         self.recent_navigation_history_iter(cx).take(limit.unwrap_or(usize::MAX)).collect()
     }
 
-    pub fn clear_navigation_history(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+    pub fn clear_navigation_history(&mut self, _window: &mut Window, cx: &mut Context<Workspace>) {
         for pane in &self.panes {
             pane.update(cx, |pane, cx| pane.nav_history_mut().clear(cx));
         }
-        self.persisted_recent_navigation_history.clear();
+        self.recent_navigation_paths.clear();
         self.last_active_project_path = None;
-        self.serialize_workspace(window, cx);
     }
 
     fn is_deleted_history_path(&self, path: &ProjectPath, cx: &App) -> bool {
@@ -1824,7 +1727,7 @@ impl Workspace {
 
         let (paths, absolute_paths): (FxHashSet<_>, FxHashSet<_>) = self
             .recent_navigation_history_iter(cx)
-            .chain(self.persisted_recent_navigation_history.iter().filter_map(|absolute_path| {
+            .chain(self.recent_navigation_paths.iter().filter_map(|absolute_path| {
                 let path = project.project_path_for_absolute_path(absolute_path, cx)?;
                 Some((path, Some(absolute_path.clone())))
             }))
@@ -1842,7 +1745,7 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
-        self.persisted_recent_navigation_history.retain(|path| !absolute_paths.contains(path));
+        self.recent_navigation_paths.retain(|path| !absolute_paths.contains(path));
         for pane in &self.panes {
             pane.update(cx, |pane, cx| pane.remove_navigation_history_paths(&paths, cx));
         }
@@ -1852,9 +1755,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn rename_persisted_navigation_history_paths(&mut self, old_path: &Path, new_path: &Path) -> bool {
+    fn rename_recent_navigation_paths(&mut self, old_path: &Path, new_path: &Path) {
         let mut changed = false;
-        for path in &mut self.persisted_recent_navigation_history {
+        for path in &mut self.recent_navigation_paths {
             let Ok(suffix) = path.strip_prefix(old_path) else {
                 continue;
             };
@@ -1867,29 +1770,24 @@ impl Workspace {
 
         if changed {
             let mut seen_paths = FxHashSet::default();
-            self.persisted_recent_navigation_history.retain(|path| seen_paths.insert(path.clone()));
+            self.recent_navigation_paths.retain(|path| seen_paths.insert(path.clone()));
         }
-        changed
     }
 
-    fn remember_navigation_history_path(&mut self, project_path: &ProjectPath, cx: &App) -> bool {
-        if self.restoring_workspace {
-            return false;
-        }
+    fn remember_navigation_history_path(&mut self, project_path: &ProjectPath, cx: &App) {
         let Some(absolute_path) = self.project.read(cx).absolute_path(project_path, cx) else {
-            return false;
+            return;
         };
 
         self.last_active_project_path = Some(project_path.clone());
 
-        if self.persisted_recent_navigation_history.first() == Some(&absolute_path) {
-            return false;
+        if self.recent_navigation_paths.first() == Some(&absolute_path) {
+            return;
         }
 
-        self.persisted_recent_navigation_history.retain(|path| path != &absolute_path);
-        self.persisted_recent_navigation_history.insert(0, absolute_path);
-        self.persisted_recent_navigation_history.truncate(MAX_RECENT_SELECTIONS);
-        true
+        self.recent_navigation_paths.retain(|path| path != &absolute_path);
+        self.recent_navigation_paths.insert(0, absolute_path);
+        self.recent_navigation_paths.truncate(MAX_RECENT_SELECTIONS);
     }
 
     fn navigate_history(
@@ -2870,7 +2768,6 @@ impl Workspace {
         }
 
         cx.notify();
-        self.serialize_workspace(window, cx);
     }
 
     /// Shows the dock's next enabled panel, starting from the first when the
@@ -2893,7 +2790,6 @@ impl Workspace {
                         window.focus(&panel.activation_focus_handle(cx), cx);
                     }
                     cx.notify();
-                    self.serialize_workspace(window, cx);
                 }
             }
             None if visible_index.is_some() => self.toggle_dock(dock_side, window, cx),
@@ -2929,7 +2825,6 @@ impl Workspace {
 
         cx.focus_self(window);
         cx.notify();
-        self.serialize_workspace(window, cx);
     }
 
     /// Transfer focus to the panel of the given type.
@@ -2960,7 +2855,7 @@ impl Workspace {
     /// Focus or unfocus the given panel type, depending on the given callback.
     #[allow(clippy::type_complexity)]
     fn focus_or_unfocus_panel<T: Panel>(
-        &mut self,
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
@@ -2969,7 +2864,6 @@ impl Workspace {
             return None;
         }
         let mut result_panel = None;
-        let mut serialize = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 let mut focus_center = false;
@@ -2993,13 +2887,8 @@ impl Workspace {
                 }
 
                 result_panel = panel;
-                serialize = true;
                 break;
             }
-        }
-
-        if serialize {
-            self.serialize_workspace(window, cx);
         }
 
         cx.notify();
@@ -3884,7 +3773,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
                 item.added_to_pane(self, pane.clone(), window, cx);
@@ -3920,7 +3808,6 @@ impl Workspace {
                 pane.update(cx, |pane, _| {
                     pane.track_alternate_file_items();
                 });
-                serialize_workspace = *focus_changed || pane != self.active_pane();
                 if pane == self.active_pane() {
                     self.active_item_path_changed(*focus_changed, window, cx);
                 } else if *local {
@@ -3933,14 +3820,12 @@ impl Workspace {
                     item: item.boxed_clone(),
                     save_intent: *save_intent,
                 });
-                serialize_workspace = false;
             }
             pane::Event::ChangeItemTitle => {
                 if *pane == self.active_pane {
                     self.active_item_path_changed(false, window, cx);
                     self.notify_mode(WorkspaceMode::Editor, cx);
                 }
-                serialize_workspace = false;
             }
             pane::Event::RemovedItem { item } => {
                 if item.project_path(cx).is_some_and(|path| self.is_deleted_history_path(&path, cx)) {
@@ -3980,10 +3865,6 @@ impl Workspace {
                 self.notify_mode(WorkspaceMode::Editor, cx);
             }
             pane::Event::ItemPinned | pane::Event::ItemUnpinned => {}
-        }
-
-        if serialize_workspace {
-            self.serialize_workspace(window, cx);
         }
     }
 
@@ -4170,10 +4051,8 @@ impl Workspace {
         if active_project_path_changed {
             match active_entry.as_ref() {
                 None => self.last_active_project_path = None,
-                Some(path)
-                    if !self.is_deleted_history_path(path, cx) && self.remember_navigation_history_path(path, cx) =>
-                {
-                    self.serialize_workspace(window, cx);
+                Some(path) if !self.is_deleted_history_path(path, cx) => {
+                    self.remember_navigation_history_path(path, cx);
                 }
                 Some(_) => {}
             }
@@ -4340,31 +4219,9 @@ impl Workspace {
         (!paths.is_empty()).then(|| ProjectLocation::new(&paths))
     }
 
-    /// Bypass the serialization throttle and write the workspace state now.
-    /// Returns a task the caller can await to ensure the write completes before
-    /// the process exits.
-    pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        self._schedule_serialize_workspace.take();
-        self._serialize_workspace_task.take();
-        self.serialize_workspace_internal(window, cx)
-    }
-
     pub fn root_paths(&self, cx: &App) -> Vec<Arc<Path>> {
         let project = self.project().read(cx);
         project.visible_worktrees(cx).map(|worktree| worktree.read(cx).abs_path()).collect::<Vec<_>>()
-    }
-
-    fn remove_panes(&mut self, member: Member, window: &mut Window, cx: &mut Context<Workspace>) {
-        match member {
-            Member::Axis(PaneAxis { members, .. }) => {
-                for child in &members {
-                    self.remove_panes(child.clone(), window, cx)
-                }
-            }
-            Member::Pane(pane) => {
-                self.force_remove_pane(&pane, &None, window, cx);
-            }
-        }
     }
 
     fn force_remove_pane(
@@ -4394,73 +4251,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn serialize_workspace(&mut self, window: &Window, cx: &Context<Self>) {
-        if self._schedule_serialize_workspace.is_none() {
-            self._schedule_serialize_workspace = Some(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(SERIALIZATION_THROTTLE_TIME).await;
-                this.update_in(cx, |this, window, cx| {
-                    this._serialize_workspace_task = Some(this.serialize_workspace_internal(window, cx));
-                    this._schedule_serialize_workspace.take();
-                })
-                .log_err();
-            }));
-        }
-    }
-
-    /// Writes this workspace's state to `.intellied/workspace.json` in its first root
-    /// folder. Workspaces without root folders aren't persisted.
-    fn serialize_workspace_internal(&mut self, window: &Window, cx: &Context<Self>) -> Task<()> {
-        if self.restoring_workspace {
-            return Task::ready(());
-        }
-        let Some(location) = self.project_location(cx) else {
-            return Task::ready(());
-        };
-        let Some(root) = location.paths.into_iter().next() else {
-            return Task::ready(());
-        };
-
-        fn build_serialized_pane_group(
-            pane_group: &Member,
-            workspace: &Workspace,
-            window: &Window,
-            cx: &App,
-        ) -> SerializedPaneGroup {
-            match pane_group {
-                Member::Axis(PaneAxis { axis, members, flexes, bounding_boxes: _ }) => SerializedPaneGroup::Group {
-                    axis: *axis,
-                    children: members
-                        .iter()
-                        .map(|member| build_serialized_pane_group(member, workspace, window, cx))
-                        .collect::<Vec<_>>(),
-                    flexes: Some(flexes.lock().clone()),
-                },
-                Member::Pane(pane_handle) => {
-                    SerializedPaneGroup::Pane(serialize_pane_handle(pane_handle, workspace, window, cx))
-                }
-            }
-        }
-
-        let serialized_workspace = SerializedWorkspace {
-            center_group: build_serialized_pane_group(&self.center.root, self, window, cx),
-            docks: self.capture_dock_state(window, cx),
-            recent_navigation_history: self.persisted_recent_navigation_history.clone(),
-            terminal: self.terminal_layout_to_save(cx),
-        };
-        let Some(json) = serde_json::to_string_pretty(&serialized_workspace).log_err() else {
-            return Task::ready(());
-        };
-        if self.last_serialized_state.as_ref() == Some(&json) {
-            return Task::ready(());
-        }
-        self.last_serialized_state = Some(json.clone());
-
-        let write = persistence::write_workspace_state(&self.project, &root, json, cx);
-        cx.background_spawn(async move {
-            write.await.with_context(|| format!("saving workspace state for {root:?}")).log_err();
-        })
-    }
-
     fn update_history(&self, cx: &mut App) {
         let Some(location) = self.project_location(cx) else {
             return;
@@ -4473,112 +4263,6 @@ impl Workspace {
                 this.update_history(HistoryManagerEntry::new(&location.path_list()), cx);
             });
         }
-    }
-
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn load_workspace(
-        serialized_workspace: SerializedWorkspace,
-        paths_to_open: Vec<Option<ProjectPath>>,
-        window: &Window,
-        cx: &Context<Workspace>,
-    ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
-        cx.spawn_in(window, async move |workspace, cx| {
-            let recent_navigation_history = serialized_workspace.recent_navigation_history.clone();
-            let terminal_layout = serialized_workspace.terminal.clone();
-            workspace.update(cx, |workspace, _| {
-                workspace.persisted_recent_navigation_history = recent_navigation_history;
-                if matches!(workspace.terminal_layout, TerminalLayout::Pending(_)) {
-                    workspace.terminal_layout = TerminalLayout::Pending(terminal_layout);
-                }
-                workspace.restoring_workspace = true;
-            })?;
-            let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
-
-            let mut center_group = None;
-            let mut center_items = None;
-
-            // Traverse the splits tree and add to things
-            if let Some((group, active_pane, items)) =
-                serialized_workspace.center_group.deserialize(&project, workspace.clone(), cx).await
-            {
-                center_items = Some(items);
-                center_group = Some((group, active_pane))
-            }
-
-            let mut items_by_project_path = FxHashMap::default();
-            cx.update(|_, cx| {
-                for item in center_items.unwrap_or_default().into_iter().flatten() {
-                    if let Some(project_path) = item.project_path(cx) {
-                        items_by_project_path.insert(project_path, item);
-                    }
-                }
-            })?;
-
-            let opened_items = paths_to_open
-                .into_iter()
-                .map(|path_to_open| path_to_open.and_then(|path_to_open| items_by_project_path.remove(&path_to_open)))
-                .collect::<Vec<_>>();
-
-            // Remove old panes from workspace panes list
-            workspace.update_in(cx, |workspace, window, cx| {
-                if let Some((center_group, active_pane)) = center_group {
-                    workspace.remove_panes(workspace.center.root.clone(), window, cx);
-
-                    // Swap workspace center group
-                    workspace.center = PaneGroup::with_root(center_group);
-                    workspace.center.set_is_center(true);
-                    workspace.center.mark_positions(cx);
-
-                    // Only one pane stays zoomed, and it covers the others, so
-                    // it is the one to activate.
-                    let zoomed_pane =
-                        workspace.center.panes().into_iter().find(|pane| pane.read(cx).is_zoomed()).cloned();
-                    for pane in workspace.center.panes() {
-                        if Some(pane) != zoomed_pane.as_ref() && pane.read(cx).is_zoomed() {
-                            pane.update(cx, |pane, cx| pane.set_zoomed(false, cx));
-                        }
-                    }
-                    if let Some(zoomed_pane) = &zoomed_pane {
-                        workspace.zoomed = Some(zoomed_pane.downgrade().into());
-                        workspace.zoomed_position = None;
-                        cx.emit(Event::ZoomChanged);
-                    }
-
-                    if let Some(active_pane) = restored_active_pane(active_pane, zoomed_pane) {
-                        workspace.set_active_pane(&active_pane, window, cx);
-                        cx.focus_self(window);
-                    } else {
-                        workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
-                    }
-                }
-
-                let docks = serialized_workspace.docks;
-
-                for (dock, serialized_dock) in &mut [
-                    (&mut workspace.right_dock, docks.right),
-                    (&mut workspace.left_dock, docks.left),
-                    (&mut workspace.bottom_dock, docks.bottom),
-                ] {
-                    dock.update(cx, |dock, cx| {
-                        dock.restore_serialized_state(serialized_dock.clone(), window, cx);
-                    });
-                }
-
-                workspace.restoring_workspace = false;
-                cx.notify();
-            })?;
-
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    workspace.serialize_workspace(window, cx);
-
-                    // Ensure that we mark the window as edited if we did load dirty items
-                    workspace.update_window_edited(window, cx);
-                })
-                .ok();
-
-            Ok(opened_items)
-        })
     }
 
     pub fn key_context(&self, cx: &App) -> KeyContext {
@@ -5127,8 +4811,6 @@ impl Workspace {
                 return anyhow::Ok(());
             }
 
-            flush_windows_serialization(&[window_handle], cx).await;
-
             window_handle
                 .update(cx, |_, window, _cx| {
                     window.remove_window();
@@ -5271,48 +4953,13 @@ fn window_bounds_env_override() -> Option<Bounds<Pixels>> {
 
 #[allow(clippy::type_complexity)]
 fn open_items(
-    serialized_workspace: Option<SerializedWorkspace>,
-    mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+    project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
     window: &Window,
     cx: &Context<Workspace>,
 ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
-    let restored_items = serialized_workspace.map(|serialized_workspace| {
-        Workspace::load_workspace(
-            serialized_workspace,
-            project_paths_to_open.iter().map(|(_, project_path)| project_path).cloned().collect(),
-            window,
-            cx,
-        )
-    });
-
     cx.spawn_in(window, async move |workspace, cx| {
-        let mut opened_items = Vec::with_capacity(project_paths_to_open.len());
-
-        if let Some(restored_items) = restored_items {
-            let restored_items = restored_items.await?;
-
-            let restored_project_paths = restored_items
-                .iter()
-                .filter_map(|item| cx.update(|_, cx| item.as_ref()?.project_path(cx)).ok().flatten())
-                .collect::<FxHashSet<_>>();
-
-            for restored_item in restored_items {
-                opened_items.push(restored_item.map(Ok));
-            }
-
-            project_paths_to_open.iter_mut().for_each(|(_, project_path)| {
-                if let Some(project_path_to_open) = project_path
-                    && restored_project_paths.contains(project_path_to_open)
-                {
-                    *project_path = None;
-                }
-            });
-        } else {
-            for _ in 0..project_paths_to_open.len() {
-                opened_items.push(None);
-            }
-        }
-        assert!(opened_items.len() == project_paths_to_open.len());
+        let mut opened_items: Vec<Option<Result<Box<dyn ItemHandle>>>> =
+            (0..project_paths_to_open.len()).map(|_| None).collect();
 
         let tasks = project_paths_to_open.into_iter().enumerate().map(|(ix, (abs_path, project_path))| {
             let workspace = workspace.clone();
@@ -5631,50 +5278,6 @@ actions!(
     ]
 );
 
-fn serialize_pane_handle(
-    pane_handle: &Entity<Pane>,
-    workspace: &Workspace,
-    window: &Window,
-    cx: &App,
-) -> SerializedPane {
-    let (items, active, pinned_count, zoomed) = {
-        let pane = pane_handle.read(cx);
-        let active_item_id = pane.active_item().map(|item| item.item_id());
-        // Pinned tabs are the leading tabs of a pane, so the pinned count has to
-        // shrink along with every pinned item that is dropped here. Otherwise a
-        // tab that was not pinned would take the dropped item's slot and come
-        // back pinned on the next restore.
-        let pinned_region = 0..pane.pinned_count();
-        let mut pinned_count = pane.pinned_count();
-        let items = pane
-            .items()
-            .enumerate()
-            .filter_map(|(index, handle)| {
-                let in_state_dir = handle
-                    .project_path(cx)
-                    .is_some_and(|project_path| persistence::is_in_workspace_state_dir(&project_path.path));
-                let serializable = handle.to_serializable_item_handle(cx).filter(|_| !in_state_dir);
-                let serialized = serializable.and_then(|serializable| {
-                    Some(SerializedItem {
-                        kind: serializable.serialized_item_kind().to_string(),
-                        state: serializable.serialize(workspace, cx)?,
-                        active: Some(handle.item_id()) == active_item_id,
-                        preview: pane.is_active_preview_item(handle.item_id()),
-                    })
-                });
-                if serialized.is_none() && pinned_region.contains(&index) {
-                    pinned_count -= 1;
-                }
-                serialized
-            })
-            .collect::<Vec<_>>();
-
-        (items, pane.has_focus(window, cx), pinned_count, pane.is_zoomed())
-    };
-
-    SerializedPane::new(items, active, pinned_count, zoomed)
-}
-
 pub fn workspace_windows(cx: &App) -> Vec<WindowHandle<Workspace>> {
     cx.windows().into_iter().filter_map(|window| window.downcast::<Workspace>()).collect()
 }
@@ -5894,7 +5497,6 @@ pub async fn prepare_windows_to_quit(workspace_windows: &[WindowHandle<Workspace
     }
 
     if cancelled {
-        flush_windows_serialization(&prepared_windows, cx).await;
         for window in prepared_windows {
             window
                 .update(cx, |_, window, _cx| {
@@ -5904,9 +5506,6 @@ pub async fn prepare_windows_to_quit(workspace_windows: &[WindowHandle<Workspace
         }
         return false;
     }
-
-    // Flush all pending workspace serialization before quitting.
-    flush_windows_serialization(workspace_windows, cx).await;
 
     true
 }
@@ -5938,33 +5537,6 @@ pub(crate) async fn prepare_window_to_close(
     }
 
     prepared
-}
-
-pub async fn flush_windows_serialization(workspace_windows: &[WindowHandle<Workspace>], cx: &mut AsyncApp) {
-    let flush_tasks = collect_flush_tasks(workspace_windows, cx);
-    futures::future::join_all(flush_tasks).await;
-}
-
-fn flush_windows_serialization_on_quit(cx: &mut App) -> impl Future<Output = ()> + use<> {
-    let workspace_windows =
-        cx.windows().into_iter().filter_map(|window| window.downcast::<Workspace>()).collect::<Vec<_>>();
-    let flush_tasks = collect_flush_tasks(&workspace_windows, cx);
-    async move {
-        futures::future::join_all(flush_tasks).await;
-    }
-}
-
-fn collect_flush_tasks(workspace_windows: &[WindowHandle<Workspace>], cx: &mut impl AppContext) -> Vec<Task<()>> {
-    let mut flush_tasks = Vec::new();
-    for window in workspace_windows {
-        window
-            .update(cx, |workspace, window, cx| {
-                flush_tasks.push(workspace.flush_serialization(window, cx));
-            })
-            .with_context(|| format!("flushing pending serialization for window {:?}", window.window_id()))
-            .log_err();
-    }
-    flush_tasks
 }
 
 fn parse_pixel_position_env_var(value: &str) -> Option<Point<Pixels>> {
@@ -6103,12 +5675,6 @@ pub fn with_active_or_new_workspace(
     }
 }
 
-/// The pane to activate when restoring a pane tree: the zoomed one, since it
-/// covers the others, else the one saved as active.
-pub(crate) fn restored_active_pane<T>(active: Option<T>, zoomed: Option<T>) -> Option<T> {
-    zoomed.or(active)
-}
-
 /// A dock is hidden when something other than that dock is zoomed.
 fn hidden_by_zoom(zoomed: bool, zoomed_position: Option<DockPosition>, position: DockPosition) -> bool {
     zoomed && zoomed_position != Some(position)
@@ -6128,16 +5694,6 @@ mod tests {
         // The built-in keymap binds `cmd-1` / `cmd-2` by these names.
         assert_eq!(Editor::name_for_type(), "mode::Editor");
         assert_eq!(GitHistory::name_for_type(), "mode::GitHistory");
-    }
-
-    #[test]
-    fn test_restored_active_pane() {
-        use super::restored_active_pane;
-
-        assert_eq!(restored_active_pane(Some(1), None), Some(1));
-        assert_eq!(restored_active_pane(Some(1), Some(2)), Some(2));
-        assert_eq!(restored_active_pane(None, Some(2)), Some(2));
-        assert_eq!(restored_active_pane::<i32>(None, None), None);
     }
 
     #[test]

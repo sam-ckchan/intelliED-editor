@@ -80,7 +80,7 @@
 - A library is listed in the panel, and held strongly, once one of its files
   becomes the active item. Until then it lives only as long as something
   references it, so crates that only appear in inlay hints or hovers don't
-  pile up. Libraries are not persisted; restoring a tab brings its library back.
+  pile up. Libraries are not persisted.
 - The panel groups all listed libraries under one collapsible
   "External Libraries" row after the project roots. Each library is a
   package-icon root, sorted by name and nested one level under that row.

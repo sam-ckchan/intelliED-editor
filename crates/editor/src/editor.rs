@@ -39,7 +39,6 @@ mod linked_editing_ranges;
 mod lsp_ext;
 mod mouse_context_menu;
 pub mod movement;
-mod persistence;
 mod runnables;
 mod rust_analyzer_ext;
 pub mod scroll;
@@ -709,7 +708,6 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalBlameRenderer(Arc::new(())));
 
     workspace::register_project_item::<Editor>(cx);
-    workspace::register_serializable_item::<Editor>(cx);
 
     cx.observe_new(|workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Context<Workspace>| {
         workspace.register_action(Editor::new_file);
@@ -1281,7 +1279,6 @@ pub struct Editor {
     auto_replace_emoji_shortcode: bool,
     jsx_tag_auto_close_enabled_in_any_buffer: bool,
     show_git_blame_gutter: bool,
-    serialize_buffer: bool,
     blame: Option<Entity<GitBlame>>,
     blame_subscription: Option<Subscription>,
     #[allow(clippy::type_complexity)]
@@ -2161,7 +2158,6 @@ impl Editor {
             in_leading_whitespace: false,
             custom_context_menu: None,
             show_git_blame_gutter: false,
-            serialize_buffer: !is_minimap,
             blame: None,
             blame_subscription: None,
 
@@ -2784,10 +2780,6 @@ impl Editor {
 
     pub const fn set_use_selection_highlight(&mut self, highlight: bool) {
         self.use_selection_highlight = highlight;
-    }
-
-    pub const fn set_should_serialize(&mut self, should_serialize: bool) {
-        self.serialize_buffer = should_serialize;
     }
 
     pub const fn set_use_modal_editing(&mut self, to: bool) {

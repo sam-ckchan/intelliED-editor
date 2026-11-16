@@ -3,7 +3,6 @@ use std::any::TypeId;
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
 use editor::DiffHunkRenderer;
@@ -60,7 +59,6 @@ use ui::prelude::h_flex;
 use ui::prelude::h_group_sm;
 use ui::prelude::rems_from_px;
 use workspace::ItemNavHistory;
-use workspace::SerializableItem;
 use workspace::ToolbarItemEvent;
 use workspace::ToolbarItemLocation;
 use workspace::ToolbarItemView;
@@ -131,11 +129,6 @@ pub struct StagedDiff {
 }
 
 impl StagedDiff {
-    pub(crate) fn register(workspace: &Workspace, cx: &mut Context<Workspace>) {
-        let _ = workspace;
-        workspace::register_serializable_item::<Self>(cx);
-    }
-
     pub fn deploy_at(
         workspace: &mut Workspace,
         entry: Option<GitStatusEntry>,
@@ -357,33 +350,6 @@ impl Item for StagedDiff {
 
     fn added_to_workspace(&mut self, workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.added_to_workspace(workspace, window, cx));
-    }
-}
-
-impl SerializableItem for StagedDiff {
-    fn serialized_item_kind() -> &'static str {
-        "StagedDiff"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        _state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        window.spawn(cx, async move |cx| {
-            let workspace = workspace.upgrade().context("workspace gone")?;
-            cx.update(|window, cx| Ok(cx.new(|cx| Self::new(project, workspace, window, cx))))?
-        })
-    }
-
-    fn serialize(&self, _: &Workspace, _: &App) -> Option<serde_json::Value> {
-        Some(serde_json::Value::Null)
-    }
-
-    fn should_serialize(&self, _: &Self::Event) -> bool {
-        false
     }
 }
 

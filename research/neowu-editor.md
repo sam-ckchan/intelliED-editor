@@ -19,3 +19,5 @@
 - Keep: GPUI rendering and performance work, editor core, LSP and git correctness fixes.
 - Drop: upstream's personal look and workflow (theme, layout, keymap, modes) where intelliED follows IntelliJ /
   OpenIDEA instead, and features this project doesn't use.
+- Drop: per-project workspace persistence (`workspace.json`, `SerializableItem`, terminal layout saving). Removed
+  here; when merging, discard upstream changes to it rather than re-adding it.

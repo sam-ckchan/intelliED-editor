@@ -16,30 +16,19 @@ migrator, or Vim/Helix mode.
 ## Behaviour
 
 - There is no database (no SQLite, key-value store, or `db`/`sqlez`/`session`
-  crates). App state lives in two JSON files:
-  - `~/.local/share/intelliED/projects.json`: recent projects (local root folders in open
-    order), most recent first and
-    capped at 100, each flagged `open` while it has a window (the open list
-    is the recents, not a separate list). Window bounds are not saved. It is
-    read once at launch; unreadable contents count as empty. Every change
-    rewrites the whole file. A project moves to the front of the recents when
-    opened or its window is focused.
-    There is no Remote Servers modal.
-  - `<first root folder>/.intellied/workspace.json`, per project: the pane tree with
-    each tab's kind and its own JSON state, pinned/active/preview tabs, which
-    pane is zoomed, dock visibility/active panel/zoom, and recent navigation
-    history. A restored zoomed pane comes back zoomed and active.
-    Unreadable files are ignored.
-    Identical contents aren't rewritten. Windows with no root folder aren't
-    persisted.
-- Tabs persist only their own state. An editor tab on a file keeps only its
-  path: on restore the file is read from disk, and nothing else (scroll,
-  selections, folds, unsaved edits) is kept, so editing or scrolling a file
-  doesn't rewrite `workspace.json`. Untitled buffers aren't persisted at all.
-  Image and markdown-preview tabs keep their path (and preview mode), branch
-  diffs their base, and other git diff tabs nothing. Tabs on files inside a
-  root folder's `.intellied/` aren't persisted at all: it's project config, and
-  recording a tab on `workspace.json` would rewrite the file it shows.
+  crates). App state lives in one JSON file, outside every project:
+  `~/.local/share/intelliED/projects.json`: recent projects (local root folders in open
+  order), most recent first and
+  capped at 100, each flagged `open` while it has a window (the open list
+  is the recents, not a separate list). Window bounds are not saved. It is
+  read once at launch; unreadable contents count as empty. Every change
+  rewrites the whole file. A project moves to the front of the recents when
+  opened or its window is focused.
+  There is no Remote Servers modal.
+- No per-project layout: no layout file is written into project folders (the
+  former `.intellied/workspace.json` is gone). A project always opens with
+  the default layout: no tabs restored, default docks, an empty Terminal mode
+  and empty Back/Forward history, which then lives only as long as the window.
 - No hot exit: unsaved edits are never persisted. Closing a window (with or
   without a root folder) or quitting prompts to save its dirty buffers,
   untitled ones included.
@@ -215,13 +204,9 @@ migrator, or Vim/Helix mode.
 - Terminal-panel (dock) terminals keep no persisted state: they and their
   splits are not restored after a restart, and the panel opens a fresh shell
   when it is first shown empty.
-- Terminal mode's layout is saved in `.intellied/workspace.json` (`terminal`): its
-  splits, which pane is zoomed (restored zoomed and active) and, per tab, the
-  shell's working directory. Shells start afresh there, without output,
-  processes or custom titles. Restoring is lazy: nothing starts until terminal
-  mode is first shown in the window, and until then the saved layout is
-  written back unchanged. A directory that no longer exists falls back to the
-  default. With no terminals left, nothing is saved.
+- Terminal mode keeps no persisted state either: its terminals and splits are
+  not restored after a restart. No shell starts until the mode is first shown
+  in the window.
 - App-level actions (quit, about, font size, `NoAction`/`Unbind`, ...)
   use the `intellied` namespace (`intellied::Quit`, shown as "intellied: quit"), not upstream's
   `zed`. Keymaps using `zed::*` names do not resolve.

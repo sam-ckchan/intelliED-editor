@@ -36,7 +36,6 @@ use ui::Label;
 use ui::LabelCommon;
 
 use crate::ItemNavHistory;
-use crate::SerializableItemRegistry;
 use crate::Workspace;
 use crate::invalid_item_view::InvalidItemView;
 use crate::pane::Pane;
@@ -279,48 +278,6 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     }
 }
 
-pub trait SerializableItem: Item {
-    fn serialized_item_kind() -> &'static str;
-
-    fn deserialize(
-        _project: Entity<Project>,
-        _workspace: WeakEntity<Workspace>,
-        _state: serde_json::Value,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<Result<Entity<Self>>>;
-
-    /// The state `.intellied/workspace.json` keeps for this tab, or `None` to leave the
-    /// tab out.
-    fn serialize(&self, workspace: &Workspace, cx: &App) -> Option<serde_json::Value>;
-
-    /// Whether `event` changed state that `serialize` saves.
-    fn should_serialize(&self, event: &Self::Event) -> bool;
-}
-
-pub trait SerializableItemHandle: ItemHandle {
-    fn serialized_item_kind(&self) -> &'static str;
-    fn serialize(&self, workspace: &Workspace, cx: &App) -> Option<serde_json::Value>;
-    fn should_serialize(&self, event: &dyn Any, cx: &App) -> bool;
-}
-
-impl<T> SerializableItemHandle for Entity<T>
-where
-    T: SerializableItem,
-{
-    fn serialized_item_kind(&self) -> &'static str {
-        T::serialized_item_kind()
-    }
-
-    fn serialize(&self, workspace: &Workspace, cx: &App) -> Option<serde_json::Value> {
-        self.read(cx).serialize(workspace, cx)
-    }
-
-    fn should_serialize(&self, event: &dyn Any, cx: &App) -> bool {
-        event.downcast_ref::<T::Event>().is_some_and(|event| self.read(cx).should_serialize(event))
-    }
-}
-
 pub trait ItemHandle: 'static + Send {
     fn item_focus_handle(&self, cx: &App) -> FocusHandle;
     fn tab_content(&self, params: TabContentParams, window: &Window, cx: &App) -> AnyElement;
@@ -371,7 +328,6 @@ pub trait ItemHandle: 'static + Send {
     ) -> Task<Result<()>>;
     fn reload(&self, project: Entity<Project>, window: &mut Window, cx: &mut App) -> Task<Result<()>>;
     fn act_as_type(&self, type_id: TypeId, cx: &App) -> Option<AnyEntity>;
-    fn to_serializable_item_handle(&self, cx: &App) -> Option<Box<dyn SerializableItemHandle>>;
     fn on_release(&self, cx: &mut App, callback: Box<dyn FnOnce(&mut App) + Send>) -> gpui::Subscription;
     fn to_searchable_item_handle(&self, cx: &App) -> Option<Box<dyn SearchableItemHandle>>;
     fn show_toolbar(&self, cx: &App) -> bool;
@@ -493,10 +449,6 @@ impl<T: Item> ItemHandle for Entity<T> {
             this.added_to_workspace(workspace, window, cx);
         });
 
-        if self.to_serializable_item_handle(cx).is_some() {
-            workspace.serialize_workspace(window, cx);
-        }
-
         let old_item_pane = workspace.panes_by_item.insert(self.item_id(), pane.downgrade());
 
         if old_item_pane.is_none() {
@@ -509,12 +461,6 @@ impl<T: Item> ItemHandle for Entity<T> {
                     } else {
                         return;
                     };
-
-                    if let Some(item) = item.to_serializable_item_handle(cx)
-                        && item.should_serialize(event, cx)
-                    {
-                        workspace.serialize_workspace(window, cx);
-                    }
 
                     T::to_item_events(event, &mut |event| match event {
                         ItemEvent::CloseItem => {
@@ -589,10 +535,6 @@ impl<T: Item> ItemHandle for Entity<T> {
             })
             .detach();
         }
-
-        cx.defer_in(window, |workspace, window, cx| {
-            workspace.serialize_workspace(window, cx);
-        });
     }
 
     fn deactivated(&self, window: &mut Window, cx: &mut App) {
@@ -697,10 +639,6 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn downgrade_item(&self) -> Box<dyn WeakItemHandle> {
         Box::new(self.downgrade())
-    }
-
-    fn to_serializable_item_handle(&self, cx: &App) -> Option<Box<dyn SerializableItemHandle>> {
-        SerializableItemRegistry::view_to_serializable_item_handle(self.to_any_view(), cx)
     }
 
     fn preserve_preview(&self, cx: &App) -> bool {

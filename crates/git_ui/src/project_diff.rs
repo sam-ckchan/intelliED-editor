@@ -2,7 +2,6 @@ use std::any::Any;
 use std::any::TypeId;
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use anyhow::Result;
 use buffer_diff::DiffHunkSecondaryStatus;
 use ed_actions::git as git_actions;
@@ -63,7 +62,6 @@ use ui::prelude::h_flex;
 use ui::prelude::h_group_sm;
 use ui::prelude::rems;
 use workspace::ItemNavHistory;
-use workspace::SerializableItem;
 use workspace::ToolbarItemEvent;
 use workspace::ToolbarItemLocation;
 use workspace::ToolbarItemView;
@@ -108,7 +106,7 @@ pub struct ProjectDiff {
 }
 
 impl ProjectDiff {
-    pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    pub(crate) fn register(workspace: &mut Workspace) {
         workspace.register_action(Self::deploy);
         workspace.register_action(|workspace, _: &git_actions::ViewUncommittedChanges, window, cx| {
             Self::deploy_at(workspace, None, window, cx);
@@ -122,7 +120,6 @@ impl ProjectDiff {
         workspace.register_action(|workspace, _: &Add, window, cx| {
             Self::deploy_at(workspace, None, window, cx);
         });
-        workspace::register_serializable_item::<ProjectDiff>(cx);
     }
 
     fn deploy(workspace: &mut Workspace, _: &Diff, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -432,38 +429,6 @@ impl Item for ProjectDiff {
 impl Render for ProjectDiff {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.diff.clone())
-    }
-}
-
-impl SerializableItem for ProjectDiff {
-    fn serialized_item_kind() -> &'static str {
-        "ProjectDiff"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        _state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        window.spawn(cx, async move |cx| {
-            cx.update(|window, cx| {
-                let git_store = project.read(cx).git_store().clone();
-                let branch_diff =
-                    cx.new(|cx| diff_buffer_list::DiffBufferList::new(DiffBase::Head, git_store, None, cx));
-                let workspace = workspace.upgrade().context("workspace gone")?;
-                anyhow::Ok(cx.new(|cx| ProjectDiff::new_impl(branch_diff, project, workspace, window, cx)))
-            })?
-        })
-    }
-
-    fn serialize(&self, _: &Workspace, _: &App) -> Option<serde_json::Value> {
-        Some(serde_json::Value::Null)
-    }
-
-    fn should_serialize(&self, _: &Self::Event) -> bool {
-        false
     }
 }
 

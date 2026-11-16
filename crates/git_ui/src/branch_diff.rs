@@ -2,7 +2,6 @@ use std::any::Any;
 use std::any::TypeId;
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use editor::Addon;
@@ -49,7 +48,6 @@ use ui::prelude::div;
 use ui::prelude::h_flex;
 use workspace::ItemHandle;
 use workspace::ItemNavHistory;
-use workspace::SerializableItem;
 use workspace::ToolbarItemEvent;
 use workspace::ToolbarItemLocation;
 use workspace::ToolbarItemView;
@@ -92,12 +90,11 @@ impl Addon for BranchDiffAddon {
 }
 
 impl BranchDiff {
-    pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    pub(crate) fn register(workspace: &mut Workspace) {
         workspace.register_action(|workspace, _: &DeployBranchDiff, window, cx| {
             Self::deploy_branch_diff(workspace, window, cx)
         });
         workspace.register_action(Self::compare_with_branch);
-        workspace::register_serializable_item::<Self>(cx);
     }
 
     pub(crate) fn deploy_branch_diff(workspace: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -409,42 +406,6 @@ impl Item for BranchDiff {
 impl Render for BranchDiff {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.diff.clone())
-    }
-}
-
-impl SerializableItem for BranchDiff {
-    fn serialized_item_kind() -> &'static str {
-        "BranchDiff"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        window.spawn(cx, async move |cx| {
-            let diff_base: DiffBase = serde_json::from_value(state).context("deserializing branch diff state")?;
-            let DiffBase::Merge { base_ref } = diff_base else {
-                anyhow::bail!("expected a merge base for a branch diff");
-            };
-            let workspace = workspace.upgrade().context("workspace gone")?;
-            cx.update(|window, cx| {
-                cx.new(|cx| Self::new_with_base_ref(project, workspace, base_ref, None, None, window, cx))
-            })
-        })
-    }
-
-    fn serialize(&self, _: &Workspace, cx: &App) -> Option<serde_json::Value> {
-        let DiffBase::Merge { base_ref } = self.diff_base(cx).clone() else {
-            return None;
-        };
-        serde_json::to_value(DiffBase::Merge { base_ref }).ok()
-    }
-
-    fn should_serialize(&self, _: &Self::Event) -> bool {
-        false
     }
 }
 

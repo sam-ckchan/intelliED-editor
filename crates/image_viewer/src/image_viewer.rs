@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use workspace::item::ItemBufferKind;
 use workspace::item::ItemEvent;
 mod image_info;
@@ -7,7 +5,6 @@ mod image_info;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use editor::Editor;
 use editor::EditorEvent;
 use editor::RevealInFileManager;
@@ -45,7 +42,6 @@ use gpui::ScrollWheelEvent;
 use gpui::Style;
 use gpui::Styled;
 use gpui::Subscription;
-use gpui::Task;
 use gpui::WeakEntity;
 use gpui::Window;
 use gpui::actions;
@@ -58,7 +54,6 @@ use gpui::size;
 use language::File as _;
 use project::ImageItem;
 use project::Project;
-use project::ProjectPath;
 use project::image_store::ImageItemEvent;
 use ui::Tooltip;
 use ui::prelude::ActiveTheme;
@@ -83,12 +78,10 @@ use workspace::Pane;
 use workspace::ToolbarItemEvent;
 use workspace::ToolbarItemLocation;
 use workspace::ToolbarItemView;
-use workspace::Workspace;
 use workspace::invalid_item_view::InvalidItemView;
 use workspace::item::Item;
 use workspace::item::ItemHandle;
 use workspace::item::ProjectItem;
-use workspace::item::SerializableItem;
 use workspace::item::TabContentParams;
 
 #[allow(clippy::wildcard_imports)]
@@ -576,46 +569,6 @@ impl Item for ImageView {
     }
 }
 
-impl SerializableItem for ImageView {
-    fn serialized_item_kind() -> &'static str {
-        "ImageView"
-    }
-
-    fn deserialize(
-        project: Entity<Project>,
-        _workspace: WeakEntity<Workspace>,
-        state: serde_json::Value,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<anyhow::Result<Entity<Self>>> {
-        window.spawn(cx, async move |cx| {
-            let SerializedImageView { abs_path } =
-                serde_json::from_value(state).context("deserializing image viewer state")?;
-
-            let (worktree, relative_path) = project
-                .update(cx, |project, cx| project.find_or_create_worktree(abs_path.clone(), false, cx))
-                .await
-                .context("Path not found")?;
-            let worktree_id = worktree.update(cx, |worktree, _cx| worktree.id());
-
-            let project_path = ProjectPath { worktree_id, path: relative_path };
-
-            let image_item = project.update(cx, |project, cx| project.open_image(project_path, cx)).await?;
-
-            cx.update(|window, cx| Ok(cx.new(|cx| ImageView::new(image_item, project, window, cx))))?
-        })
-    }
-
-    fn serialize(&self, _workspace: &Workspace, cx: &App) -> Option<serde_json::Value> {
-        let abs_path = self.image_item.read(cx).abs_path(cx)?;
-        serde_json::to_value(SerializedImageView { abs_path }).log_err()
-    }
-
-    fn should_serialize(&self, _event: &Self::Event) -> bool {
-        false
-    }
-}
-
 impl EventEmitter<()> for ImageView {}
 impl Focusable for ImageView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -926,11 +879,4 @@ impl ToolbarItemView for ImageViewToolbarControls {
 
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<ImageView>(cx);
-    workspace::register_serializable_item::<ImageView>(cx);
-}
-
-/// What `.intellied/workspace.json` keeps for an image tab.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SerializedImageView {
-    abs_path: PathBuf,
 }

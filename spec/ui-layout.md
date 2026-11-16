@@ -175,8 +175,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   - Showing the mode with no terminals starts a shell, except that a repeated
     press of its key while it is shown leaves the mode instead. Closing the last terminal keeps one
     empty pane offering "New Terminal" (`EmptyPaneHints::Terminal`) instead of
-    leaving the mode. The first time the mode is shown in a window it restores
-    the saved layout instead (`configuration.md`).
+    leaving the mode.
   - Tab bars are the exception to
     "no split buttons": `+` (new shell in the project's default directory),
     Split Right (`cmd-d`), Split Down (`cmd-shift-d`), then Zoom. A split

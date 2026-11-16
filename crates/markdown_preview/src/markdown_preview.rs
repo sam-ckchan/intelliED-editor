@@ -8,8 +8,6 @@ pub mod markdown_preview_view;
 mod mermaid_diagrams;
 mod preview_provider;
 
-use crate::markdown_preview_view::MarkdownPreviewView;
-
 actions!(
     markdown,
     [
@@ -37,7 +35,6 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    workspace::register_serializable_item::<MarkdownPreviewView>(cx);
     preview::register_preview_provider(preview_provider::PROVIDER, cx);
 
     cx.observe_new(|workspace: &mut Workspace, _, _| markdown_preview_view::MarkdownPreviewView::register(workspace))

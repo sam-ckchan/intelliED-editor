@@ -145,8 +145,8 @@ IntelliJ's changelists: named groups of changed files, purely local
 bookkeeping that git never sees.
 
 - Stored per repository (per linked worktree) in
-  `<git dir>/intellied/changelists.json`, not in the project's `.intellied/`,
-  so they never show up as an untracked file. One panel owns them; a second
+  `<git dir>/intellied/changelists.json`, inside the git dir, so they never
+  show up as an untracked file. One panel owns them; a second
   window on the same repository would overwrite the other's edits.
 - There is always at least one changelist ("Changes" at first) and exactly one
   active, shown in bold. A changed tracked file belongs to the changelist it

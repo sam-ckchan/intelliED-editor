@@ -182,8 +182,8 @@ downcasts to the item types it cares about, and (re)subscribes to that item.
 - Every panel has one fixed dock (project, git: left; terminal: bottom;
   outline: right). Panels can't be moved: there is no dock position setting,
   "Dock Left/Right/Bottom" menu, or move-panel action.
-- Panels are loaded asynchronously (each panel's `load`) and added when ready; dock layout is restored after all
-  of them (`finish_dock_restoration`).
+- Panels are loaded asynchronously (each panel's `load`) and added when ready; a dock layout carried over from a
+  worktree switch is applied after all of them (`finish_dock_restoration`).
 - Opening or closing a dock is animated visually only: layout jumps to the
   final state at once and a single overlay quad glides over it (`motion::GLIDE`,
   decelerating, no overshoot; open: a background curtain wipes off the panel
@@ -246,12 +246,9 @@ downcasts to the item types it cares about, and (re)subscribes to that item.
 ## Lifecycle
 
 - `Workspace::new_local` / `open_paths` creates a `Project`, opens a window
-  (or replaces the requesting window's root) with a new `Workspace`, and restores
-  the serialized workspace (panes, items via `SerializableItem`, docks) from
-  the project's `.intellied/workspace.json`.
+  (or replaces the requesting window's root) with a new `Workspace` in the
+  default layout; no per-project layout is saved or restored
+  (`configuration.md`).
 - `observe_new::<Workspace>` in `ed` then adds panels, status bar items and
   workspace actions, and routes the window's close request to its current root
   `Workspace`.
-- An item persists by returning its state from `SerializableItem::serialize`;
-  events it marks with `should_serialize` (and pane, dock and window changes)
-  schedule a debounced rewrite of the whole `.intellied/workspace.json`.

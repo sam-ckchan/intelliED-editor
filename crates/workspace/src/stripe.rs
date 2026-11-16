@@ -80,7 +80,6 @@ impl Workspace {
             window.focus(&panel.activation_focus_handle(cx), cx);
         }
         cx.notify();
-        self.serialize_workspace(window, cx);
     }
 
     /// Shows or hides the tool window names on the stripes, for this session.

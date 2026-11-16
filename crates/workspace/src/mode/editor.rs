@@ -118,7 +118,6 @@ impl Workspace {
                                 );
                             }
                         };
-                        workspace.serialize_workspace(window, cx);
                     }
                 }))
             })
