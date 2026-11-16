@@ -7,6 +7,7 @@ edition.workspace = true
 path = "src/fs.rs"
 
 [dependencies]
+async_macos.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 async-trait.workspace = true
@@ -22,7 +23,6 @@ rope.workspace = true
 rustix.workspace = true
 serde.workspace = true
 slotmap.workspace = true
-smol.workspace = true
 tempfile.workspace = true
 text.workspace = true
 thiserror.workspace = true

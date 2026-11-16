@@ -7,11 +7,11 @@ edition.workspace = true
 path = "src/terminal.rs"
 
 [dependencies]
+async_macos.workspace = true
 alacritty_terminal.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 futures.workspace = true
-futures-lite.workspace = true
 gpui.workspace = true
 itertools.workspace = true
 libc.workspace = true
