@@ -75,6 +75,9 @@ Metal, so the OS sees no UI structure; the app reports what it painted itself.
   (GPUI's fallback prompt) instead of as an `NSAlert`, so `tree` shows their
   message and buttons and `click --text` answers them. Native open / save
   file dialogs are still native and can't be driven.
+- `resize <width> <height>` sets the window's content size (logical px) and
+  returns once it has settled, to test layout and presentation across sizes
+  without accessibility scripting.
 - `wait` polls `tree` for an element or text to appear or disappear, or for
   focus to move to an id.
 - `state` lists the editor panes and, separately, the Git History and
