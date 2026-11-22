@@ -1444,7 +1444,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_apple"
+name = "gpui_macos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1456,30 +1456,6 @@ dependencies = [
  "etagere",
  "futures",
  "gpui",
- "image",
- "log",
- "objc2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "objc2-foundation",
- "objc2-metal",
- "objc2-quartz-core",
- "parking_lot",
- "rustc-hash",
- "smallvec",
-]
-
-[[package]]
-name = "gpui_macos"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block2",
- "dispatch2",
- "futures",
- "gpui",
- "gpui_apple",
  "gpui_util",
  "image",
  "itertools",
@@ -1488,10 +1464,13 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-text",
  "objc2-foundation",
+ "objc2-metal",
  "objc2-quartz-core",
  "parking_lot",
  "raw-window-handle",
+ "rustc-hash",
  "smallvec",
  "strum",
  "uuid",

@@ -96,20 +96,10 @@ const PATH_TEXTURE_IDLE_LIFETIME: Duration = Duration::from_secs(10);
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
-pub type Context = Arc<Mutex<InstanceBufferPool>>;
-pub type Renderer = MetalRenderer;
+pub(crate) type Context = Arc<Mutex<InstanceBufferPool>>;
+pub(crate) type Renderer = MetalRenderer;
 
-pub fn new_renderer(
-    context: self::Context,
-    _native_window: *mut c_void,
-    _native_view: *mut c_void,
-    _bounds: gpui::Size<f32>,
-    transparent: bool,
-) -> Renderer {
-    MetalRenderer::new(context, transparent)
-}
-
-pub struct InstanceBufferPool {
+pub(crate) struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<Retained<Buffer>>,
 }
@@ -163,14 +153,13 @@ enum DisplayLinkMode {
     Attached { drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> },
 }
 
-pub struct MetalRenderer {
+pub(crate) struct MetalRenderer {
     device: Retained<Device>,
-    layer: Option<Retained<CAMetalLayer>>,
+    layer: Retained<CAMetalLayer>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
     display_link_mode: DisplayLinkMode,
-    /// For headless rendering, tracks whether output should be opaque.
     opaque: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     paths_rasterization_pipeline_state: Retained<RenderPipelineState>,
@@ -194,22 +183,14 @@ pub struct MetalRenderer {
 }
 
 #[repr(C)]
-pub struct PathRasterizationVertex {
-    pub xy_position: Point<ScaledPixels>,
-    pub st_position: Point<f32>,
-    pub color: Background,
-    pub bounds: Bounds<ScaledPixels>,
+pub(crate) struct PathRasterizationVertex {
+    pub(crate) xy_position: Point<ScaledPixels>,
+    pub(crate) st_position: Point<f32>,
+    pub(crate) color: Background,
+    pub(crate) bounds: Bounds<ScaledPixels>,
 }
 
 impl MetalRenderer {
-    /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
-    pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>, transparent: bool) -> Self {
-        let device = Self::create_device();
-        let layer = CAMetalLayer::new();
-        Self::configure_layer(&layer, &device, transparent);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
-    }
-
     fn configure_layer(layer: &CAMetalLayer, device: &Device, transparent: bool) {
         layer.setDevice(Some(device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -248,12 +229,12 @@ impl MetalRenderer {
         })
     }
 
-    fn new_internal(
-        device: Retained<Device>,
-        layer: Option<Retained<CAMetalLayer>>,
-        opaque: bool,
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    ) -> Self {
+    pub(crate) fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>, transparent: bool) -> Self {
+        let device = Self::create_device();
+        let layer = CAMetalLayer::new();
+        Self::configure_layer(&layer, &device, transparent);
+        let opaque = !transparent;
+
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADERS_SOURCE_FILE), None)
@@ -389,15 +370,15 @@ impl MetalRenderer {
         }
     }
 
-    pub fn layer(&self) -> Option<&CAMetalLayer> {
-        self.layer.as_deref()
+    pub(crate) fn layer(&self) -> &CAMetalLayer {
+        &self.layer
     }
 
-    pub fn layer_ptr(&self) -> *mut CAMetalLayer {
-        self.layer.as_ref().map_or(ptr::null_mut(), |l| Retained::as_ptr(l).cast_mut())
+    pub(crate) fn layer_ptr(&self) -> *mut CAMetalLayer {
+        Retained::as_ptr(&self.layer).cast_mut()
     }
 
-    pub const fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
+    pub(crate) const fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
     }
 
@@ -413,7 +394,7 @@ impl MetalRenderer {
     ///
     /// This is a setter rather than a guard scoped to one frame because the
     /// window releases its lock on the renderer while GPUI draws.
-    pub fn set_frame_drawable(
+    pub(crate) fn set_frame_drawable(
         &mut self,
         drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
     ) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
@@ -429,27 +410,23 @@ impl MetalRenderer {
 
     /// Record whether a `CAMetalDisplayLink` drives the layer. While one
     /// does, frames are drawn only into the drawables it hands out.
-    pub fn set_display_link_attached(&mut self, attached: bool) {
+    pub(crate) fn set_display_link_attached(&mut self, attached: bool) {
         self.display_link_mode =
             if attached { DisplayLinkMode::Attached { drawable: None } } else { DisplayLinkMode::Detached };
     }
 
-    pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
+    pub(crate) fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
         self.presents_with_transaction = presents_with_transaction;
-        if let Some(layer) = &self.layer {
-            layer.setPresentsWithTransaction(presents_with_transaction);
-        }
+        self.layer.setPresentsWithTransaction(presents_with_transaction);
     }
 
-    pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        if let Some(layer) = &self.layer {
-            layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
-        }
-        // Path textures of the old size are stale; the next frame with paths makes new ones.
-        if self.path_intermediate_texture.as_ref().is_some_and(|texture| {
-            texture.width() != size.width.0 as usize || texture.height() != size.height.0 as usize
-        }) {
-            self.release_path_intermediate_textures();
+    pub(crate) fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        self.layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
+        // The drawable size is set again on every resize callback and scale
+        // change, often to the size it already has.
+        if !self.path_intermediate_textures_match(size) {
+            self.path_intermediate_texture = None;
+            self.path_intermediate_msaa_texture = None;
         }
     }
 
@@ -460,39 +437,41 @@ impl MetalRenderer {
 
     /// Frees the path textures when the window goes idle with no path on screen: an idle window
     /// draws no frame that could expire them.
-    pub fn release_unused_path_textures(&mut self) {
+    pub(crate) fn release_unused_path_textures(&mut self) {
         if !self.last_frame_had_paths {
             self.release_path_intermediate_textures();
         }
     }
 
-    /// Makes the path textures for a frame that draws paths, and frees them once no frame has
-    /// drawn a path for a while. They are window-sized (33 MB at 4K) and most frames have no paths.
-    fn prepare_path_intermediate_textures(&mut self, has_paths: bool, size: Size<DevicePixels>, now: Instant) {
+    /// Records whether a frame draws paths, and frees the path textures once no frame has drawn
+    /// a path for a while. `render_frame` makes them on demand; they are window-sized (33 MB at 4K)
+    /// and most frames have no paths.
+    fn note_path_frame(&mut self, has_paths: bool, now: Instant) {
         self.last_frame_had_paths = has_paths;
         if has_paths {
             self.last_path_frame = Some(now);
-            self.update_path_intermediate_textures(size);
         } else if path_textures_expired(self.last_path_frame, now) {
             self.release_path_intermediate_textures();
         }
     }
 
-    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-        // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
-        // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
+    fn path_intermediate_textures_match(&self, size: Size<DevicePixels>) -> bool {
+        self.path_intermediate_texture.as_ref().is_some_and(|texture| {
+            texture.width() == size.width.0 as usize && texture.height() == size.height.0 as usize
+        })
+    }
+
+    /// Path targets are window-sized, so they are allocated by the first
+    /// frame that draws paths rather than with the drawable.
+    fn ensure_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+        if self.path_intermediate_textures_match(size) {
+            return;
+        }
+        // Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
         if size.width.0 <= 0 || size.height.0 <= 0 {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
-            return;
-        }
-
-        // The drawable size is set again on every resize callback and scale
-        // change, often to the size it already has.
-        if self.path_intermediate_texture.as_ref().is_some_and(|texture| {
-            texture.width() == size.width.0 as usize && texture.height() == size.height.0 as usize
-        }) {
             return;
         }
 
@@ -523,24 +502,12 @@ impl MetalRenderer {
         }
     }
 
-    pub fn update_transparency(&mut self, transparent: bool) {
+    pub(crate) fn update_transparency(&mut self, transparent: bool) {
         self.opaque = !transparent;
-        if let Some(layer) = &self.layer {
-            layer.setOpaque(!transparent);
-        }
+        self.layer.setOpaque(!transparent);
     }
 
-    pub const fn destroy(&self) {
-        // nothing to do
-    }
-
-    pub fn draw(&mut self, scene: &Scene) {
-        let layer = if let Some(l) = &self.layer {
-            l.clone()
-        } else {
-            log::error!("draw() called on headless renderer - use render_scene_to_image() instead");
-            return;
-        };
+    pub(crate) fn draw(&mut self, scene: &Scene) {
         let drawable = match &mut self.display_link_mode {
             DisplayLinkMode::Attached { drawable } => {
                 let Some(drawable) = drawable.take() else {
@@ -550,8 +517,8 @@ impl MetalRenderer {
                 drawable
             }
             DisplayLinkMode::Detached => {
-                let Some(drawable) = layer.nextDrawable() else {
-                    log::error!("failed to retrieve next drawable, drawable size: {:?}", layer.drawableSize());
+                let Some(drawable) = self.layer.nextDrawable() else {
+                    log::error!("failed to retrieve next drawable, drawable size: {:?}", self.layer.drawableSize());
                     return;
                 };
                 drawable
@@ -562,7 +529,7 @@ impl MetalRenderer {
         let texture = drawable.texture();
         let viewport_size: Size<DevicePixels> = size(texture.width().into(), texture.height().into());
 
-        self.prepare_path_intermediate_textures(!scene.paths.is_empty(), viewport_size, Instant::now());
+        self.note_path_frame(!scene.paths.is_empty(), Instant::now());
 
         let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
             Ok(command_buffer) => command_buffer,
@@ -583,14 +550,13 @@ impl MetalRenderer {
     }
 
     /// Render `scene` offscreen at the layer's drawable size and read it back.
-    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
-        let layer = self.layer.as_ref().context("headless renderer has no drawable size")?;
-        let drawable_size = layer.drawableSize();
+    pub(crate) fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+        let drawable_size = self.layer.drawableSize();
         let width = drawable_size.width.ceil() as usize;
         let height = drawable_size.height.ceil() as usize;
         anyhow::ensure!(width > 0 && height > 0, "window has no drawable area");
         let viewport_size: Size<DevicePixels> = size(i32::try_from(width)?.into(), i32::try_from(height)?.into());
-        self.prepare_path_intermediate_textures(!scene.paths.is_empty(), viewport_size, Instant::now());
+        self.note_path_frame(!scene.paths.is_empty(), Instant::now());
 
         let texture_descriptor = MTLTextureDescriptor::new();
         unsafe {
@@ -637,11 +603,14 @@ impl MetalRenderer {
     }
 
     fn render_frame(
-        &self,
+        &mut self,
         scene: &Scene,
         texture: &Texture,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<CommandBuffer>> {
+        if !scene.paths.is_empty() {
+            self.ensure_path_intermediate_textures(viewport_size);
+        }
         let mut writer = InstanceBufferWriter::new(&self.device, &self.instance_buffer_pool, self.is_unified_memory);
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
@@ -1408,8 +1377,8 @@ enum PathRasterizationInputIndex {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[repr(C)]
-pub struct PathSprite {
-    pub bounds: Bounds<ScaledPixels>,
+pub(crate) struct PathSprite {
+    pub(crate) bounds: Bounds<ScaledPixels>,
 }
 
 /// Whether the path textures have gone unused long enough to free.
@@ -1442,40 +1411,37 @@ mod tests {
         assert!(renderer.path_intermediate_texture.is_none());
 
         // A frame without paths allocates nothing; one with paths does, and later ones reuse it.
-        renderer.prepare_path_intermediate_textures(false, initial_size, start);
+        renderer.render_to_image(&Scene::default()).expect("rendered image");
         assert!(renderer.path_intermediate_texture.is_none());
-        renderer.prepare_path_intermediate_textures(true, initial_size, start);
+        renderer.note_path_frame(true, start);
+        renderer.ensure_path_intermediate_textures(initial_size);
         let initial = renderer.path_intermediate_texture.clone().expect("path intermediate texture");
-        renderer.prepare_path_intermediate_textures(true, initial_size, start);
+        renderer.ensure_path_intermediate_textures(initial_size);
         let reused = renderer.path_intermediate_texture.as_ref().expect("reused texture");
         assert_eq!(Retained::as_ptr(&initial), Retained::as_ptr(reused));
 
         // Kept through frames without paths until the idle lifetime passes.
-        renderer.prepare_path_intermediate_textures(false, initial_size, start + PATH_TEXTURE_IDLE_LIFETIME / 2);
+        renderer.note_path_frame(false, start + PATH_TEXTURE_IDLE_LIFETIME / 2);
         assert!(renderer.path_intermediate_texture.is_some());
-        renderer.prepare_path_intermediate_textures(false, initial_size, start + PATH_TEXTURE_IDLE_LIFETIME);
+        renderer.note_path_frame(false, start + PATH_TEXTURE_IDLE_LIFETIME);
         assert!(renderer.path_intermediate_texture.is_none());
         assert!(renderer.path_intermediate_msaa_texture.is_none());
 
         // Going idle frees them at once, unless the last frame still showed a path.
-        renderer.prepare_path_intermediate_textures(true, initial_size, start);
+        renderer.note_path_frame(true, start);
+        renderer.ensure_path_intermediate_textures(initial_size);
         renderer.release_unused_path_textures();
         assert!(renderer.path_intermediate_texture.is_some());
-        renderer.prepare_path_intermediate_textures(false, initial_size, start);
+        renderer.note_path_frame(false, start);
         renderer.release_unused_path_textures();
         assert!(renderer.path_intermediate_texture.is_none());
 
-        // A resize drops textures of the old size; the next path frame makes them at the new one.
-        renderer.prepare_path_intermediate_textures(true, initial_size, start);
-        let resized_size = size(DevicePixels(128), DevicePixels(64));
-        renderer.update_drawable_size(resized_size);
+        // A resize drops textures of the old size; zero-sized ones are never made.
+        renderer.ensure_path_intermediate_textures(initial_size);
+        renderer.update_drawable_size(size(DevicePixels(128), DevicePixels(64)));
         assert!(renderer.path_intermediate_texture.is_none());
-        renderer.prepare_path_intermediate_textures(true, resized_size, start);
-        let resized = renderer.path_intermediate_texture.as_ref().expect("resized texture");
-        assert_eq!((resized.width(), resized.height()), (128, 64));
-        if let Some(msaa) = &renderer.path_intermediate_msaa_texture {
-            assert_eq!((msaa.width(), msaa.height()), (128, 64));
-        }
+        renderer.ensure_path_intermediate_textures(size(DevicePixels(0), DevicePixels(64)));
+        assert!(renderer.path_intermediate_texture.is_none());
     }
 
     #[test]
@@ -1491,8 +1457,7 @@ mod tests {
     fn display_link_mode_consumes_and_clears_drawables() {
         let mut renderer = MetalRenderer::new(Arc::default(), false);
         renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
-        let drawable =
-            renderer.layer().and_then(objc2_quartz_core::CAMetalLayer::nextDrawable).expect("window renderer drawable");
+        let drawable = renderer.layer().nextDrawable().expect("window renderer drawable");
 
         renderer.set_display_link_attached(true);
         assert!(matches!(renderer.display_link_mode, DisplayLinkMode::Attached { drawable: None }));
