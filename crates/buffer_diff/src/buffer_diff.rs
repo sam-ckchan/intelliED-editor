@@ -765,7 +765,7 @@ impl BufferDiffSnapshot {
                 Arc::from(buffer.text_for_range(buffer_offset_range).collect::<String>())
             } else {
                 log::debug!("unstaging hunk {:?}", buffer_offset_range);
-                Arc::from(head_text.chunks_in_range(diff_base_byte_range.clone()).collect::<String>())
+                Arc::from(head_text.chunks_in_range(diff_base_byte_range).collect::<String>())
             };
 
             // Distinct worktree hunks can project to touching index ranges

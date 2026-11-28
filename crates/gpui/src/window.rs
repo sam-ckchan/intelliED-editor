@@ -3978,7 +3978,7 @@ impl Window {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams { image_id: data.id, frame_index };
 
-            self.sprite_atlas.remove(&params.clone().into());
+            self.sprite_atlas.remove(&params.into());
         }
 
         Ok(())

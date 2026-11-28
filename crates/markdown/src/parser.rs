@@ -458,7 +458,7 @@ pub(crate) fn parse_markdown_with_options(text: &str, options: MarkdownOptions) 
                 }
 
                 let mut last_len = parsed.len();
-                let mut ranges = vec![TextRange { source_range: range.clone(), merged_range: 0..last_len, parsed }];
+                let mut ranges = vec![TextRange { source_range: range, merged_range: 0..last_len, parsed }];
 
                 while let Some((pulldown_cmark::Event::Text(_), _)) = parser.peek() {
                     let Some((pulldown_cmark::Event::Text(next_text), next_range)) = parser.next() else {
@@ -466,7 +466,7 @@ pub(crate) fn parse_markdown_with_options(text: &str, options: MarkdownOptions) 
                     };
                     let next_len = last_len + next_text.len();
                     ranges.push(TextRange {
-                        source_range: next_range.clone(),
+                        source_range: next_range,
                         merged_range: last_len..next_len,
                         parsed: next_text,
                     });
@@ -548,7 +548,7 @@ pub(crate) fn parse_markdown_with_options(text: &str, options: MarkdownOptions) 
                         for (range, event) in link_events {
                             state.push_event(range, event);
                         }
-                        state.push_event(link_range.clone(), MarkdownEvent::End(MarkdownTagEnd::Link));
+                        state.push_event(link_range, MarkdownEvent::End(MarkdownTagEnd::Link));
                     }
                 }
 

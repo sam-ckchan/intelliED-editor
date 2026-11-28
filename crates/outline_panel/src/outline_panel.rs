@@ -3522,13 +3522,7 @@ impl OutlinePanel {
                             .iter()
                             .any(|item| matches!(item.entry, PanelEntry::Outline(..) | PanelEntry::Search(_)))
                     {
-                        outline_panel.push_entry(
-                            &mut generation_state,
-                            track_matches,
-                            PanelEntry::Fs(entry.clone()),
-                            0,
-                            cx,
-                        );
+                        outline_panel.push_entry(&mut generation_state, track_matches, PanelEntry::Fs(entry), 0, cx);
                     }
                 }
 
