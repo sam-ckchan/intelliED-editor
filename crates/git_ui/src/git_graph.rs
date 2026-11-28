@@ -152,6 +152,7 @@ use crate::branch_picker;
 use crate::branch_tree::BranchTreeRow;
 use crate::branch_tree::branch_tree_rows;
 use crate::commit_actions;
+use crate::commit_actions::BranchRef;
 use crate::commit_actions::CommitTarget;
 use crate::commit_context_menu::CheckoutRevision;
 use crate::commit_context_menu::CherryPick;
@@ -2413,6 +2414,15 @@ impl GitGraph {
                 has_parent: target.parent_count > 0,
                 has_child: self.child_index(index).is_some(),
                 rebase_in_progress: repository.read(cx).merge.rebase_in_progress,
+                branches: {
+                    let repo = repository.read(cx);
+                    let remote_names: Vec<&str> =
+                        repo.branch_list.iter().filter_map(|branch| branch.remote_name()).collect();
+                    BranchRef::from_decorations(&commit.data.ref_names, &remote_names)
+                },
+                current_branch: repository.read(cx).branch.as_ref().map(|branch| branch.name().to_string()),
+                repository: repository.clone(),
+                workspace: self.workspace.clone(),
             },
             self.focus_handle.clone(),
             window,

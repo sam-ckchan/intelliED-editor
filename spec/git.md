@@ -365,13 +365,32 @@ the selected commit, so the shortcuts also work in the log:
   flatten those); asks first when the commit is already on a remote branch.
 - New Branch… (`cmd-alt-n`: created at the commit and checked out), New
   Tag….
+- Every branch pointing at the commit (local or remote; not tags,
+  `origin/HEAD` or a detached HEAD) adds a "Branch 'name'" submenu before
+  New Branch…, as in IntelliJ:
+  - Checkout (not for the current branch; a remote branch goes through
+    `git switch <name>`, which uses or creates the local tracking branch),
+    New Branch from 'name'…, and for a local branch Checkout and Rebase onto
+    'current' (`rebase <current> <branch>`).
+  - Show Diff with Working Tree (the branch diff from it).
+  - With a current branch other than this one: Rebase 'current' onto 'name'
+    and Merge 'name' into 'current' (`--no-edit`); for a remote branch also
+    Pull into 'current' Using Rebase / Using Merge (`pull <remote> <branch>`).
+    Pull has no terminal (`GIT_TERMINAL_PROMPT=0`), so a remote that needs a
+    typed password fails instead of hanging.
+  - Delete for a local branch other than the current one: `branch -d`,
+    and `-D` only after asking when it isn't fully merged.
+  - Rebase, merge and pull use `--autostash`, so uncommitted changes don't
+    block them. Conflicts stop as usual: the Commit panel shows the rebase
+    or merge in progress.
 - Go to Child Commit (`left`) / Go to Parent Commit (`right`): the nearest
   loaded child, the first parent.
 - While a rebase is stopped, the entries that move HEAD or rewrite history
   are disabled.
 - Left out: Show Repository at Revision, Fixup / Squash Into, Interactive
   Rebase from Here, Push All up to Here, and Open on GitHub (no hosting
-  providers).
+  providers); in the branch submenu, In All Repositories, Compare with
+  'current' and deleting remote branches.
 
 ## Git graph
 

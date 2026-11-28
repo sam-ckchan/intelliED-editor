@@ -140,9 +140,21 @@ pub(crate) fn run(
     window: &Window,
     cx: &App,
 ) {
+    run_with_env(action, args, Vec::new(), repo, workspace, window, cx);
+}
+
+fn run_with_env(
+    action: &'static str,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
     window
         .spawn(cx, async move |cx| {
-            if let Err(error) = run_git(&repo, action, args, Vec::new(), cx).await
+            if let Err(error) = run_git(&repo, action, args, env, cx).await
                 && let Some(workspace) = workspace.upgrade()
             {
                 cx.update(|_, cx| show_error_toast(workspace, action, error, cx)).ok();
@@ -250,21 +262,222 @@ pub(crate) fn new_branch(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let sha = target.sha.to_string();
+    new_branch_from(target.sha.to_string(), target.sha.display_short(), repo, workspace, window, cx);
+}
+
+/// Asks for a name, then creates a branch at `start` and checks it out.
+pub(crate) fn new_branch_from(
+    start: String,
+    start_label: String,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let workspace_handle = cx.weak_entity();
     text_prompt::prompt_for_text(
         workspace,
-        format!("New Branch from {}", target.sha.display_short()),
+        format!("New Branch from {start_label}"),
         String::new(),
         false,
         move |name, window, cx| {
             if !name.is_empty() {
-                run("create branch", args(&["checkout", "-b", &name, &sha]), repo, workspace_handle, window, cx);
+                run("create branch", args(&["checkout", "-b", &name, &start]), repo, workspace_handle, window, cx);
             }
         },
         window,
         cx,
     );
+}
+
+/// A branch pointing at the right-clicked commit, for its "Branch 'name'" submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BranchRef {
+    /// As git shows it: `main`, or `origin/main` for a remote branch.
+    pub name: String,
+    /// The remote and the branch name on it, for a remote branch.
+    pub remote: Option<(String, String)>,
+    pub is_current: bool,
+}
+
+impl BranchRef {
+    /// The branches in a commit's `%D` decorations (`HEAD -> main`, `origin/main`, `tag: v1`, ...).
+    /// `remote_names` are the repository's remotes; `origin/HEAD`, a detached `HEAD` and tags are left out.
+    pub fn from_decorations(decorations: &[SharedString], remote_names: &[&str]) -> Vec<Self> {
+        decorations
+            .iter()
+            .filter_map(|decoration| {
+                let (name, is_current) = match decoration.strip_prefix("HEAD -> ") {
+                    Some(name) => (name, true),
+                    None => (decoration.as_ref(), false),
+                };
+                if name == "HEAD" || name.starts_with("tag: ") || name.ends_with("/HEAD") {
+                    return None;
+                }
+                // The longest matching remote, in case one remote's name prefixes another's.
+                let remote = remote_names
+                    .iter()
+                    .filter_map(|remote| Some((*remote, name.strip_prefix(remote)?.strip_prefix('/')?)))
+                    .max_by_key(|(remote, _)| remote.len())
+                    .map(|(remote, branch)| (remote.to_string(), branch.to_string()));
+                Some(BranchRef { name: name.to_string(), remote, is_current })
+            })
+            .collect()
+    }
+
+    pub const fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Checkout: a local branch is switched to; a remote one through `git switch`, which
+    /// switches to the local branch of that name or creates one tracking the remote.
+    fn checkout_args(&self) -> Vec<String> {
+        match &self.remote {
+            Some((_, branch)) => args(&["switch", branch]),
+            None => args(&["checkout", &self.name]),
+        }
+    }
+
+    /// Checkout and Rebase onto `current`: checks out this (local) branch and rebases it.
+    fn checkout_and_rebase_args(&self, current: &str) -> Vec<String> {
+        args(&["rebase", "--autostash", current, &self.name])
+    }
+
+    /// Rebase the current branch onto this one.
+    fn rebase_current_args(&self) -> Vec<String> {
+        args(&["rebase", "--autostash", &self.name])
+    }
+
+    /// Merge this branch into the current one.
+    fn merge_args(&self) -> Vec<String> {
+        args(&["merge", "--no-edit", "--autostash", &self.name])
+    }
+
+    /// Pull this remote branch into the current one, by rebase or merge.
+    fn pull_args(&self, rebase: bool) -> Option<Vec<String>> {
+        let (remote, branch) = self.remote.as_ref()?;
+        Some(args(&["pull", if rebase { "--rebase" } else { "--no-rebase" }, "--autostash", remote, branch]))
+    }
+
+    fn delete_args(&self, force: bool) -> Vec<String> {
+        args(&["branch", if force { "-D" } else { "-d" }, &self.name])
+    }
+}
+
+pub(crate) fn checkout_branch(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    run("checkout", branch.checkout_args(), repo, workspace, window, cx);
+}
+
+pub(crate) fn checkout_and_rebase(
+    branch: &BranchRef,
+    current: &str,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    run("rebase", branch.checkout_and_rebase_args(current), repo, workspace, window, cx);
+}
+
+pub(crate) fn rebase_current_onto(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    run("rebase", branch.rebase_current_args(), repo, workspace, window, cx);
+}
+
+pub(crate) fn merge_into_current(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    run("merge", branch.merge_args(), repo, workspace, window, cx);
+}
+
+/// Pull runs without a terminal: a remote that needs a typed password fails instead of hanging.
+pub(crate) fn pull_into_current(
+    branch: &BranchRef,
+    rebase: bool,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    if let Some(args) = branch.pull_args(rebase) {
+        let env = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
+        run_with_env("pull", args, env, repo, workspace, window, cx);
+    }
+}
+
+/// Show Diff with Working Tree: the branch diff from the branch (or its merge base with HEAD).
+pub(crate) fn diff_branch_with_working_tree(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    BranchDiff::deploy_branch_diff_with_base_ref(
+        workspace,
+        project,
+        repo,
+        SharedString::from(branch.name.clone()),
+        window,
+        cx,
+    );
+}
+
+/// Deletes a local branch; one that isn't fully merged is force-deleted only after asking.
+pub(crate) fn delete_branch(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    let branch = branch.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let mut result = run_git(&repo, "delete branch", branch.delete_args(false), Vec::new(), cx).await;
+            if let Err(error) = &result
+                && error.to_string().contains("not fully merged")
+            {
+                let message = format!("Branch '{}' is not fully merged.", branch.name);
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &message,
+                        Some("Its commits that aren't on another branch will be lost."),
+                        &["Delete Anyway", "Cancel"],
+                        cx,
+                    )
+                });
+                if let Ok(answer) = answer {
+                    if answer.await != Ok(0) {
+                        return;
+                    }
+                    result = run_git(&repo, "delete branch", branch.delete_args(true), Vec::new(), cx).await;
+                }
+            }
+            if let Err(error) = result
+                && let Some(workspace) = workspace.upgrade()
+            {
+                cx.update(|_, cx| show_error_toast(workspace, "delete branch", error, cx)).ok();
+            }
+        })
+        .detach();
 }
 
 /// Create Patch: saves the commit as a `git format-patch` file where the user picks.
@@ -562,6 +775,49 @@ mod tests {
         git(root, &rebase, &env);
         assert_eq!(subjects(root), "third,base");
         assert!(!root.join("b").exists());
+    }
+
+    fn branch(name: &str, remote: Option<(&str, &str)>) -> BranchRef {
+        BranchRef {
+            name: name.to_string(),
+            remote: remote.map(|(remote, branch)| (remote.to_string(), branch.to_string())),
+            is_current: false,
+        }
+    }
+
+    #[test]
+    fn test_branch_refs_from_decorations() {
+        let decorations: Vec<SharedString> =
+            ["HEAD -> main", "origin/main", "origin/HEAD", "my/origin/x", "tag: v1", "feature/a", "HEAD"]
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+        let refs = BranchRef::from_decorations(&decorations, &["origin", "my/origin", "my"]);
+        assert_eq!(
+            refs,
+            [
+                BranchRef { is_current: true, ..branch("main", None) },
+                branch("origin/main", Some(("origin", "main"))),
+                branch("my/origin/x", Some(("my/origin", "x"))),
+                branch("feature/a", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_branch_ref_args() {
+        let local = branch("feature/a", None);
+        let remote = branch("origin/main", Some(("origin", "main")));
+        assert_eq!(local.checkout_args(), ["checkout", "feature/a"]);
+        assert_eq!(remote.checkout_args(), ["switch", "main"]);
+        assert_eq!(local.checkout_and_rebase_args("main"), ["rebase", "--autostash", "main", "feature/a"]);
+        assert_eq!(remote.rebase_current_args(), ["rebase", "--autostash", "origin/main"]);
+        assert_eq!(remote.merge_args(), ["merge", "--no-edit", "--autostash", "origin/main"]);
+        assert_eq!(remote.pull_args(true).unwrap(), ["pull", "--rebase", "--autostash", "origin", "main"]);
+        assert_eq!(remote.pull_args(false).unwrap(), ["pull", "--no-rebase", "--autostash", "origin", "main"]);
+        assert_eq!(local.pull_args(true), None);
+        assert_eq!(local.delete_args(false), ["branch", "-d", "feature/a"]);
+        assert_eq!(local.delete_args(true), ["branch", "-D", "feature/a"]);
     }
 
     #[test]
