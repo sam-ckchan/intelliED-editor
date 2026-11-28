@@ -342,6 +342,37 @@ view) offers:
 - Changed file rows have no hover tooltip, so it doesn't compete with the
   menu.
 
+## Commit context menu
+
+Right-clicking a commit in the log selects it (the details sidebar follows)
+and opens IntelliJ's commit menu. Every entry is a `git_graph::*` action on
+the selected commit, so the shortcuts also work in the log:
+
+- Copy Revision Number (`cmd-alt-shift-c`), Copy Tag (when tagged), Create
+  Patch… (`git format-patch -1`, saved where the user picks), Cherry-Pick
+  (`-m 1` for merges).
+- Checkout Revision (detached HEAD), Compare with Local (the branch diff
+  from the commit, or its merge base with HEAD, to the working tree).
+- Reset Current Branch to Here… (asks Soft / Mixed / Hard / Keep), Revert
+  Commit (`--no-edit`, `-m 1` for merges), Undo Commit (HEAD only:
+  `reset --soft HEAD~1`, the changes come back staged).
+- Edit Commit Message… (`f2`; prefilled, `cmd-enter` or OK confirms) and
+  Drop Commit (asks first). HEAD is amended (`commit --amend --only`, so
+  staged changes stay out); older commits go through a non-interactive
+  `rebase -i --autostash` whose todo's first line becomes `reword` / `drop`
+  (`GIT_SEQUENCE_EDITOR` / `GIT_EDITOR`). Refused for merge commits, commits
+  not on the current branch, or with merges after them (a plain rebase would
+  flatten those); asks first when the commit is already on a remote branch.
+- New Branch… (`cmd-alt-n`: created at the commit and checked out), New
+  Tag….
+- Go to Child Commit (`left`) / Go to Parent Commit (`right`): the nearest
+  loaded child, the first parent.
+- While a rebase is stopped, the entries that move HEAD or rewrite history
+  are disabled.
+- Left out: Show Repository at Revision, Fixup / Squash Into, Interactive
+  Rebase from Here, Push All up to Here, and Open on GitHub (no hosting
+  providers).
+
 ## Git graph
 
 - The repository graph (not file history) starts with IntelliJ's branches

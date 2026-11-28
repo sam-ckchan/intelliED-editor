@@ -151,10 +151,25 @@ use workspace::item::TabTooltipContent;
 use crate::branch_picker;
 use crate::branch_tree::BranchTreeRow;
 use crate::branch_tree::branch_tree_rows;
+use crate::commit_actions;
+use crate::commit_actions::CommitTarget;
+use crate::commit_context_menu::CheckoutRevision;
+use crate::commit_context_menu::CherryPick;
 use crate::commit_context_menu::CommitContextMenuData;
+use crate::commit_context_menu::CompareWithLocal;
 pub use crate::commit_context_menu::CopyCommitSha;
 pub use crate::commit_context_menu::CopyCommitTag;
+use crate::commit_context_menu::CreatePatch;
+use crate::commit_context_menu::DropCommit;
+use crate::commit_context_menu::EditCommitMessage;
+use crate::commit_context_menu::GoToChildCommit;
+use crate::commit_context_menu::GoToParentCommit;
+use crate::commit_context_menu::NewBranch;
+use crate::commit_context_menu::NewTag;
 pub use crate::commit_context_menu::OpenCommitView;
+use crate::commit_context_menu::ResetCurrentBranchToHere;
+use crate::commit_context_menu::RevertCommit;
+use crate::commit_context_menu::UndoCommit;
 use crate::commit_context_menu::commit_context_menu;
 use crate::commit_details_panel::CommitDetailsEvent;
 use crate::commit_details_panel::CommitDetailsPanel;
@@ -162,6 +177,7 @@ use crate::commit_details_panel::changed_file_row;
 use crate::commit_details_panel::render_ref_chip;
 use crate::commit_view::CommitView;
 use crate::commit_view::open_file_in_project;
+use crate::create_tag_at_commit;
 use crate::git_panel::GitPanel;
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
@@ -2306,32 +2322,99 @@ impl GitGraph {
         RefMenuEntry { ref_name: Self::ref_name_from_decoration(name) }
     }
 
+    /// The selected commit, as the commit actions see it.
+    fn selected_commit_target(&self, cx: &App) -> Option<(CommitTarget, Entity<Repository>)> {
+        let commit = self.selected_entry_idx.and_then(|index| self.graph_data.commits.get(index))?;
+        let repository = self.get_repository(cx)?;
+        let sha = commit.data.sha;
+        let is_head = repository.read(cx).head_commit.as_ref().is_some_and(|head| head.sha.as_ref() == sha.to_string());
+        Some((CommitTarget { sha, parent_count: commit.data.parents.len(), is_head }, repository))
+    }
+
+    /// The row of the nearest loaded child of the commit at `index` (children are listed above it).
+    fn child_index(&self, index: usize) -> Option<usize> {
+        let sha = self.graph_data.commits.get(index)?.data.sha;
+        self.graph_data.commits.get(..index)?.iter().rposition(|commit| commit.data.parents.contains(&sha))
+    }
+
+    /// The row of the first parent of the commit at `index`, when it is loaded.
+    fn parent_index(&self, index: usize, cx: &App) -> Option<usize> {
+        let parent = *self.graph_data.commits.get(index)?.data.parents.first()?;
+        let repository = self.get_repository(cx)?;
+        let index = repository
+            .read(cx)
+            .get_graph_data(self.data_source(), self.log_order)
+            .and_then(|data| data.commit_oid_to_index.get(&parent))
+            .copied()?;
+        (index < self.graph_data.commits.len()).then_some(index)
+    }
+
+    fn go_to_child_commit(&mut self, _: &GoToChildCommit, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_entry_idx.and_then(|index| self.child_index(index)) {
+            self.select_entry(index, ScrollStrategy::Nearest, cx);
+        }
+    }
+
+    fn go_to_parent_commit(&mut self, _: &GoToParentCommit, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_entry_idx.and_then(|index| self.parent_index(index, cx)) {
+            self.select_entry(index, ScrollStrategy::Nearest, cx);
+        }
+    }
+
+    /// Runs `action` on the selected commit.
+    fn with_selected_commit(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&CommitTarget, Entity<Repository>, WeakEntity<Workspace>, &mut Window, &mut App),
+    ) {
+        if let Some((target, repository)) = self.selected_commit_target(cx) {
+            action(&target, repository, self.workspace.clone(), window, cx);
+        }
+    }
+
+    /// Runs `action` on the selected commit inside the workspace.
+    fn with_selected_commit_in_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&CommitTarget, Entity<Repository>, &mut Workspace, &mut Window, &mut Context<Workspace>),
+    ) {
+        if let Some((target, repository)) = self.selected_commit_target(cx) {
+            self.workspace.update(cx, |workspace, cx| action(&target, repository, workspace, window, cx)).log_err();
+        }
+    }
+
     fn deploy_entry_context_menu(
         &mut self,
         position: Point<Pixels>,
         index: usize,
-        ref_name: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(commit) = self.graph_data.commits.get(index) else {
+        if index >= self.graph_data.commits.len() {
+            return;
+        }
+        // As in IntelliJ, right-clicking selects the commit the menu acts on.
+        self.select_entry(index, ScrollStrategy::Nearest, cx);
+        let Some((target, repository)) = self.selected_commit_target(cx) else {
             return;
         };
-        let repository = self.get_repository(cx).map(|repository| repository.downgrade());
+        let commit = &self.graph_data.commits[index];
         let context_menu = commit_context_menu(
             CommitContextMenuData {
-                sha: commit.data.sha,
                 tag_names: commit
                     .data
                     .tag_names()
                     .into_iter()
                     .map(|tag_name| SharedString::from(tag_name.to_string()))
                     .collect(),
+                is_head: target.is_head,
+                has_parent: target.parent_count > 0,
+                has_child: self.child_index(index).is_some(),
+                rebase_in_progress: repository.read(cx).merge.rebase_in_progress,
             },
-            ref_name,
             self.focus_handle.clone(),
-            repository,
-            self.workspace.clone(),
             window,
             cx,
         );
@@ -3046,7 +3129,7 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.deploy_entry_context_menu(event.position, entry_idx, None, window, cx);
+        self.deploy_entry_context_menu(event.position, entry_idx, window, cx);
         cx.stop_propagation();
     }
 
@@ -3344,6 +3427,47 @@ impl Render for GitGraph {
                 this.open_selected_commit_view(window, cx);
             }))
             .on_action(cx.listener(Self::copy_selected_commit_sha))
+            .on_action(cx.listener(|this, _: &CreatePatch, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::create_patch)
+            }))
+            .on_action(cx.listener(|this, _: &CherryPick, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::cherry_pick)
+            }))
+            .on_action(cx.listener(|this, _: &CheckoutRevision, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::checkout)
+            }))
+            .on_action(cx.listener(|this, _: &CompareWithLocal, window, cx| {
+                this.with_selected_commit_in_workspace(window, cx, commit_actions::compare_with_local)
+            }))
+            .on_action(cx.listener(|this, _: &ResetCurrentBranchToHere, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::reset_current_branch)
+            }))
+            .on_action(cx.listener(|this, _: &RevertCommit, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::revert)
+            }))
+            .on_action(cx.listener(|this, _: &UndoCommit, window, cx| {
+                this.with_selected_commit(window, cx, |target, repository, workspace, window, cx| {
+                    if target.is_head && target.parent_count > 0 {
+                        commit_actions::undo_commit(repository, workspace, window, cx);
+                    }
+                })
+            }))
+            .on_action(cx.listener(|this, _: &EditCommitMessage, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::edit_message)
+            }))
+            .on_action(cx.listener(|this, _: &DropCommit, window, cx| {
+                this.with_selected_commit(window, cx, commit_actions::drop_commit)
+            }))
+            .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
+                this.with_selected_commit_in_workspace(window, cx, commit_actions::new_branch)
+            }))
+            .on_action(cx.listener(|this, _: &NewTag, window, cx| {
+                this.with_selected_commit_in_workspace(window, cx, |target, repository, workspace, window, cx| {
+                    create_tag_at_commit(target.sha, false, repository, workspace, window, cx);
+                })
+            }))
+            .on_action(cx.listener(Self::go_to_child_commit))
+            .on_action(cx.listener(Self::go_to_parent_commit))
             .on_action(cx.listener(Self::copy_selected_commit_tag))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.show_search(window, cx)))
             .on_action(cx.listener(Self::refresh))

@@ -930,7 +930,19 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("shift-tab", "git_graph::FocusPreviousTabStop"),
             KeyBindingSpec::new("cmd-f", "buffer_search::Deploy"),
             KeyBindingSpec::new("cmd-r", "git_graph::Refresh"),
+            KeyBindingSpec::new("cmd-alt-shift-c", "git_graph::CopyCommitSha"),
+            KeyBindingSpec::new("f2", "git_graph::EditCommitMessage"),
+            KeyBindingSpec::new("cmd-alt-n", "git_graph::NewBranch"),
+            KeyBindingSpec::new("left", "git_graph::GoToChildCommit"),
+            KeyBindingSpec::new("right", "git_graph::GoToParentCommit"),
         ],
+    );
+    // The multi-line text prompt (Edit Commit Message): enter is a newline, cmd-enter confirms.
+    add_bindings(
+        &mut keymap,
+        Some("GitTextPrompt > Editor"),
+        true,
+        [KeyBindingSpec::new("cmd-enter", "menu::Confirm")],
     );
     add_bindings(
         &mut keymap,

@@ -94,6 +94,7 @@ pub mod branch_diff;
 pub mod branch_picker;
 mod branch_tree;
 mod changelists;
+mod commit_actions;
 mod commit_context_menu;
 pub mod commit_details_panel;
 pub mod commit_tooltip;
@@ -114,6 +115,7 @@ pub mod solo_diff_view;
 pub mod staged_diff;
 pub mod stash_picker;
 pub mod text_diff_view;
+mod text_prompt;
 pub mod unstaged_diff;
 
 pub fn init(cx: &mut App) {

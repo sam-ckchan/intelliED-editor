@@ -878,6 +878,16 @@ pub trait GitRepository: Send + Sync {
 
     fn stash_pop(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
 
+    /// Runs `git <args>` in the working tree, with `extra_env` on top of `env`,
+    /// and returns its stdout. Fails with git's output when it exits non-zero.
+    /// For one-shot porcelain commands (cherry-pick, revert, rebase, ...).
+    fn run_command(
+        &self,
+        args: Vec<String>,
+        extra_env: Vec<(String, String)>,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>>;
+
     fn stash_apply(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
 
     fn stash_drop(&self, index: Option<usize>, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
@@ -2224,6 +2234,28 @@ impl GitRepository for RealGitRepository {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 Ok(())
+            })
+            .boxed()
+    }
+
+    fn run_command(
+        &self,
+        args: Vec<String>,
+        extra_env: Vec<(String, String)>,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let output = git.build_command(&args).envs(env.iter()).envs(extra_env).output().await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             })
             .boxed()
     }

@@ -223,6 +223,7 @@ use crate::shelf;
 use crate::shelf::ShelvedChangelist;
 use crate::solo_diff_view::SoloDiffView;
 use crate::staged_diff::StagedDiff;
+use crate::text_prompt;
 use crate::unstaged_diff::UnstagedDiff;
 
 const GIT_PANEL_KEY: &str = "GitPanel";
@@ -6358,9 +6359,10 @@ impl GitPanel {
         cx.defer_in(window, move |this, window, cx| {
             this.workspace
                 .update(cx, |workspace, cx| {
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        TextPromptModal::new(title, initial_text, panel, Box::new(on_confirm), window, cx)
-                    });
+                    let on_confirm = move |text: String, window: &mut Window, cx: &mut App| {
+                        panel.update(cx, |panel, cx| on_confirm(panel, text, window, cx)).ok();
+                    };
+                    text_prompt::prompt_for_text(workspace, title, initial_text, false, on_confirm, window, cx);
                 })
                 .ok();
         });
@@ -6928,68 +6930,6 @@ impl GitPanel {
             }
         }
         v_flex().id("shelf").size_full().overflow_y_scroll().children(rows).into_any_element()
-    }
-}
-
-/// A one-line text prompt (changelist names, shelf names); confirming hands the text to the panel.
-struct TextPromptModal {
-    editor: Entity<Editor>,
-    title: &'static str,
-    panel: WeakEntity<GitPanel>,
-    on_confirm: Option<TextPromptConfirm>,
-}
-
-type TextPromptConfirm = Box<dyn FnOnce(&mut GitPanel, String, &mut Window, &mut Context<GitPanel>)>;
-
-impl TextPromptModal {
-    fn new(
-        title: &'static str,
-        initial_text: String,
-        panel: WeakEntity<GitPanel>,
-        on_confirm: TextPromptConfirm,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_text(initial_text, window, cx);
-            editor.select_all(&SelectAll, window, cx);
-            editor
-        });
-        Self { editor, title, panel, on_confirm: Some(on_confirm) }
-    }
-
-    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(DismissEvent);
-    }
-
-    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).text(cx).trim().to_owned();
-        if let Some(on_confirm) = self.on_confirm.take() {
-            self.panel.update(cx, |panel, cx| on_confirm(panel, text, window, cx)).ok();
-        }
-        cx.emit(DismissEvent);
-    }
-}
-
-impl EventEmitter<DismissEvent> for TextPromptModal {}
-impl ModalView for TextPromptModal {}
-impl Focusable for TextPromptModal {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
-    }
-}
-
-impl Render for TextPromptModal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .key_context("GitTextPrompt")
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::confirm))
-            .elevation_2(cx)
-            .w(rems(34.))
-            .child(h_flex().px_3().pt_2().pb_1().child(Headline::new(self.title).size(HeadlineSize::XSmall)))
-            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
     }
 }
 
