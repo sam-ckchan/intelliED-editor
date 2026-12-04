@@ -8,6 +8,22 @@ use gpui::EventEmitter;
 use gpui::FocusHandle;
 use gpui::Focusable;
 use gpui::IntoElement;
+use gpui::ParentElement as _;
+use gpui::Render;
+use gpui::SharedString;
+use gpui::Styled as _;
+use gpui::WeakEntity;
+use gpui::Window;
+use ui::Button;
+use ui::ButtonCommon as _;
+use ui::Clickable as _;
+use ui::Color;
+use ui::Icon;
+use ui::IconButton;
+use ui::IconSize;
+use ui::Label;
+use ui::LabelCommon as _;
+use ui::StyledExt as _;
 use ui::Tooltip;
 use ui::prelude::ActiveTheme;
 use ui::prelude::App;
@@ -40,7 +56,7 @@ pub struct StatusToast {
     action: Option<ToastAction>,
     show_dismiss: bool,
     auto_dismiss: bool,
-    this_handle: Entity<Self>,
+    this_handle: WeakEntity<Self>,
     focus_handle: FocusHandle,
 }
 
@@ -60,7 +76,7 @@ impl StatusToast {
                     action: None,
                     show_dismiss: false,
                     auto_dismiss: true,
-                    this_handle: cx.entity(),
+                    this_handle: cx.weak_entity(),
                     focus_handle,
                 },
                 cx,
@@ -83,9 +99,7 @@ impl StatusToast {
         self.action = Some(ToastAction::new(
             label.into(),
             Some(Rc::new(move |window, cx| {
-                this_handle.update(cx, |_, cx| {
-                    cx.emit(DismissEvent);
-                });
+                this_handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                 f(window, cx);
             })),
         ));
@@ -133,9 +147,7 @@ impl Render for StatusToast {
                         .icon_color(Color::Muted)
                         .tooltip(Tooltip::text("Dismiss"))
                         .on_click(move |_click_event, _window, cx| {
-                            handle.update(cx, |_, cx| {
-                                cx.emit(DismissEvent);
-                            });
+                            handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                         }),
                 )
             })
