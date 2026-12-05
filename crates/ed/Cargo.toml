@@ -10,6 +10,7 @@ name = "intelliED"
 path = "src/main.rs"
 
 [dependencies]
+database.workspace = true
 async_macos.workspace = true
 activity_indicator.workspace = true
 anyhow.workspace = true

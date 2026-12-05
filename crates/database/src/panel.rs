@@ -1,0 +1,643 @@
+//! The Database tool window: a toolbar, then each data source as a tree of
+//! schemas (PostgreSQL) or databases, their tables and views, and columns.
+//! Levels load from the database the first time they are expanded.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use gpui::Action;
+use gpui::App;
+use gpui::AppContext as _;
+use gpui::ClickEvent;
+use gpui::ClipboardItem;
+use gpui::Context;
+use gpui::DismissEvent;
+use gpui::Entity;
+use gpui::EventEmitter;
+use gpui::FocusHandle;
+use gpui::Focusable;
+use gpui::IntoElement;
+use gpui::MouseButton;
+use gpui::MouseDownEvent;
+use gpui::ParentElement as _;
+use gpui::Pixels;
+use gpui::Point;
+use gpui::Render;
+use gpui::SharedString;
+use gpui::Styled as _;
+use gpui::Subscription;
+use gpui::Task;
+use gpui::WeakEntity;
+use gpui::Window;
+use gpui::anchored;
+use gpui::deferred;
+use gpui::div;
+use ui::ContextMenu;
+use ui::Tooltip;
+use ui::prelude::*;
+use workspace::Workspace;
+use workspace::dock::DockPosition;
+use workspace::dock::Panel;
+use workspace::dock::PanelEvent;
+
+use crate::DatabaseStore;
+use crate::NewDataSource;
+use crate::ToggleFocus;
+use crate::console::QueryConsole;
+use crate::driver;
+use crate::driver::QueryResult;
+use crate::source;
+use crate::source::DataSource;
+use crate::source_modal::DataSourceModal;
+
+/// A tree node that has children.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum NodeKey {
+    Source(String),
+    Schema(String, String),
+    Table(String, String, String),
+}
+
+impl NodeKey {
+    fn source_id(&self) -> &str {
+        match self {
+            NodeKey::Source(id) | NodeKey::Schema(id, _) | NodeKey::Table(id, _, _) => id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Child {
+    name: SharedString,
+    /// A column's type.
+    detail: SharedString,
+    is_view: bool,
+}
+
+enum Children {
+    Loading,
+    Error(SharedString),
+    Ready(Vec<Child>),
+}
+
+/// One visible row.
+enum Row {
+    Source { source: DataSource, expanded: bool },
+    Schema { key: NodeKey, name: SharedString, expanded: bool },
+    Table { key: NodeKey, name: SharedString, is_view: bool, expanded: bool },
+    Column { name: SharedString, detail: SharedString },
+    Status { depth: usize, text: SharedString, error: bool },
+}
+
+pub struct DatabasePanel {
+    focus_handle: FocusHandle,
+    workspace: WeakEntity<Workspace>,
+    store: Entity<DatabaseStore>,
+    expanded: HashSet<NodeKey>,
+    children: HashMap<NodeKey, Children>,
+    loads: HashMap<NodeKey, Task<()>>,
+    selected: Option<NodeKey>,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+    _store_subscription: Subscription,
+}
+
+/// Turns the rows of a listing query into children: the first column is the name; for tables the
+/// second says `view`; for columns it is the type.
+fn children_from_result(key: &NodeKey, result: &QueryResult) -> Vec<Child> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let name: SharedString = row.first()?.clone()?.into();
+            let second = row.get(1).cloned().flatten().unwrap_or_default();
+            Some(match key {
+                NodeKey::Source(_) => Child { name, detail: SharedString::default(), is_view: false },
+                NodeKey::Schema(..) => Child { name, detail: SharedString::default(), is_view: second == "view" },
+                NodeKey::Table(..) => Child { name, detail: second.into(), is_view: false },
+            })
+        })
+        .collect()
+}
+
+impl DatabasePanel {
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: gpui::AsyncWindowContext,
+    ) -> anyhow::Result<Entity<Self>> {
+        workspace.update_in(&mut cx, |workspace, _window, cx| {
+            let workspace_handle = cx.entity().downgrade();
+            let _ = workspace;
+            cx.new(|cx| {
+                let store = DatabaseStore::global(cx);
+                let subscription = cx.observe(&store, |this: &mut Self, store, cx| {
+                    // Forget what was loaded for sources that are gone or changed.
+                    let sources = store.read(cx).sources.clone();
+                    this.children.retain(|key, _| sources.get(key.source_id()).is_some());
+                    cx.notify();
+                });
+                Self {
+                    focus_handle: cx.focus_handle(),
+                    workspace: workspace_handle,
+                    store,
+                    expanded: HashSet::new(),
+                    children: HashMap::new(),
+                    loads: HashMap::new(),
+                    selected: None,
+                    context_menu: None,
+                    _store_subscription: subscription,
+                }
+            })
+        })
+    }
+
+    fn source(&self, id: &str, cx: &App) -> Option<DataSource> {
+        self.store.read(cx).sources.get(id).cloned()
+    }
+
+    /// The visible rows, in tree order.
+    fn rows(&self, cx: &App) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for source in &self.store.read(cx).sources.sources {
+            let key = NodeKey::Source(source.id.clone());
+            let expanded = self.expanded.contains(&key);
+            rows.push(Row::Source { source: source.clone(), expanded });
+            if expanded {
+                self.push_children(&key, 1, &mut rows);
+            }
+        }
+        rows
+    }
+
+    fn push_children(&self, key: &NodeKey, depth: usize, rows: &mut Vec<Row>) {
+        match self.children.get(key) {
+            None | Some(Children::Loading) => rows.push(Row::Status { depth, text: "Loading…".into(), error: false }),
+            Some(Children::Error(error)) => rows.push(Row::Status { depth, text: error.clone(), error: true }),
+            Some(Children::Ready(children)) if children.is_empty() => {
+                rows.push(Row::Status { depth, text: "Empty".into(), error: false });
+            }
+            Some(Children::Ready(children)) => {
+                for child in children {
+                    match key {
+                        NodeKey::Source(id) => {
+                            let child_key = NodeKey::Schema(id.clone(), child.name.to_string());
+                            let expanded = self.expanded.contains(&child_key);
+                            rows.push(Row::Schema { key: child_key.clone(), name: child.name.clone(), expanded });
+                            if expanded {
+                                self.push_children(&child_key, depth + 1, rows);
+                            }
+                        }
+                        NodeKey::Schema(id, schema) => {
+                            let child_key = NodeKey::Table(id.clone(), schema.clone(), child.name.to_string());
+                            let expanded = self.expanded.contains(&child_key);
+                            rows.push(Row::Table {
+                                key: child_key.clone(),
+                                name: child.name.clone(),
+                                is_view: child.is_view,
+                                expanded,
+                            });
+                            if expanded {
+                                self.push_children(&child_key, depth + 1, rows);
+                            }
+                        }
+                        NodeKey::Table(..) => {
+                            rows.push(Row::Column { name: child.name.clone(), detail: child.detail.clone() });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle(&mut self, key: NodeKey, cx: &mut Context<Self>) {
+        self.selected = Some(key.clone());
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key.clone());
+            if !self.children.contains_key(&key) {
+                self.load_children(key, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lists `key`'s children from the database.
+    fn load_children(&mut self, key: NodeKey, cx: &mut Context<Self>) {
+        let Some(source) = self.source(key.source_id(), cx) else {
+            return;
+        };
+        let sql = match &key {
+            NodeKey::Source(_) => driver::schemas_sql(source.kind).to_string(),
+            NodeKey::Schema(_, schema) => driver::tables_sql(source.kind, schema),
+            NodeKey::Table(_, schema, table) => driver::columns_sql(source.kind, schema, table),
+        };
+        self.children.insert(key.clone(), Children::Loading);
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let password = source::read_password(source.id.clone()).await;
+            let result = driver::run(source.kind, source.params(password), sql).await;
+            this.update(cx, |this, cx| {
+                let children = match result {
+                    Ok(result) => Children::Ready(children_from_result(&task_key, &result)),
+                    Err(error) => Children::Error(format!("{error:#}").into()),
+                };
+                this.children.insert(task_key.clone(), children);
+                this.loads.remove(&task_key);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.loads.insert(key, task);
+        cx.notify();
+    }
+
+    /// Reloads `key` and drops everything loaded below it.
+    fn refresh(&mut self, key: NodeKey, cx: &mut Context<Self>) {
+        self.children.retain(|loaded, _| !is_under(loaded, &key));
+        self.expanded.insert(key.clone());
+        self.load_children(key, cx);
+    }
+
+    fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.children.clear();
+        let expanded_sources: Vec<NodeKey> =
+            self.expanded.iter().filter(|key| matches!(key, NodeKey::Source(_))).cloned().collect();
+        for key in expanded_sources {
+            self.load_children(key, cx);
+        }
+    }
+
+    fn new_data_source(&mut self, _: &NewDataSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_source_modal(None, window, cx);
+    }
+
+    fn open_source_modal(&self, source: Option<DataSource>, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| DataSourceModal::new(source, window, cx));
+            })
+            .ok();
+    }
+
+    fn delete_source(&self, source: DataSource, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Delete data source \"{}\"?", source.name),
+            Some("Its saved password is removed from the Keychain. The database is not touched."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| {
+                    this.expanded.retain(|key| key.source_id() != source.id);
+                    this.store.update(cx, |store, cx| store.remove(&source.id, cx));
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a console tab on `source`, with `sql` in it, run at once when `run`.
+    fn open_console(
+        &self,
+        source: DataSource,
+        title: String,
+        sql: String,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let console = cx.new(|cx| QueryConsole::new(source, title.into(), &sql, run, window, cx));
+                workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
+            })
+            .ok();
+    }
+
+    fn open_table(&self, key: &NodeKey, window: &mut Window, cx: &mut Context<Self>) {
+        let NodeKey::Table(id, schema, table) = key else {
+            return;
+        };
+        let Some(source) = self.source(id, cx) else {
+            return;
+        };
+        let sql = driver::preview_sql(source.kind, schema, table);
+        self.open_console(source, format!("{schema}.{table}"), sql, true, window, cx);
+    }
+
+    fn new_console(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(source) = self.source(id, cx) {
+            let title = source.name.clone();
+            self.open_console(source, title, String::new(), false, window, cx);
+        }
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        key: NodeKey,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(key.clone());
+        let Some(source) = self.source(key.source_id(), cx) else {
+            return;
+        };
+        let panel = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            let on = |f: MenuAction| {
+                let panel = panel.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    panel.update(cx, |this, cx| f(this, window, cx)).ok();
+                }
+            };
+            let id = source.id.clone();
+            let mut menu = menu;
+            if let NodeKey::Table(_, schema, table) = &key {
+                let open_key = key.clone();
+                let name = format!("{schema}.{table}");
+                menu = menu
+                    .entry(
+                        "Open Data",
+                        None,
+                        on(Box::new(move |this, window, cx| this.open_table(&open_key, window, cx))),
+                    )
+                    .entry("Copy Name", None, move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                    })
+                    .separator();
+            }
+            let console_id = id;
+            let refresh_key = key.clone();
+            menu = menu
+                .entry(
+                    "New Query Console",
+                    None,
+                    on(Box::new(move |this, window, cx| this.new_console(&console_id, window, cx))),
+                )
+                .entry("Refresh", None, on(Box::new(move |this, _, cx| this.refresh(refresh_key.clone(), cx))));
+            if matches!(key, NodeKey::Source(_)) {
+                let edit_source = source.clone();
+                let delete_source = source.clone();
+                menu = menu
+                    .separator()
+                    .entry(
+                        "Edit Data Source…",
+                        None,
+                        on(Box::new(move |this, window, cx| {
+                            this.open_source_modal(Some(edit_source.clone()), window, cx)
+                        })),
+                    )
+                    .entry(
+                        "Delete Data Source",
+                        None,
+                        on(Box::new(move |this, window, cx| this.delete_source(delete_source.clone(), window, cx))),
+                    );
+            }
+            menu
+        });
+        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        self.context_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    fn render_row(&self, ix: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
+        let (depth, key, expandable, expanded) = match row {
+            Row::Source { source, expanded } => (0, Some(NodeKey::Source(source.id.clone())), true, *expanded),
+            Row::Schema { key, expanded, .. } => (1, Some(key.clone()), true, *expanded),
+            Row::Table { key, expanded, .. } => (2, Some(key.clone()), true, *expanded),
+            Row::Column { .. } => (3, None, false, false),
+            Row::Status { depth, .. } => (*depth, None, false, false),
+        };
+        let (icon, label, detail, label_color) = match row {
+            Row::Source { source, .. } => (
+                Some(IconName::Database),
+                SharedString::from(source.name.clone()),
+                Some(SharedString::from(source.detail())),
+                Color::Default,
+            ),
+            Row::Schema { name, .. } => (Some(IconName::Folder), name.clone(), None, Color::Default),
+            Row::Table { name, is_view, .. } => {
+                (Some(if *is_view { IconName::Eye } else { IconName::Table }), name.clone(), None, Color::Default)
+            }
+            Row::Column { name, detail } => (None, name.clone(), Some(detail.clone()), Color::Default),
+            Row::Status { text, error, .. } => {
+                (None, text.clone(), None, if *error { Color::Error } else { Color::Muted })
+            }
+        };
+        let selected = key.is_some() && key == self.selected;
+        let colors = cx.theme().colors();
+        let mut element =
+            h_flex()
+                .id(("database-row", ix))
+                .w_full()
+                .h(rems(1.75))
+                .pl(px(8. + depth as f32 * 16.))
+                .pr_2()
+                .gap_1p5()
+                .when(selected, |row| row.bg(colors.ghost_element_selected))
+                .hover(|style| style.bg(colors.ghost_element_hover))
+                .child(div().w(px(12.)).flex_none().when(expandable, |div| {
+                    div.child(
+                        Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                }))
+                .children(icon.map(|icon| Icon::new(icon).size(IconSize::Small).color(Color::Muted)))
+                .child(Label::new(label).color(label_color).single_line().truncate())
+                .children(detail.map(|detail| {
+                    Label::new(detail).color(Color::Muted).size(LabelSize::Small).single_line().truncate()
+                }));
+        if let Some(key) = key {
+            let click_key = key.clone();
+            let is_table = matches!(row, Row::Table { .. });
+            element = element
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if is_table && event.click_count() > 1 {
+                        this.open_table(&click_key, window, cx);
+                    } else {
+                        this.toggle(click_key.clone(), cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.deploy_context_menu(key.clone(), event.position, window, cx);
+                        cx.stop_propagation();
+                    }),
+                );
+        }
+        element.into_any_element()
+    }
+}
+
+type MenuAction = Box<dyn Fn(&mut DatabasePanel, &mut Window, &mut Context<DatabasePanel>)>;
+
+/// Whether `node` is `ancestor` or below it.
+fn is_under(node: &NodeKey, ancestor: &NodeKey) -> bool {
+    match (ancestor, node) {
+        (NodeKey::Source(a), node) => node.source_id() == a,
+        (NodeKey::Schema(a, s), NodeKey::Schema(b, t)) | (NodeKey::Schema(a, s), NodeKey::Table(b, t, _)) => {
+            a == b && s == t
+        }
+        (NodeKey::Table(..), node) => node == ancestor,
+        _ => false,
+    }
+}
+
+impl Render for DatabasePanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows(cx);
+        let toolbar = h_flex()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .child(
+                IconButton::new("database-add", IconName::Plus)
+                    .tooltip(Tooltip::text("New Data Source"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_data_source(&NewDataSource, window, cx))),
+            )
+            .child(IconButton::new("database-refresh", IconName::RotateCw).tooltip(Tooltip::text("Refresh")).on_click(
+                cx.listener(|this, _, _, cx| match this.selected.clone() {
+                    Some(key) => this.refresh(key, cx),
+                    None => this.refresh_all(cx),
+                }),
+            ))
+            .child(
+                IconButton::new("database-console", IconName::Terminal)
+                    .tooltip(Tooltip::text("New Query Console"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let id =
+                            this.selected.as_ref().map(|key| key.source_id().to_string()).or_else(|| {
+                                this.store.read(cx).sources.sources.first().map(|source| source.id.clone())
+                            });
+                        if let Some(id) = id {
+                            this.new_console(&id, window, cx);
+                        }
+                    })),
+            );
+        let body = if rows.is_empty() {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("No data sources").color(Color::Muted))
+                .child(
+                    Button::new("database-add-first", "Add Data Source")
+                        .on_click(cx.listener(|this, _, window, cx| this.new_data_source(&NewDataSource, window, cx))),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("database-tree")
+                .size_full()
+                .overflow_y_scroll()
+                .children(rows.iter().enumerate().map(|(ix, row)| self.render_row(ix, row, cx)))
+                .into_any_element()
+        };
+        v_flex()
+            .key_context("DatabasePanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::new_data_source))
+            .size_full()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(anchored().position(*position).anchor(gpui::Anchor::TopLeft).child(menu.clone()))
+                    .with_priority(1)
+            }))
+    }
+}
+
+impl Focusable for DatabasePanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for DatabasePanel {}
+
+impl Panel for DatabasePanel {
+    fn persistent_name() -> &'static str {
+        "Database Panel"
+    }
+
+    fn panel_key() -> &'static str {
+        "DatabasePanel"
+    }
+
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Right
+    }
+
+    fn default_size(&self, _: &Window, _: &App) -> Pixels {
+        px(340.)
+    }
+
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(IconName::Database)
+    }
+
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("Database")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn activation_priority(&self) -> u32 {
+        9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(rows: &[[&str; 2]]) -> QueryResult {
+        QueryResult {
+            columns: vec!["a".into(), "b".into()],
+            rows: rows.iter().map(|row| row.iter().map(|v| Some(v.to_string())).collect()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_children_from_result() {
+        let source = NodeKey::Source("s".into());
+        assert_eq!(children_from_result(&source, &result(&[["public", ""]]))[0].name.as_ref(), "public");
+        let schema = NodeKey::Schema("s".into(), "public".into());
+        let tables = children_from_result(&schema, &result(&[["users", "table"], ["active", "view"]]));
+        assert!(!tables[0].is_view);
+        assert!(tables[1].is_view);
+        let table = NodeKey::Table("s".into(), "public".into(), "users".into());
+        assert_eq!(children_from_result(&table, &result(&[["id", "integer"]]))[0].detail.as_ref(), "integer");
+        // A NULL name is skipped.
+        let with_null = QueryResult { rows: vec![vec![None, None]], ..result(&[]) };
+        assert!(children_from_result(&source, &with_null).is_empty());
+    }
+
+    #[test]
+    fn test_is_under() {
+        let source = NodeKey::Source("s".into());
+        let schema = NodeKey::Schema("s".into(), "public".into());
+        let table = NodeKey::Table("s".into(), "public".into(), "t".into());
+        let other_schema = NodeKey::Schema("s".into(), "other".into());
+        assert!(is_under(&table, &source));
+        assert!(is_under(&table, &schema));
+        assert!(!is_under(&table, &other_schema));
+        assert!(is_under(&schema, &schema));
+        assert!(!is_under(&source, &schema));
+        assert!(!is_under(&NodeKey::Source("x".into()), &source));
+    }
+}

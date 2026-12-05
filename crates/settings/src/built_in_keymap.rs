@@ -937,6 +937,12 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("right", "git_graph::GoToParentCommit"),
         ],
     );
+    add_bindings(
+        &mut keymap,
+        Some("DatabaseConsole > Editor"),
+        true,
+        [KeyBindingSpec::new("cmd-enter", "database::RunStatement")],
+    );
     // The multi-line text prompt (Edit Commit Message): enter is a newline, cmd-enter confirms.
     add_bindings(
         &mut keymap,

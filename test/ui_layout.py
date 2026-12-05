@@ -26,7 +26,7 @@ CHROME = [
     (r"^status-bar$", "status-bar"),
     (r"/search-everywhere$", "search-everywhere"),
     (r"/find-action$", "find-action"),
-    (r"^ButtonLike/(Project Panel|GitPanel|Outline Panel|TerminalPanel)-\d+$", None),
+    (r"^ButtonLike/(Project Panel|GitPanel|Outline Panel|TerminalPanel|Database Panel)-\d+$", None),
     (r"^ButtonLike/(stripe-git|stripe-problems)$", None),
 ]
 
@@ -72,14 +72,14 @@ def main():
     try:
         baseline = chrome_bounds()
         expected = {"main-toolbar", "status-bar", "Project Panel", "GitPanel", "Outline Panel", "TerminalPanel",
-                    "stripe-git", "stripe-problems"}
+                    "Database Panel", "stripe-git", "stripe-problems"}
         missing = expected - baseline.keys()
         if missing:
             failures.append(f"start: missing chrome {sorted(missing)}")
 
         steps = [(f"click {name}", ("click", "--text", text)) for name, text in [
             ("Project", "Project"), ("Commit", "Commit"), ("Structure", "Structure"),
-            ("Git", "Git"), ("Terminal", "Terminal"), ("Problems", "Problems"),
+            ("Git", "Git"), ("Terminal", "Terminal"), ("Problems", "Problems"), ("Database", "Database"),
         ]]
         steps += [
             ("Git mode key", ("keys", "cmd-9")),

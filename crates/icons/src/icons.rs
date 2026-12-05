@@ -67,6 +67,7 @@ pub enum IconName {
     Crosshair,
     CursorIBeam,
     Dash,
+    Database,
     DatabaseZap,
     Delete,
     Diff,

@@ -600,6 +600,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "database"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async_macos",
+ "editor",
+ "futures",
+ "gpui",
+ "log",
+ "menu",
+ "paths",
+ "serde",
+ "serde_json",
+ "tabular_data_preview",
+ "tempfile",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -726,6 +747,7 @@ dependencies = [
  "clap",
  "command_palette",
  "control",
+ "database",
  "diagnostics",
  "ed_actions",
  "editor",

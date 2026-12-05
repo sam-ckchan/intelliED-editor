@@ -115,7 +115,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (Project, Commit, Structure) and, at its bottom, Git (Git History mode,
   only with a repository), the bottom dock's Terminal, and Problems (opens
   project diagnostics). A right stripe shows only when a tool window sits in
-  the right dock; none does now. A button is muted with 6px corners; while
+  the right dock: Database (`database.md`). A button is muted with 6px corners; while
   its tool window is showing it gets a light wash and a full-contrast icon.
   A click shows and focuses the tool window, or hides it when it is already
   showing (`Workspace::toggle_tool_window`). Docks belong to Editor mode, so

@@ -15,6 +15,7 @@ clock = { path = "crates/clock" }
 command_palette = { path = "crates/command_palette" }
 control = { path = "crates/control" }
 derive_refineable = { path = "crates/refineable/derive_refineable" }
+database = { path = "crates/database" }
 diagnostics = { path = "crates/diagnostics" }
 ed_actions = { path = "crates/ed_actions" }
 editor = { path = "crates/editor" }
