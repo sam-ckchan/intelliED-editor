@@ -1267,6 +1267,7 @@ impl ProjectSearchView {
             return;
         };
         let query = query.clone().with_replacement(self.replacement(cx));
+        let limit_reached = self.entity.read(cx).search_state.limit_reached();
         self.confirm_active_search(cx);
 
         let match_ranges = self.entity.update(cx, |model, _| mem::take(&mut model.match_ranges));
@@ -1281,6 +1282,10 @@ impl ProjectSearchView {
         self.entity.update(cx, |model, _cx| {
             model.match_ranges = match_ranges;
         });
+        // Only the matches shown were replaced: search again so the rest show up for another Replace All.
+        if limit_reached {
+            self.search(SearchMode::Refresh, cx);
+        }
     }
 
     fn toggle_all_search_results(&self, _: &ToggleAllSearchResults, window: &mut Window, cx: &mut Context<Self>) {
