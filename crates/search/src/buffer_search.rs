@@ -408,6 +408,7 @@ impl Render for BufferSearchBar {
             .on_action(cx.listener(Self::previous_history_query))
             .on_action(cx.listener(Self::next_history_query))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
             .on_action(cx.listener(|this, _: &CopyPath, window, cx| {
