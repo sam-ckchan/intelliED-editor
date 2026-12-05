@@ -81,6 +81,8 @@ pub fn init(cx: &mut App) {
     };
     log::info!("control socket listening on {}", socket_path.display());
     cx.enable_ui_snapshots();
+    // Native alerts are invisible to `tree` and can't be clicked; draw prompts in the window.
+    gpui_macos::set_in_window_prompts(true);
 
     cx.on_app_quit(move |_| {
         fs::remove_file(&socket_path).ok();

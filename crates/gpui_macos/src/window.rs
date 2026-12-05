@@ -800,6 +800,18 @@ pub(crate) fn background_windows() -> bool {
     BACKGROUND_WINDOWS.load(Ordering::Acquire)
 }
 
+static IN_WINDOW_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+/// Draws prompts inside the window (GPUI's fallback prompt) instead of as an
+/// `NSAlert`, so automation can read and click them.
+pub fn set_in_window_prompts(in_window: bool) {
+    IN_WINDOW_PROMPTS.store(in_window, Ordering::Release);
+}
+
+fn in_window_prompts() -> bool {
+    IN_WINDOW_PROMPTS.load(Ordering::Acquire)
+}
+
 /// Shows `native_window` for automation only: fully transparent, ignoring
 /// the mouse, behind every other window, and not key.
 unsafe fn show_in_background(native_window: id) {
@@ -1574,6 +1586,10 @@ impl PlatformWindow for MacWindow {
     ) -> Option<oneshot::Receiver<usize>> {
         use objc2_foundation::NSInteger;
         use objc2_foundation::NSString;
+
+        if in_window_prompts() {
+            return None;
+        }
 
         // NSAlert's first button keeps Return and Cancel keeps Escape, but the keyboard
         // focus (and therefore Space) defaults to Cancel, leaving the middle button of
@@ -3197,6 +3213,15 @@ fn add_titlebar_accessory_view_controller(this: &AnyObject, view_controller: id)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn in_window_prompts_flag_round_trips() {
+        assert!(!super::in_window_prompts());
+        super::set_in_window_prompts(true);
+        assert!(super::in_window_prompts());
+        super::set_in_window_prompts(false);
+        assert!(!super::in_window_prompts());
+    }
+
     #[test]
     fn background_windows_flag_round_trips() {
         assert!(!super::background_windows());

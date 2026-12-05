@@ -71,6 +71,10 @@ Metal, so the OS sees no UI structure; the app reports what it painted itself.
   contexts. Mutating commands return once the window has stayed clean for a
   few frames (at most 1s). `click`/`scroll` target `--id`, `--text`, or `--at`;
   ambiguous matches fail and list candidates for `--nth`.
+- With automation on, prompts (`Window::prompt`) are drawn inside the window
+  (GPUI's fallback prompt) instead of as an `NSAlert`, so `tree` shows their
+  message and buttons and `click --text` answers them. Native open / save
+  file dialogs are still native and can't be driven.
 - `wait` polls `tree` for an element or text to appear or disappear, or for
   focus to move to an id.
 - `state` lists the editor panes and, separately, the Git History and
