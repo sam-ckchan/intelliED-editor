@@ -89,8 +89,7 @@ impl TableView {
 
         let digit_count = if max_line_number == 0 { 1 } else { (max_line_number as f32).log10().floor() as usize + 1 };
 
-        let char_width_px = 9.0; // TODO: get real width of the characters
-        let base_width = (digit_count as f32) * char_width_px;
+        let base_width = (digit_count as f32) * f32::from(self.char_width);
         let padding = 20.0;
         let min_width = 60.0;
         (base_width + padding).max(min_width)
@@ -102,8 +101,7 @@ impl TableView {
 
         let digit_count = if max_row_number == 0 { 1 } else { (max_row_number as f32).log10().floor() as usize + 1 };
 
-        let char_width_px = 9.0; // TODO: get real width of the characters
-        let base_width = (digit_count as f32) * char_width_px;
+        let base_width = (digit_count as f32) * f32::from(self.char_width);
         let padding = 20.0;
         let min_width = 60.0;
         (base_width + padding).max(min_width)
@@ -143,7 +141,7 @@ impl TableView {
                                     RowIdentifiers::SrcLines => RowIdentifiers::RowNum,
                                     RowIdentifiers::RowNum => RowIdentifiers::SrcLines,
                                 };
-                                this.sync_column_widths(cx);
+                                this.sync_column_widths(false, cx);
                                 cx.notify();
                             });
                         }),

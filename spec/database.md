@@ -44,6 +44,10 @@ missing client is an error naming the `brew install` that provides it.
   ClickHouse; system ones hidden) → tables and views → columns with their
   types. Each level is listed from `information_schema` / `system.*` the
   first time it is expanded; errors show in place.
+- Icons follow OpenIDEA (Apache-2.0, `assets/icons/database`): coloured brand
+  icons per data source kind (light / dark variants), drawn as images since
+  icon SVGs are single-colour; schema, table, view and column glyphs are tinted
+  like other tree icons.
 - Right-click: New Query Console, Refresh, Edit / Delete Data Source (on a
   source); Open Data and Copy Name (on a table). Double-clicking a table opens
   its data.
@@ -55,9 +59,10 @@ missing client is an error naming the `brew install` that provides it.
   selection, or the `;`-separated statement under the cursor (semicolons in
   quotes and comments don't split). One statement per run.
 - Results keep the first 1,000 rows ("first 1000 rows" in the summary); NULL
-  shows as `<null>`. A statement without rows shows the client's status
+  shows as a muted `<null>`. A statement without rows shows the client's status
   (`UPDATE 1`) or "OK"; an empty MySQL result shows "0 rows" (its XML names
   no columns). Errors show the client's message.
-- Open Data is a console with `SELECT * … LIMIT 500`, run at once.
+- Open Data is a console with `SELECT * … LIMIT 500`, run at once, with a
+  few-line editor so the grid takes most of the tab.
 - Not yet: editing rows in the grid, SQL highlighting and completion,
   cancelling a running statement, multiple result sets.

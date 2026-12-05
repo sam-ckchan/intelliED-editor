@@ -28,6 +28,11 @@ impl Render for TableView {
             // item's prior size as a hint rather than dropping straight to a fresh guess.
             self.list_state.remeasure();
         }
+        let char_width = crate::table_view::buffer_char_width(window);
+        if char_width != self.char_width {
+            self.char_width = char_width;
+            self.sync_column_widths(true, cx);
+        }
         let table_with_settings = v_flex()
             .key_context("TableView")
             .size_full()

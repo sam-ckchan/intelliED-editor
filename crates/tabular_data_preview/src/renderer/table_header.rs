@@ -491,7 +491,7 @@ impl TableView {
         let group_name = SharedString::from(format!("table-col-header-{}", col_idx.get()));
 
         let colors = cx.theme().colors();
-        let base_bg = colors.editor_background;
+        let base_bg = colors.editor_subheader_background;
         let grad_width_hovered = px(100.);
         let grad_width = if always_show_buttons { grad_width_hovered } else { px(20.) };
         h_flex()

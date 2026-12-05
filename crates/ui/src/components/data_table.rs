@@ -348,6 +348,7 @@ pub struct Table {
     /// The number of columns in the table. Used to assert column numbers in `TableRow` collections
     cols: usize,
     disable_base_cell_style: bool,
+    grid_lines: bool,
     pinned_cols: usize,
     /// Optional per-column visibility mask. When set, it overrides any filter derived from the
     /// column width config. Columns whose entry is `true` are hidden.
@@ -369,6 +370,7 @@ impl Table {
             use_ui_font: true,
             empty_table_callback: None,
             disable_base_cell_style: false,
+            grid_lines: false,
             column_width_config: ColumnWidthConfig::auto(),
             pinned_cols: 0,
             column_filter: None,
@@ -391,6 +393,12 @@ impl Table {
     /// Doesn't remove overflow-hidden
     pub const fn disable_base_style(mut self) -> Self {
         self.disable_base_cell_style = true;
+        self
+    }
+
+    /// Draws a spreadsheet grid: a line after every column and a shaded header row.
+    pub const fn grid_lines(mut self) -> Self {
+        self.grid_lines = true;
         self
     }
 
@@ -526,7 +534,7 @@ fn base_cell_style_text(width: Option<Length>, use_ui_font: bool, cx: &App) -> D
 }
 
 fn render_cell(width: Option<Length>, cell: AnyElement, ctx: &TableRenderContext, cx: &App) -> Div {
-    if ctx.disable_base_cell_style {
+    let cell = if ctx.disable_base_cell_style {
         div()
             .when_some(width, |this, width| this.w(width))
             .when(width.is_none(), |this| this.flex_1())
@@ -534,7 +542,8 @@ fn render_cell(width: Option<Length>, cell: AnyElement, ctx: &TableRenderContext
             .child(cell)
     } else {
         base_cell_style_text(width, ctx.use_ui_font, cx).px_1().py_0p5().child(cell)
-    }
+    };
+    cell.when(ctx.grid_lines, |cell| cell.border_r_1().border_color(cx.theme().colors().border))
 }
 
 fn render_header_cell(
@@ -544,11 +553,19 @@ fn render_header_cell(
     shared_element_id: &SharedString,
     resize_info: Option<&HeaderResizeInfo>,
     use_ui_font: bool,
+    grid_lines: bool,
     cx: &App,
 ) -> Stateful<Div> {
     base_cell_style_text(width, use_ui_font, cx)
         .px_1()
-        .py_0p5()
+        .map(|cell| {
+            // In a grid the row's padding moves into the cells, so the column lines reach its edges.
+            if grid_lines {
+                cell.py_1().border_r_1().border_color(cx.theme().colors().element_background)
+            } else {
+                cell.py_0p5()
+            }
+        })
         .child(header)
         .id(ElementId::NamedInteger(shared_element_id.clone(), header_idx as u64))
         .when_some(resize_info.cloned(), |this, info| {
@@ -680,7 +697,11 @@ pub fn render_table_header(
     let shared_element_id: SharedString = format!("table-{}", element_id).into();
     let pinned_cols = table_context.pinned_cols;
 
-    let outer = h_flex().py_1().w_full().border_b_1().border_color(cx.theme().colors().border_variant);
+    let grid_lines = table_context.grid_lines;
+    let outer =
+        h_flex().w_full().border_b_1().border_color(cx.theme().colors().border_variant).map(|outer| {
+            if grid_lines { outer.bg(cx.theme().colors().editor_subheader_background) } else { outer.py_1() }
+        });
 
     let use_ui_font = table_context.use_ui_font;
     let resize_info_ref = resize_info.as_ref();
@@ -704,11 +725,20 @@ pub fn render_table_header(
 
         let pinned_section =
             div().flex().flex_row().flex_shrink_0().children(kept.into_iter().map(|(header_idx, h, width)| {
-                render_header_cell(h, width, header_idx, &shared_element_id, resize_info_ref, use_ui_font, cx)
+                render_header_cell(
+                    h,
+                    width,
+                    header_idx,
+                    &shared_element_id,
+                    resize_info_ref,
+                    use_ui_font,
+                    grid_lines,
+                    cx,
+                )
             }));
 
         let inner = div().flex().flex_row().children(scrollable.into_iter().map(|(header_idx, h, width)| {
-            render_header_cell(h, width, header_idx, &shared_element_id, resize_info_ref, use_ui_font, cx)
+            render_header_cell(h, width, header_idx, &shared_element_id, resize_info_ref, use_ui_font, grid_lines, cx)
         }));
         let mut scrollable_section = div()
             .id("table-header-scrollable")
@@ -740,6 +770,7 @@ pub fn render_table_header(
                             &shared_element_id,
                             resize_info_ref,
                             use_ui_font,
+                            grid_lines,
                             cx,
                         )
                     }),
@@ -759,6 +790,7 @@ pub struct TableRenderContext {
     pub map_row: Option<Rc<dyn Fn((usize, Stateful<Div>), &mut Window, &mut App) -> AnyElement>>,
     pub use_ui_font: bool,
     pub disable_base_cell_style: bool,
+    pub grid_lines: bool,
     pub pinned_cols: usize,
     /// Per-column visibility mask. When `Some`, columns whose entry is `true` are filtered
     /// out (hidden) and not rendered. Indices map to the table's original column positions.
@@ -783,6 +815,7 @@ impl TableRenderContext {
             map_row: table.map_row.clone(),
             use_ui_font: table.use_ui_font,
             disable_base_cell_style: table.disable_base_cell_style,
+            grid_lines: table.grid_lines,
             pinned_cols: table.pinned_cols,
             column_filter: table.column_filter.clone(),
             h_scroll_handle,
@@ -799,6 +832,7 @@ impl TableRenderContext {
             map_row: None,
             use_ui_font,
             disable_base_cell_style: false,
+            grid_lines: false,
             pinned_cols: 0,
             column_filter: None,
             h_scroll_handle: None,

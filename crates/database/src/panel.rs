@@ -32,6 +32,7 @@ use gpui::Window;
 use gpui::anchored;
 use gpui::deferred;
 use gpui::div;
+use gpui::img;
 use ui::ContextMenu;
 use ui::Tooltip;
 use ui::prelude::*;
@@ -414,18 +415,21 @@ impl DatabasePanel {
             Row::Column { .. } => (3, None, false, false),
             Row::Status { depth, .. } => (*depth, None, false, false),
         };
+        let dark = !cx.theme().appearance.is_light();
         let (icon, label, detail, label_color) = match row {
             Row::Source { source, .. } => (
-                Some(IconName::Database),
+                Some(img(source_icon(source.kind, dark)).size(IconSize::Small.rems()).flex_none().into_any_element()),
                 SharedString::from(source.name.clone()),
                 Some(SharedString::from(source.detail())),
                 Color::Default,
             ),
-            Row::Schema { name, .. } => (Some(IconName::Folder), name.clone(), None, Color::Default),
+            Row::Schema { name, .. } => (Some(tree_icon("schema")), name.clone(), None, Color::Default),
             Row::Table { name, is_view, .. } => {
-                (Some(if *is_view { IconName::Eye } else { IconName::Table }), name.clone(), None, Color::Default)
+                (Some(tree_icon(if *is_view { "view" } else { "table" })), name.clone(), None, Color::Default)
             }
-            Row::Column { name, detail } => (None, name.clone(), Some(detail.clone()), Color::Default),
+            Row::Column { name, detail } => {
+                (Some(tree_icon("column")), name.clone(), Some(detail.clone()), Color::Default)
+            }
             Row::Status { text, error, .. } => {
                 (None, text.clone(), None, if *error { Color::Error } else { Color::Muted })
             }
@@ -449,7 +453,7 @@ impl DatabasePanel {
                             .color(Color::Muted),
                     )
                 }))
-                .children(icon.map(|icon| Icon::new(icon).size(IconSize::Small).color(Color::Muted)))
+                .children(icon)
                 .child(Label::new(label).color(label_color).single_line().truncate())
                 .children(detail.map(|detail| {
                     Label::new(detail).color(Color::Muted).size(LabelSize::Small).single_line().truncate()
@@ -476,6 +480,22 @@ impl DatabasePanel {
         }
         element.into_any_element()
     }
+}
+
+/// The data source's brand icon, in colour (OpenIDEA's, after IntelliJ's).
+const fn source_icon(kind: driver::DbKind, dark: bool) -> &'static str {
+    match (kind, dark) {
+        (driver::DbKind::Postgres, false) => "icons/database/postgres.svg",
+        (driver::DbKind::Postgres, true) => "icons/database/postgres_dark.svg",
+        (driver::DbKind::MySql, false) => "icons/database/mysql.svg",
+        (driver::DbKind::MySql, true) => "icons/database/mysql_dark.svg",
+        (driver::DbKind::ClickHouse, _) => "icons/database/clickhouse.svg",
+    }
+}
+
+/// A schema, table, view or column glyph from `icons/database`, tinted like other tree icons.
+fn tree_icon(name: &str) -> AnyElement {
+    Icon::from_path(format!("icons/database/{name}.svg")).size(IconSize::Small).color(Color::Muted).into_any_element()
 }
 
 type MenuAction = Box<dyn Fn(&mut DatabasePanel, &mut Window, &mut Context<DatabasePanel>)>;
@@ -625,6 +645,19 @@ mod tests {
         // A NULL name is skipped.
         let with_null = QueryResult { rows: vec![vec![None, None]], ..result(&[]) };
         assert!(children_from_result(&source, &with_null).is_empty());
+    }
+
+    #[test]
+    fn test_source_icon_is_an_embedded_asset_per_kind_and_appearance() {
+        for kind in driver::DbKind::ALL {
+            for dark in [false, true] {
+                let path = source_icon(kind, dark);
+                let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(path);
+                assert!(file.is_file(), "{path}");
+            }
+        }
+        assert_eq!(source_icon(driver::DbKind::Postgres, true), "icons/database/postgres_dark.svg");
+        assert_eq!(source_icon(driver::DbKind::ClickHouse, false), "icons/database/clickhouse.svg");
     }
 
     #[test]

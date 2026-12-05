@@ -54,6 +54,8 @@ pub struct QueryConsole {
     /// "12 rows in 30 ms" for the last run.
     summary: Option<SharedString>,
     run_task: Option<Task<()>>,
+    /// A table's data: a few lines of SQL over a grid that takes the rest of the tab.
+    compact_editor: bool,
 }
 
 impl QueryConsole {
@@ -73,7 +75,16 @@ impl QueryConsole {
             editor
         });
         let results = cx.new(|cx| TableView::new(window, cx));
-        let mut this = Self { source, title, editor, results, outcome: Outcome::Idle, summary: None, run_task: None };
+        let mut this = Self {
+            source,
+            title,
+            editor,
+            results,
+            outcome: Outcome::Idle,
+            summary: None,
+            run_task: None,
+            compact_editor: run,
+        };
         if run {
             this.run_sql(sql.to_string(), cx);
         }
@@ -157,9 +168,7 @@ fn summary(result: &QueryResult, elapsed_ms: u128) -> String {
     }
 }
 
-const NULL_TEXT: &str = "<null>";
-
-/// The grid's content for a result: column headings and one row per result row, NULL shown as `<null>`.
+/// The grid's content for a result: column headings and one row per result row, NULL as a NULL cell.
 fn table_content(result: &QueryResult) -> TableLikeContent {
     let width = result.columns.len();
     let cell = |value: &str| TableCell::Generated(SharedString::from(value.to_string()));
@@ -170,7 +179,10 @@ fn table_content(result: &QueryResult) -> TableLikeContent {
             .rows
             .iter()
             .map(|row| {
-                TableRow::from_vec(row.iter().map(|value| cell(value.as_deref().unwrap_or(NULL_TEXT))).collect(), width)
+                TableRow::from_vec(
+                    row.iter().map(|value| value.as_deref().map_or(TableCell::Null, cell)).collect(),
+                    width,
+                )
             })
             .collect(),
         line_numbers: (1..=result.rows.len()).map(LineNumber::Line).collect(),
@@ -217,7 +229,12 @@ impl Render for QueryConsole {
                     .child(div().flex_1())
                     .children(self.summary.clone().map(|summary| Label::new(summary).color(Color::Muted))),
             )
-            .child(div().flex_none().h(relative(0.4)).min_h(px(80.)).child(self.editor.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .map(|div| if self.compact_editor { div.h(rems(4.5)) } else { div.h(relative(0.4)).min_h(px(80.)) })
+                    .child(self.editor.clone()),
+            )
             .child(div().flex_none().h(px(1.)).bg(colors.border_variant))
             .child(div().flex_1().min_h_0().child(results))
     }
@@ -279,7 +296,8 @@ mod tests {
         assert_eq!(content.number_of_cols, 2);
         assert_eq!(content.rows.len(), 2);
         assert_eq!(content.headers.as_slice()[0].display_value().map(|v| v.to_string()), Some("id".to_string()));
-        assert_eq!(content.rows[1].as_slice()[1].display_value().map(|v| v.to_string()), Some(NULL_TEXT.to_string()));
+        assert!(matches!(content.rows[1].as_slice()[1], TableCell::Null));
+        assert_eq!(content.rows[1].as_slice()[0].display_value().map(|v| v.to_string()), Some("1".to_string()));
         assert!(matches!(content.line_numbers[1], LineNumber::Line(2)));
     }
 }

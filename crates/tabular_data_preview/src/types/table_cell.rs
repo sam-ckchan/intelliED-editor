@@ -22,9 +22,13 @@ pub enum TableCell {
     },
     /// Display text without a source span, used for generated column headings.
     Generated(SharedString),
+    /// A database NULL, shown muted as `<null>`
+    Null,
     /// Virtual cell, created to pad malformed row
     Virtual,
 }
+
+static NULL_DISPLAY: SharedString = SharedString::new_static("<null>");
 
 impl TableCell {
     /// Create a TableCell with buffer position tracking
@@ -41,10 +45,11 @@ impl TableCell {
     }
 
     /// Get the display value for this cell
-    pub const fn display_value(&self) -> Option<&SharedString> {
+    pub fn display_value(&self) -> Option<&SharedString> {
         match self {
             TableCell::Real { cached_value, .. } => Some(cached_value),
             TableCell::Generated(value) => Some(value),
+            TableCell::Null => Some(&NULL_DISPLAY),
             TableCell::Virtual => None,
         }
     }
