@@ -25,7 +25,6 @@ use ui::prelude::Div;
 use ui::prelude::ParentElement;
 use ui::prelude::Styled;
 
-use crate::ISLAND_GAP;
 use crate::Pane;
 use crate::Workspace;
 use crate::WorkspaceMode;
@@ -96,7 +95,7 @@ impl Workspace {
             .flex()
             .flex_col()
             // The frame shows between the islands and the stripes.
-            .px(ISLAND_GAP)
+            .px(crate::stripe::STRIPE_INNER_PADDING)
     }
 
     /// The pane zoomed in `mode`. Editor mode can zoom a dock panel instead,

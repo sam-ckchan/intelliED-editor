@@ -9694,7 +9694,13 @@ mod tests {
                     properties: std::collections::HashMap::default(),
                 })
                 .collect();
-            LanguageServerPromptRequest::new(level, message.to_owned(), actions, lsp_name.to_owned(), async_channel::bounded(1).0)
+            LanguageServerPromptRequest::new(
+                level,
+                message.to_owned(),
+                actions,
+                lsp_name.to_owned(),
+                async_channel::bounded(1).0,
+            )
         };
         let visible = prompt(PromptLevel::Warning, "theme not found", "json", &[]);
         assert!(prompt(PromptLevel::Warning, "theme not found", "json", &[]).repeats(&visible));

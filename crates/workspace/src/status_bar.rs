@@ -41,8 +41,8 @@ pub const fn status_item_color(active: bool) -> Color {
     if active { Color::Accent } else { Color::Default }
 }
 
-/// Height of the status bar; fixed, so the bar can be a cached view.
-pub(crate) const STATUS_BAR_HEIGHT: gpui::Pixels = px(34.);
+/// Height of the status bar (OpenIDEA's `--h-statusbar`); fixed, so the bar can be a cached view.
+pub(crate) const STATUS_BAR_HEIGHT: gpui::Pixels = px(30.);
 
 pub struct StatusBar {
     left_items: Vec<Box<dyn StatusItemViewHandle>>,

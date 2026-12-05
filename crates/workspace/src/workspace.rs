@@ -5181,9 +5181,11 @@ impl Render for Workspace {
                     )
                     // Always shown, in every mode, so nothing above it moves when the mode changes.
                     // Cached, so editor frames don't re-render it; a cached view needs a definite size.
-                    .child(self.status_bar.clone().cached(
-                        StyleRefinement::default().flex_none().w_full().h(status_bar::STATUS_BAR_HEIGHT),
-                    ))
+                    .child(
+                        self.status_bar
+                            .clone()
+                            .cached(StyleRefinement::default().flex_none().w_full().h(status_bar::STATUS_BAR_HEIGHT)),
+                    )
                     .child(self.toast_layer.clone()),
             );
 

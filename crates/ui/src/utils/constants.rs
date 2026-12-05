@@ -30,7 +30,7 @@ pub const TRAFFIC_LIGHT_POSITION: (f32, f32) = {
 };
 
 /// Room after the zoom button, before the main toolbar's first control.
-const TRAFFIC_LIGHT_MARGIN_PX: f32 = 12.;
+const TRAFFIC_LIGHT_MARGIN_PX: f32 = 16.;
 
 /// Room from the window's left edge to the end of the three traffic lights
 /// plus a margin.
@@ -52,6 +52,6 @@ mod tests {
 
     #[test]
     fn test_traffic_light_padding_fits_three_buttons() {
-        assert_eq!(TRAFFIC_LIGHT_PADDING, 79.);
+        assert_eq!(TRAFFIC_LIGHT_PADDING, 83.);
     }
 }

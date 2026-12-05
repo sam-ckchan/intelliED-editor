@@ -939,7 +939,8 @@ fn render_tool_window_header(
 }
 
 /// Height of a tool window's title header.
-const TOOL_WINDOW_HEADER_HEIGHT: f32 = 34.;
+/// IntelliJ's `ToolWindow.defaultHeaderHeight()`.
+const TOOL_WINDOW_HEADER_HEIGHT: f32 = 41.;
 
 impl PanelButtons {
     pub fn new(dock: Entity<Dock>, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {

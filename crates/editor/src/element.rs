@@ -7643,7 +7643,11 @@ mod tests {
                 resolved.set(resolved.get() + 1);
                 DisplayPoint::new(DisplayRow(row), 0)
             });
-            cursor_markers(positions, cursor_count as usize, &(DisplayRow(visible_rows.start)..DisplayRow(visible_rows.end)))
+            cursor_markers(
+                positions,
+                cursor_count as usize,
+                &(DisplayRow(visible_rows.start)..DisplayRow(visible_rows.end)),
+            )
         };
 
         let (positions, any_non_visible) = markers(100, 0..10);
@@ -7657,7 +7661,6 @@ mod tests {
         assert_eq!(resolved.get(), 11);
         assert!(!markers(101, 0..200).1);
     }
-
 
     use super::BTreeMap;
     use super::Bounds;

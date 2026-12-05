@@ -27,7 +27,8 @@ const END_TAB_SLOT_SIZE: Pixels = px(14.);
 const TAB_RADIUS: Pixels = px(6.);
 /// Height of a tab within its 40px row.
 const TAB_HEIGHT: Pixels = px(28.);
-const TAB_PADDING_X: Pixels = px(10.);
+/// EditorTabs.tabInsets: 8px around the label.
+const TAB_PADDING_X: Pixels = px(8.);
 
 #[derive(IntoElement)]
 pub struct Tab {
@@ -86,7 +87,7 @@ impl Tab {
 
     /// The gap between neighbouring tabs.
     pub const fn spacing(_cx: &App) -> Pixels {
-        px(2.)
+        px(4.)
     }
 
     /// Height of the tab row (and of tool window headers).

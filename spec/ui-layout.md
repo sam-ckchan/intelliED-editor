@@ -86,7 +86,8 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   are drawn outside the modes, so they stay put when the mode changes.
 - Main toolbar (`workspace::window_header`): 40px high, full width,
   on the frame, with no divider. Left to right: room for the three macOS traffic
-  lights (on the toolbar's centre line, at (13, 13)), the project badge (the
+  lights (on the toolbar's centre line, at (13, 13); the first control starts
+  83px in, as in WebStorm 2026.3), the project badge (the
   project's initials on its colour gradient, IntelliJ's `AvatarUtils.initials`),
   the project name (the active folder, see `git.md`) and the branch picker
   (only for a project in a git repository), each with a dropdown arrow; at
@@ -107,9 +108,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (`workspace::pane::top_row_icon_button`).
 - Tool window stripes (`workspace::stripe`): icon columns on the frame, with
   each tool window's name under its icon by default, as in OpenIDEA: 72×48px
-  buttons with a 20px icon, in a 76px stripe (a 4px outer padding; the island
-  gap is on the inner side). `workspace::ToggleToolWindowNames` (View › Tool
-  Window Names) switches to icon-only 30px buttons in a 34px stripe, for the
+  buttons with a 20px icon, in a 77px stripe (5px outer padding; the islands
+  sit 5px in from it, `STRIPE_INNER_PADDING`). `workspace::ToggleToolWindowNames` (View › Tool
+  Window Names) switches to icon-only 30px buttons in a 35px stripe, for the
   session. The left stripe holds the left dock's tool windows at its top
   (Project, Commit, Structure) and, at its bottom, Git (Git History mode,
   only with a repository), the bottom dock's Terminal, and Problems (opens
@@ -130,13 +131,14 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   island; anything painted into a content corner is trimmed to the curve by
   that one mask. If the radius grows, the inset must grow so that
   inset >= radius × (1 − 1/√2).
-- A side tool window island starts with a 34px header: its title (Project,
+- A side tool window island starts with a 41px header (IntelliJ's
+  `ToolWindow.defaultHeaderHeight`): its title (Project,
   Structure: the panel's `icon_tooltip`), or the panel's own tabs
   (`Panel::render_title`; Commit's "Commit" / "Shelf", the selected one
   underlined in the accent colour), and a Hide button at the end. The bottom dock
   holds panes, which draw their own islands.
 - Tabs are pills inside the editor island's 40px top row: 28px high, 6px
-  corners, 10px padding, 2px apart, every label at full contrast (or its git
+  corners, 8px padding (`EditorTabs.tabInsets`), 4px apart, every label at full contrast (or its git
   status colour). The selected tab is filled and outlined in blue in the
   focused pane, and gray (the frame colour, outlined in the strong border
   gray) in other panes; others
@@ -283,7 +285,8 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   not every split, as zooming an editor pane hides the other panes.
 - `cmd-1`…`cmd-9` don't activate panes (`ctrl-1`…`ctrl-9` do), so the tool
   window keys work everywhere.
-- The status bar is 34px high on the frame, with no divider. It starts with
+- The status bar is 30px high on the frame, with no divider, and is a cached
+  view (editor frames don't re-render it). It starts with
   the navigation bar (`go_to_line::navigation_bar`, OpenIDEA's default
   position): `project › folders › file › symbols containing the cursor`. The
   file reveals itself in the Project tool window; a symbol moves the cursor

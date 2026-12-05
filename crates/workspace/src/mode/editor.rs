@@ -130,8 +130,8 @@ impl Workspace {
                         .occlude()
                         .absolute()
                         .top_0()
-                        .left(ISLAND_GAP)
-                        .right(ISLAND_GAP)
+                        .left(crate::stripe::STRIPE_INNER_PADDING)
+                        .right(crate::stripe::STRIPE_INNER_PADDING)
                         .bottom_0()
                         .bg(background)
                         .child(div().flex().flex_1().min_h_0().map(|this| match self.zoomed_center_pane(cx) {

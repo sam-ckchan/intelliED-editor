@@ -28,8 +28,10 @@ use crate::dock::stripe_button_size;
 /// The action behind the Problems stripe button.
 const PROBLEMS_ACTION: &str = "diagnostics::Deploy";
 
-/// Outer padding of a tool window stripe; the island gap on its inner side comes from the content.
-const STRIPE_PADDING: Pixels = px(4.);
+/// Outer padding of a tool window stripe (`StripeToolbar.Button.*.padding` 5 to the window edge).
+const STRIPE_PADDING: Pixels = px(5.);
+/// Between a stripe and the islands next to it (the mode area pads it in).
+pub(crate) const STRIPE_INNER_PADDING: Pixels = px(5.);
 
 /// Width of a tool window stripe: a button and the outer padding.
 pub(crate) const fn stripe_width(show_names: bool) -> Pixels {
@@ -156,7 +158,7 @@ mod tests {
 
     #[test]
     fn test_stripe_width_fits_buttons() {
-        assert_eq!(stripe_width(false), STRIPE_BUTTON_SIZE + px(4.));
-        assert_eq!(stripe_width(true), STRIPE_NAMED_BUTTON_WIDTH + px(4.));
+        assert_eq!(stripe_width(false), STRIPE_BUTTON_SIZE + px(5.));
+        assert_eq!(stripe_width(true), STRIPE_NAMED_BUTTON_WIDTH + px(5.));
     }
 }
