@@ -245,18 +245,23 @@ impl TabSnapshot {
         let input_summary = self.fold_snapshot.text_summary_for_range(input_start..input_end);
 
         let line_end = if range.start.row() == range.end.row() { range.end } else { self.max_point() };
-        let first_line_chars = self
-            .chunks(
+        let first_line_chars = if range.start == range.end {
+            0
+        } else {
+            self.chunks(
                 range.start..line_end,
                 LanguageAwareStyling { tree_sitter: false, diagnostics: false },
                 Highlights::default(),
             )
             .flat_map(|chunk| chunk.text.chars())
             .take_while(|&c| c != '\n')
-            .count() as u32;
+            .count() as u32
+        };
 
         let last_line_chars = if range.start.row() == range.end.row() {
             first_line_chars
+        } else if range.end.column() == 0 {
+            0
         } else {
             self.chunks(
                 TabPoint::new(range.end.row(), 0)..range.end,
@@ -343,6 +348,9 @@ impl TabSnapshot {
     }
 
     pub fn tab_point_to_fold_point(&self, output: TabPoint, bias: Bias) -> (FoldPoint, u32, u32) {
+        if output.column() == 0 {
+            return (FoldPoint::new(output.row(), 0), 0, 0);
+        }
         let chunks = self.fold_snapshot.chunks_at(FoldPoint::new(output.row(), 0));
 
         let tab_cursor = TabStopCursor::new(chunks);
