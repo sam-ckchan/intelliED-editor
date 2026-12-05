@@ -928,18 +928,24 @@ impl EditorElement {
         (selections, active_rows, newest_selection_head)
     }
 
-    fn collect_cursors(&self, snapshot: &EditorSnapshot, cx: &App) -> Vec<(DisplayPoint, Hsla)> {
+    /// Cursor positions for the minimap markers, and whether any cursor is outside `visible_row_range`.
+    fn collect_cursors(
+        &self,
+        snapshot: &EditorSnapshot,
+        visible_row_range: &Range<DisplayRow>,
+        cx: &App,
+    ) -> (Vec<(DisplayPoint, Hsla)>, bool) {
         let editor = self.editor.read(cx);
-        let mut cursors = Vec::new();
+        let selections = editor.selections.disjoint_anchors();
+        let pending = editor.selections.pending_anchor();
+        let positions = selections
+            .iter()
+            .chain(pending)
+            .map(|selection| selection.head().to_display_point(&snapshot.display_snapshot));
+        let (markers, any_non_visible) =
+            cursor_markers(positions, selections.len() + usize::from(pending.is_some()), visible_row_range);
         let color = cx.theme().cursor_colors().cursor;
-        let mut add_cursor = |anchor: Anchor| {
-            cursors.push((anchor.to_display_point(&snapshot.display_snapshot), color));
-        };
-        editor.selections.disjoint_anchors().iter().for_each(|selection| add_cursor(selection.head()));
-        if let Some(selection) = editor.selections.pending_anchor() {
-            add_cursor(selection.head());
-        }
-        cursors
+        (markers.into_iter().map(|position| (position, color)).collect(), any_non_visible)
     }
 
     fn layout_visible_cursors(
@@ -6382,9 +6388,8 @@ impl Element for EditorElement {
                         );
                     });
 
-                    let cursors = self.collect_cursors(&snapshot, cx);
                     let visible_row_range = start_row..end_row;
-                    let non_visible_cursors = cursors.iter().any(|c| !visible_row_range.contains(&c.0.row()));
+                    let (cursors, non_visible_cursors) = self.collect_cursors(&snapshot, &visible_row_range, cx);
 
                     let visible_cursors = self.layout_visible_cursors(
                         &snapshot,
@@ -7604,8 +7609,55 @@ fn drawn_buffer_ids(row_infos: &[RowInfo]) -> Vec<BufferId> {
     buffer_ids
 }
 
+/// No markers are drawn past `MARKER_LIMIT` cursors, so positions are then resolved only until one is
+/// found out of sight.
+fn cursor_markers(
+    mut positions: impl Iterator<Item = DisplayPoint>,
+    cursor_count: usize,
+    visible_row_range: &Range<DisplayRow>,
+) -> (Vec<DisplayPoint>, bool) {
+    const MARKER_LIMIT: usize = 100;
+    if cursor_count > MARKER_LIMIT {
+        (Vec::new(), positions.any(|position| !visible_row_range.contains(&position.row())))
+    } else {
+        let markers = positions.collect::<Vec<_>>();
+        let any_non_visible = markers.iter().any(|position| !visible_row_range.contains(&position.row()));
+        (markers, any_non_visible)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_markers_stop_resolving_past_the_limit() {
+        use std::cell::Cell;
+
+        use super::DisplayPoint;
+        use super::DisplayRow;
+        use super::cursor_markers;
+
+        let resolved = Cell::new(0);
+        let markers = |cursor_count: u32, visible_rows: std::ops::Range<u32>| {
+            resolved.set(0);
+            let positions = (0..cursor_count).map(|row| {
+                resolved.set(resolved.get() + 1);
+                DisplayPoint::new(DisplayRow(row), 0)
+            });
+            cursor_markers(positions, cursor_count as usize, &(DisplayRow(visible_rows.start)..DisplayRow(visible_rows.end)))
+        };
+
+        let (positions, any_non_visible) = markers(100, 0..10);
+        assert_eq!(positions.len(), 100);
+        assert!(any_non_visible);
+        assert!(!markers(100, 0..200).1);
+
+        let (positions, any_non_visible) = markers(101, 0..10);
+        assert!(positions.is_empty());
+        assert!(any_non_visible);
+        assert_eq!(resolved.get(), 11);
+        assert!(!markers(101, 0..200).1);
+    }
+
 
     use super::BTreeMap;
     use super::Bounds;
