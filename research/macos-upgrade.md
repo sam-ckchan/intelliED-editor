@@ -75,7 +75,23 @@ an upstream commit not taken. Only its test fix was ported.
 - Clicked through on a scratch repo: terminal mode shell, git panel, log graph,
   rebase from the commit menu, shelve, push (disclaimed), project search, opening,
   typing (including CJK fallback) and saving a file.
-- Not measured: CPU / memory before and after (needs a foreground run).
+- Measured in the foreground (2026-12-05), dev builds (`opt-level = 3`), old =
+  `f52ec22f` (before), new = `c642f531`, alternated twice on copies of
+  `crates/editor/src` + `crates/gpui/src`:
+
+  | | old | new | change |
+  |---|---|---|---|
+  | scrolling a 9k-line Rust file, 120 jumps: CPU | 8.08 / 8.10 s | 6.28 / 6.42 s | about -22% |
+  | same, main thread | 6.99 / 7.05 s | 5.43 / 5.57 s | about -22% |
+  | frame draw p50 | 16.0 / 16.5 ms | 11.8 / 11.9 ms | about -27% |
+  | frame draw p95 | 29.7 / 29.4 ms | 23.0 / 24.3 ms | about -20% |
+  | idle 20 s CPU | 15 / 20 ms | 14 / 15 ms | about the same |
+  | memory (idle / after scroll / end) | 129 / 210 / 258 MB | 127 / 208 / 255 MB | about the same |
+  | `seq 1 300000` in Terminal mode | 1.1 s, 0.77 s CPU | 1.0–1.1 s, 0.77 s CPU | about the same |
+
+  The gain is in drawing (cheaper shaders, no subpixel path, CTFont reuse);
+  idle cost and memory were already low and stay so. Launch time is the same
+  (0.3 s; the old build's first 2.6 s was a cold start).
 
 ## Next pass
 
