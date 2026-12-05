@@ -171,6 +171,7 @@ pub use crate::commit_context_menu::OpenCommitView;
 use crate::commit_context_menu::ResetCurrentBranchToHere;
 use crate::commit_context_menu::RevertCommit;
 use crate::commit_context_menu::UndoCommit;
+use crate::commit_context_menu::branch_menu;
 use crate::commit_context_menu::commit_context_menu;
 use crate::commit_details_panel::CommitDetailsEvent;
 use crate::commit_details_panel::CommitDetailsPanel;
@@ -1048,6 +1049,16 @@ fn render_branch_tree_row(
                 .ok();
         }
     };
+    let menu_on_right_click = |ref_name: &SharedString| {
+        let ref_name = ref_name.clone();
+        let graph = graph.clone();
+        move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            graph
+                .update(cx, |graph, cx| graph.deploy_branch_tree_context_menu(event.position, &ref_name, window, cx))
+                .ok();
+        }
+    };
     let id = ElementId::NamedInteger("git-graph-branch-row".into(), ix as u64);
     match row {
         BranchTreeRow::Head { ref_name } => changed_file_row(
@@ -1061,6 +1072,7 @@ fn render_branch_tree_row(
             cx,
         )
         .on_click(filter_on_click(ref_name))
+        .on_mouse_down(MouseButton::Right, menu_on_right_click(ref_name))
         .into_any_element(),
         BranchTreeRow::Group { key, label, depth, expanded } => {
             let key = key.clone();
@@ -1096,6 +1108,7 @@ fn render_branch_tree_row(
             cx,
         )
         .on_click(filter_on_click(ref_name))
+        .on_mouse_down(MouseButton::Right, menu_on_right_click(ref_name))
         .into_any_element(),
     }
 }
@@ -2384,6 +2397,42 @@ impl GitGraph {
         if let Some((target, repository)) = self.selected_commit_target(cx) {
             self.workspace.update(cx, |workspace, cx| action(&target, repository, workspace, window, cx)).log_err();
         }
+    }
+
+    /// The branches tree's right-click menu: the branch's IntelliJ menu, led by Update and
+    /// Push for the checked-out branch.
+    fn deploy_branch_tree_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        ref_name: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let (branch, current, busy) = {
+            let repo = repository.read(cx);
+            let Some(branch) = repo.branch_list.iter().find(|branch| &branch.ref_name == ref_name) else {
+                return;
+            };
+            (
+                BranchRef::from_branch(branch),
+                repo.branch.as_ref().map(|branch| branch.name().to_string()),
+                repo.merge.rebase_in_progress,
+            )
+        };
+        let focus_handle = self.focus_handle.clone();
+        let workspace = self.workspace.clone();
+        let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            let menu = menu.context(focus_handle).when(branch.is_current, |menu| {
+                menu.action_disabled_when(busy, "Update", git::Pull.boxed_clone())
+                    .action_disabled_when(busy, "Push…", git::Push.boxed_clone())
+                    .separator()
+            });
+            branch_menu(menu, branch, current, busy, repository, workspace)
+        });
+        self.set_context_menu(context_menu, position, None, window, cx);
     }
 
     fn deploy_entry_context_menu(

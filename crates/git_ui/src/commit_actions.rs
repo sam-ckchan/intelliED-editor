@@ -301,6 +301,16 @@ pub(crate) struct BranchRef {
 }
 
 impl BranchRef {
+    /// The branch menu's view of one of the repository's branches.
+    pub fn from_branch(branch: &git::repository::Branch) -> Self {
+        let name = branch.name().to_string();
+        let remote = branch.remote_name().map(|remote| {
+            let short = name.strip_prefix(remote).and_then(|rest| rest.strip_prefix('/')).unwrap_or(&name);
+            (remote.to_string(), short.to_string())
+        });
+        Self { name, remote, is_current: branch.is_head }
+    }
+
     /// The branches in a commit's `%D` decorations (`HEAD -> main`, `origin/main`, `tag: v1`, ...).
     /// `remote_names` are the repository's remotes; `origin/HEAD`, a detached `HEAD` and tags are left out.
     pub fn from_decorations(decorations: &[SharedString], remote_names: &[&str]) -> Vec<Self> {
@@ -434,6 +444,31 @@ pub(crate) fn diff_branch_with_working_tree(
         project,
         repo,
         SharedString::from(branch.name.clone()),
+        window,
+        cx,
+    );
+}
+
+/// Rename…: asks for a new name for a local branch, prefilled with the current one.
+pub(crate) fn rename_branch(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let old_name = branch.name.clone();
+    let workspace_handle = cx.weak_entity();
+    text_prompt::prompt_for_text(
+        workspace,
+        format!("Rename Branch '{old_name}'"),
+        old_name.clone(),
+        false,
+        move |new_name, window, cx| {
+            if !new_name.is_empty() && new_name != old_name {
+                run("rename branch", args(&["branch", "-m", &old_name, &new_name]), repo, workspace_handle, window, cx);
+            }
+        },
         window,
         cx,
     );
@@ -777,7 +812,7 @@ mod tests {
         assert!(!root.join("b").exists());
     }
 
-    fn branch(name: &str, remote: Option<(&str, &str)>) -> BranchRef {
+    fn branch_ref(name: &str, remote: Option<(&str, &str)>) -> BranchRef {
         BranchRef {
             name: name.to_string(),
             remote: remote.map(|(remote, branch)| (remote.to_string(), branch.to_string())),
@@ -796,18 +831,36 @@ mod tests {
         assert_eq!(
             refs,
             [
-                BranchRef { is_current: true, ..branch("main", None) },
-                branch("origin/main", Some(("origin", "main"))),
-                branch("my/origin/x", Some(("my/origin", "x"))),
-                branch("feature/a", None),
+                BranchRef { is_current: true, ..branch_ref("main", None) },
+                branch_ref("origin/main", Some(("origin", "main"))),
+                branch_ref("my/origin/x", Some(("my/origin", "x"))),
+                branch_ref("feature/a", None),
             ]
         );
     }
 
     #[test]
+    fn test_branch_ref_from_branch() {
+        let branch = |ref_name: &str, is_head: bool| git::repository::Branch {
+            is_head,
+            ref_name: ref_name.to_string().into(),
+            upstream: None,
+            most_recent_commit: None,
+        };
+        assert_eq!(
+            BranchRef::from_branch(&branch("refs/heads/feature/a", true)),
+            BranchRef { is_current: true, ..branch_ref("feature/a", None) }
+        );
+        assert_eq!(
+            BranchRef::from_branch(&branch("refs/remotes/origin/release/1.0", false)),
+            branch_ref("origin/release/1.0", Some(("origin", "release/1.0")))
+        );
+    }
+
+    #[test]
     fn test_branch_ref_args() {
-        let local = branch("feature/a", None);
-        let remote = branch("origin/main", Some(("origin", "main")));
+        let local = branch_ref("feature/a", None);
+        let remote = branch_ref("origin/main", Some(("origin", "main")));
         assert_eq!(local.checkout_args(), ["checkout", "feature/a"]);
         assert_eq!(remote.checkout_args(), ["switch", "main"]);
         assert_eq!(local.checkout_and_rebase_args("main"), ["rebase", "--autostash", "main", "feature/a"]);

@@ -403,6 +403,12 @@ the selected commit, so the shortcuts also work in the log:
   toolbar's); clicking it again shows all branches. Clicking a group collapses
   it; typing in the field keeps the matching branches and expands every group.
   Tags are not listed.
+- Right-clicking a branch (or "HEAD (Current Branch)") in that tree opens the
+  same branch menu as the commit menu's "Branch 'name'" submenu (see Commit
+  context menu). The checked-out branch's menu starts with Update
+  (`git::Pull`) and Push… (`git::Push`), the panel's own pull and push. Local
+  branches also get Rename… (`branch -m`, prefilled), in this menu and in the
+  commit menu's submenu.
 - A toolbar row sits above the log (the commit sidebar only describes the
   selected commit, so controls that change what the log shows live here): the
   "Text or hash" search field, the branch filter, and Refresh at the right end.

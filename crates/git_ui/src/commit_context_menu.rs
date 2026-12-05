@@ -124,14 +124,7 @@ pub(crate) fn commit_context_menu(
                     let (branch, current) = (branch.clone(), commit.current_branch.clone());
                     let (repository, workspace) = (commit.repository.clone(), commit.workspace.clone());
                     menu = menu.submenu(format!("Branch '{}'", branch.name), move |menu, _, _| {
-                        branch_submenu(
-                            menu,
-                            branch.clone(),
-                            current.clone(),
-                            busy,
-                            repository.clone(),
-                            workspace.clone(),
-                        )
+                        branch_menu(menu, branch.clone(), current.clone(), busy, repository.clone(), workspace.clone())
                     });
                 }
                 menu
@@ -147,7 +140,7 @@ pub(crate) fn commit_context_menu(
 type MenuHandler = Box<dyn Fn(&mut Window, &mut App)>;
 
 /// IntelliJ's "Branch 'name'" submenu for a branch pointing at the commit.
-fn branch_submenu(
+pub(crate) fn branch_menu(
     menu: ContextMenu,
     branch: BranchRef,
     current: Option<String>,
@@ -252,9 +245,12 @@ fn branch_submenu(
             );
         }
     }
-    if !branch.is_remote() && !branch.is_current {
+    if !branch.is_remote() {
         menu = menu.separator();
-        menu = entry(menu, "Delete".into(), busy, Box::new(on(commit_actions::delete_branch)));
+        menu = entry(menu, "Rename…".into(), false, Box::new(in_workspace(commit_actions::rename_branch)));
+        if !branch.is_current {
+            menu = entry(menu, "Delete".into(), busy, Box::new(on(commit_actions::delete_branch)));
+        }
     }
     menu
 }
