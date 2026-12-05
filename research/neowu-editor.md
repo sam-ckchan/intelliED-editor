@@ -9,6 +9,24 @@
 - `upstream/neo` at `8e3a4772` (2026-11-11). Checked 2026-11-16: no new commits.
 - 2026-12-05: upstream moved its work to `upstream/main` (built on `neo`'s `8e3a4772`). Only its macOS
   optimization work was taken, up to `f9087186`: see `research/macos-upgrade.md`.
+- 2026-12-05, second pass over `upstream/main` (to `f9087186`), performance and fixes:
+  - taken: worktree index corruption with symlinks, terminal text runs not cloned
+    before shaping, blame broken pipe on large untracked files, TS/TSX type
+    highlighting, stale completion refreshes, markdown refresh skip, multi-cursor
+    TSX edits, inlay hints duplicating, View Commit and Git panel leaks, status
+    toast leak, markdown crash, line text not cloned before shaping, cut on the
+    last line, indent guides not cloned per frame, many-cursor performance,
+    zero-column tab mapping, path sorting without allocation, tooltip after
+    scrolling, regex capture replacement before non-ASCII, buffer search Focus
+    Editor, signed-zero hashing, GPU sprite atlas leaks, project search per-file
+    limit, duplicate LSP notifications, cached status bar.
+  - deferred: the editor row cache with paint replay (`3641f202`) and the minimap
+    view cache (`a1daeb63`): both are built on upstream's split editor crate
+    (`element/*.rs`, `config.rs`), which intelliED doesn't have; the cached tab
+    bars of `40b86f47` (intelliED's tab bar differs).
+  - skipped: whitespace markers only in selections (`6e89596c`; intelliED keeps
+    the whitespace setting), Vue/Emmet completions, capability strings
+    allocation, upstream's lexer, lint, module-split and feature commits.
 
 ## How to sync
 

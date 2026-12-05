@@ -8,14 +8,16 @@ re-implemented in GPUI.
 
 ## Last referenced
 
-- Commit `5436b720` (2026-11-16).
+- Commit `452d8970` (2026-12-05). The 2026-12-05 pass took the IntelliJ chrome
+  metrics (tool window header 41px, status bar 30px, tab padding 8px / gap 4px,
+  stripe padding 5px, toolbar start 83px).
 - Next pass: diff from that commit to the latest and port only what changed
   in the files below:
 
   ```sh
   git clone https://github.com/l0ng-ai/openidea.git /tmp/openidea
   cd /tmp/openidea
-  git diff 5436b720..HEAD -- src/styles/tokens.css src/ui/Tabs.module.css \
+  git diff 452d8970..HEAD -- src/styles/tokens.css src/ui/Tabs.module.css \
       src/workbench/toolwindows/ToolWindows.module.css \
       src/workbench/TitleBar.module.css src/workbench/StatusBar.module.css
   ```
