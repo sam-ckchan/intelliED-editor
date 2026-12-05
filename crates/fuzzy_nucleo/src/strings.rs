@@ -151,7 +151,7 @@ where
     }
 
     let mut results = segment_results.concat();
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+    fuzzy::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
 
@@ -180,7 +180,7 @@ where
     match_string_helper(candidates, &query, &mut matcher, length_penalty, &mut results, &AtomicBool::new(false)).ok();
 
     matcher::return_matcher(matcher);
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
+    fuzzy::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
 

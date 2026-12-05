@@ -1,11 +1,10 @@
 use core::char;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::mem;
 use std::ops::Range;
 use std::path::Path;
+use std::ptr;
 use std::ptr::NonNull;
-use std::ptr::{self};
 use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
@@ -52,9 +51,9 @@ use gpui::point;
 use gpui::px;
 use gpui::size;
 use gpui_apple::display_link::MetalFrameSource;
-use objc2::AnyThread;
-use objc2::ClassType;
-use objc2::DefinedClass;
+use objc2::AnyThread as _;
+use objc2::ClassType as _;
+use objc2::DefinedClass as _;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::class;
@@ -104,7 +103,7 @@ use raw_window_handle as rwh;
 
 use crate::MacDisplay;
 use crate::NSRange;
-use crate::NSStringExt;
+use crate::NSStringExt as _;
 use crate::TISCopyCurrentKeyboardInputSource;
 use crate::TISGetInputSourceProperty;
 use crate::display_link::MetalFrames;
@@ -677,9 +676,10 @@ static SIMPLE_FULLSCREEN_APP_STATE: Mutex<Option<SimpleFullscreenAppState>> = Mu
 
 unsafe fn push_simple_fullscreen_presentation_options() {
     let mut app_state = SIMPLE_FULLSCREEN_APP_STATE.lock();
-    match app_state.as_mut() {
-        Some(app_state) => app_state.window_count += 1,
-        None => unsafe {
+    if let Some(app_state) = app_state.as_mut() {
+        app_state.window_count += 1;
+    } else {
+        unsafe {
             let app = shared_application();
             let saved_presentation_options: NSUInteger = msg_send![app, presentationOptions];
             let _: () = msg_send![
@@ -688,7 +688,7 @@ unsafe fn push_simple_fullscreen_presentation_options() {
                     | NS_APPLICATION_PRESENTATION_AUTO_HIDE_MENU_BAR
             ];
             *app_state = Some(SimpleFullscreenAppState { window_count: 1, saved_presentation_options });
-        },
+        }
     }
 }
 
@@ -1015,8 +1015,9 @@ impl MacWindowState {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        let NSSize { width, height } =
-            unsafe { ns_window(self.native_window) }.contentView().map_or(NSSize::default(), |view| view.frame().size);
+        let NSSize { width, height } = unsafe { ns_window(self.native_window) }
+            .contentView()
+            .map_or_else(NSSize::default, |view| view.frame().size);
         size(px(width as f32), px(height as f32))
     }
 
@@ -1046,7 +1047,7 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
-    pub fn open(
+    pub(crate) fn open(
         handle: AnyWindowHandle,
         WindowParams {
             bounds,
@@ -1060,7 +1061,6 @@ impl MacWindow {
             show,
             display_id,
             window_min_size,
-            ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
         foreground_executor: ForegroundExecutor,
@@ -1092,9 +1092,7 @@ impl MacWindow {
 
             let use_panel = match kind {
                 WindowKind::Normal => false,
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMaskNonactivatingPanel;
                     true
                 }
@@ -1178,7 +1176,7 @@ impl MacWindow {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
-                metal_frames: metal_frames.clone(),
+                metal_frames: Rc::clone(&metal_frames),
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window.cast::<c_void>(),
@@ -1218,9 +1216,9 @@ impl MacWindow {
             }));
             let mut window = Self(state, marker, metal_frames);
 
-            window_state_ivar(&*native_window).set(Arc::into_raw(window.0.clone()));
+            window_state_ivar(&*native_window).set(Arc::into_raw(Arc::clone(&window.0)));
             let _: () = msg_send![native_window, setDelegate: native_window];
-            window_state_ivar(&*native_view).set(Arc::into_raw(window.0.clone()));
+            window_state_ivar(&*native_view).set(Arc::into_raw(Arc::clone(&window.0)));
 
             if let Some(title) = titlebar.as_ref().and_then(|t| t.title.as_ref().map(AsRef::as_ref)) {
                 window.set_title(title);
@@ -1278,9 +1276,7 @@ impl MacWindow {
                     // Every window stands alone: no native window tabs.
                     let _: () = msg_send![native_window, setTabbingMode: NS_WINDOW_TABBING_MODE_DISALLOWED];
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::PopUp => {
                     add_mouse_tracking_area(tracking_view);
 
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
@@ -1327,7 +1323,7 @@ impl MacWindow {
         }
     }
 
-    pub fn active_window() -> Option<AnyWindowHandle> {
+    pub(crate) fn active_window() -> Option<AnyWindowHandle> {
         unsafe {
             let app = shared_application();
             let main_window: id = msg_send![app, mainWindow];
@@ -1335,16 +1331,12 @@ impl MacWindow {
                 return None;
             }
 
-            if msg_send![main_window, isKindOfClass: GPUIWindow::class()] {
-                let handle = get_window_state(&*main_window).lock().handle;
-                Some(handle)
-            } else {
-                None
-            }
+            let is_gpui_window: bool = msg_send![main_window, isKindOfClass: GPUIWindow::class()];
+            is_gpui_window.then(|| get_window_state(&*main_window).lock().handle)
         }
     }
 
-    pub fn ordered_windows() -> Vec<AnyWindowHandle> {
+    pub(crate) fn ordered_windows() -> Vec<AnyWindowHandle> {
         unsafe {
             let app = shared_application();
             let windows: id = msg_send![app, orderedWindows];
@@ -1423,12 +1415,12 @@ impl PlatformWindow for MacWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.0.lock();
         let window = this.native_window;
-        let closed = this.closed.clone();
+        let closed = Arc::clone(&this.closed);
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, setContentSize: NSSize { width: size.width.as_f32() as f64, height: size.height.as_f32() as f64, }];
-                })
+                });
             })
             .detach();
     }
@@ -1488,7 +1480,7 @@ impl PlatformWindow for MacWindow {
         unsafe {
             let data: id = msg_send![
                 class!(NSData),
-                dataWithBytes: state.as_ptr() as *const c_void,
+                dataWithBytes: state.as_ptr().cast::<c_void>(),
                 length: state.len()
             ];
             if data.is_null() {
@@ -1643,13 +1635,13 @@ impl PlatformWindow for MacWindow {
 
         let block = RcBlock::new(move |answer: NSInteger| {
             if let Some(done_tx) = done_tx.take() {
-                let _ = done_tx.send(answer.try_into().unwrap());
+                done_tx.send(answer.try_into().expect("alert answer is non-negative")).ok();
             }
         });
 
         let lock = self.0.lock();
         let native_window = lock.native_window;
-        let closed = lock.closed.clone();
+        let closed = Arc::clone(&lock.closed);
         let executor = lock.foreground_executor.clone();
         executor
             .spawn(async move {
@@ -1670,7 +1662,7 @@ impl PlatformWindow for MacWindow {
         let lock = self.0.lock();
         let window = lock.native_window;
         let view = lock.native_view.as_ptr();
-        let closed = lock.closed.clone();
+        let closed = Arc::clone(&lock.closed);
         let executor = lock.foreground_executor.clone();
         executor
             .spawn(async move {
@@ -1729,7 +1721,7 @@ impl PlatformWindow for MacWindow {
     fn get_title(&self) -> String {
         unsafe {
             let title: id = msg_send![self.0.lock().native_window, title];
-            if title.is_null() { "".to_string() } else { title.to_str().to_string() }
+            if title.is_null() { String::new() } else { title.to_str().to_owned() }
         }
     }
 
@@ -1778,14 +1770,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().background_appearance
     }
 
-    fn is_subpixel_rendering_supported(&self) -> bool {
-        false
-    }
-
     fn set_edited(&mut self, edited: bool) {
         unsafe {
             let window = self.0.lock().native_window;
-            msg_send![window, setDocumentEdited: edited]
+            let _: () = msg_send![window, setDocumentEdited: edited];
         }
 
         // Changing the document edited state resets the traffic light position,
@@ -1796,7 +1784,7 @@ impl PlatformWindow for MacWindow {
     fn set_document_path(&self, path: Option<&Path>) {
         unsafe {
             let window = self.0.lock().native_window;
-            let filename = path.map_or(ns_string(""), |p| ns_string(&p.to_string_lossy()));
+            let filename = path.map_or_else(|| ns_string(""), |p| ns_string(&p.to_string_lossy()));
             let _: () = msg_send![window, setRepresentedFilename: filename];
         }
 
@@ -1828,12 +1816,12 @@ impl PlatformWindow for MacWindow {
     fn zoom(&self) {
         let this = self.0.lock();
         let window = this.native_window;
-        let closed = this.closed.clone();
+        let closed = Arc::clone(&this.closed);
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, zoom: nil];
-                })
+                });
             })
             .detach();
     }
@@ -1841,21 +1829,21 @@ impl PlatformWindow for MacWindow {
     fn toggle_fullscreen(&self) {
         let this = self.0.lock();
         let window = this.native_window;
-        let closed = this.closed.clone();
+        let closed = Arc::clone(&this.closed);
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, toggleFullScreen: nil];
-                })
+                });
             })
             .detach();
     }
 
     fn toggle_simple_fullscreen(&self) {
-        let state = self.0.clone();
+        let state = Arc::clone(&self.0);
         let (foreground_executor, closed) = {
             let this = self.0.lock();
-            (this.foreground_executor.clone(), this.closed.clone())
+            (this.foreground_executor.clone(), Arc::clone(&this.closed))
         };
         foreground_executor
             .spawn(async move {
@@ -1865,9 +1853,11 @@ impl PlatformWindow for MacWindow {
                         (lock.native_window, lock.native_view.as_ptr() as id, lock.toggle_simple_fullscreen())
                     };
                     if let Some(plan) = plan {
-                        unsafe { apply_simple_fullscreen_plan(native_window, native_view, plan) };
+                        unsafe {
+                            apply_simple_fullscreen_plan(native_window, native_view, plan);
+                        }
                     }
-                })
+                });
             })
             .detach();
     }
@@ -1952,11 +1942,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.0.lock().renderer.sprite_atlas().clone()
-    }
-
-    fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        Arc::clone(self.0.lock().renderer.sprite_atlas()) as Arc<dyn PlatformAtlas>
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
@@ -1971,7 +1957,7 @@ impl PlatformWindow for MacWindow {
                     let _: () = msg_send![input_context, invalidateCharacterCoordinates];
                 }
             })
-            .detach()
+            .detach();
     }
 
     fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
@@ -1980,7 +1966,7 @@ impl PlatformWindow for MacWindow {
             return;
         }
         let window = this.native_window;
-        let closed = this.closed.clone();
+        let closed = Arc::clone(&this.closed);
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || {
@@ -1990,9 +1976,9 @@ impl PlatformWindow for MacWindow {
                         let key = ns_string("AppleActionOnDoubleClick");
 
                         let dict: id = msg_send![defaults, persistentDomainForName: domain];
-                        let action: id = if !dict.is_null() { msg_send![dict, objectForKey: key] } else { nil };
+                        let action: id = if dict.is_null() { nil } else { msg_send![dict, objectForKey: key] };
 
-                        let action_str = if !action.is_null() { action.to_str() } else { "" };
+                        let action_str = if action.is_null() { "" } else { action.to_str() };
 
                         match action_str {
                             "None" => {
@@ -2028,7 +2014,7 @@ impl PlatformWindow for MacWindow {
                             }
                         }
                     }
-                })
+                });
             })
             .detach();
     }
@@ -2048,7 +2034,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn play_system_bell(&self) {
-        NSBeep()
+        NSBeep();
     }
 }
 
@@ -2111,10 +2097,8 @@ fn window_state_ivar(object: &AnyObject) -> &Cell<*const Mutex<MacWindowState>> 
 unsafe fn get_window_state(object: &AnyObject) -> Arc<Mutex<MacWindowState>> {
     unsafe {
         let raw = window_state_ivar(object).get();
-        let rc1 = Arc::from_raw(raw);
-        let rc2 = rc1.clone();
-        mem::forget(rc1);
-        rc2
+        Arc::increment_strong_count(raw);
+        Arc::from_raw(raw)
     }
 }
 
@@ -2247,11 +2231,11 @@ unsafe fn is_ime_input_source_active() -> bool {
             return false;
         }
 
-        let source_type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType as *const c_void);
+        let source_type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType.cast::<c_void>());
         let is_input_mode =
             !source_type.is_null() && *source_type.cast::<CFType>() == *kTISTypeKeyboardInputMode.cast::<CFType>();
 
-        let is_ascii = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable as *const c_void);
+        let is_ascii = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable.cast::<c_void>());
         let is_ascii_capable = !is_ascii.is_null() && (*is_ascii.cast::<CFBoolean>()).value();
 
         let _: () = msg_send![source, release];
@@ -2339,7 +2323,8 @@ fn handle_key_event(this: &AnyObject, native_event: id, key_equivalent: bool) ->
 
                 let handled = unsafe { input_context_handle_event(this, native_event) };
                 window_state.as_ref().lock().keystroke_for_do_command.take();
-                if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
+                let do_command_handled = window_state.as_ref().lock().do_command_handled.take();
+                if let Some(handled) = do_command_handled {
                     return handled;
                 } else if handled {
                     return true;
@@ -2445,12 +2430,14 @@ fn handle_view_event(this: &AnyObject, native_event: id) {
             }
 
             _ => {}
-        };
+        }
 
         match &event {
             PlatformInput::MouseDown(_) => {
                 drop(lock);
-                unsafe { input_context_handle_event(this, native_event) };
+                unsafe {
+                    input_context_handle_event(this, native_event);
+                }
                 lock = window_state.as_ref().lock();
             }
             PlatformInput::MouseMove(event @ MouseMoveEvent { pressed_button: Some(_), .. }) => {
@@ -2517,7 +2504,7 @@ fn report_visibility(window_state: &Arc<Mutex<MacWindowState>>) {
     // notifications collapses to the final value.
     executor
         .spawn({
-            let window_state = window_state.clone();
+            let window_state = Arc::clone(window_state);
             async move {
                 let mut state = window_state.lock();
                 let visibility = visibility(&state);
@@ -2649,7 +2636,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
         drop(lock);
         callback(content_size, scale_factor);
         window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+    }
 }
 
 fn window_did_change_screen(this: &AnyObject, _: id) {
@@ -2667,7 +2654,7 @@ fn report_display_change(window_state: &Arc<Mutex<MacWindowState>>) {
     // from `setFrame:`, so deliver after that update completes.
     executor
         .spawn({
-            let window_state = window_state.clone();
+            let window_state = Arc::clone(window_state);
             async move {
                 let callback = window_state.lock().display_changed_callback.take();
                 if let Some(mut callback) = callback {
@@ -2746,7 +2733,7 @@ fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: id) {
                 drop(lock);
                 callback(is_active);
                 window_state.lock().activate_callback = Some(callback);
-            };
+            }
         })
         .detach();
 }
@@ -2828,7 +2815,7 @@ fn set_frame_size(this: &AnyObject, size: NSSize) {
         drop(lock);
         callback(content_size, scale_factor);
         window_state.lock().resize_callback = Some(callback);
-    };
+    }
 }
 
 fn display_layer(this: &AnyObject, _: id) {
@@ -2849,7 +2836,7 @@ fn display_layer(this: &AnyObject, _: id) {
 
 fn metal_frame(window_state: &Arc<Mutex<MacWindowState>>, update: &CAMetalDisplayLinkUpdate) {
     let mut lock = window_state.lock();
-    let metal_frames = lock.metal_frames.clone();
+    let metal_frames = Rc::clone(&lock.metal_frames);
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
@@ -2942,7 +2929,7 @@ fn set_marked_text(this: &AnyObject, text: id, selected_range: NSRange, replacem
         let replacement_range = replacement_range.to_range();
         let text = text.to_str();
         with_input_handler(this, |input_handler| {
-            input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
+            input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range);
         });
     }
 }
@@ -2962,7 +2949,9 @@ fn attributed_substring_for_proposed_range(this: &AnyObject, range: NSRange, act
         if let Some(adjusted) = adjusted
             && adjusted != range
         {
-            unsafe { actual_range.write(NSRange::from(adjusted)) };
+            unsafe {
+                actual_range.write(NSRange::from(adjusted));
+            }
         }
         unsafe {
             let string: id = msg_send![class!(NSAttributedString), alloc];
@@ -3040,8 +3029,7 @@ fn character_index_for_point(this: &AnyObject, position: NSPoint) -> u64 {
     let position = screen_point_to_gpui_point(this, position);
     with_input_handler(this, |input_handler| input_handler.character_index_for_point(position))
         .flatten()
-        .map(|index| index as u64)
-        .unwrap_or(NSNotFound as u64)
+        .map_or(NSNotFound as u64, |index| index as u64)
 }
 
 fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixels> {

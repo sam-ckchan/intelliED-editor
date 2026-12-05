@@ -9,7 +9,6 @@ use std::cell::RefMut;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -27,6 +26,7 @@ use std::result;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -40,16 +40,15 @@ use derive_more::DerefMut;
 #[allow(clippy::wildcard_imports)]
 pub use entity_map::*;
 use futures::Future;
-use futures::FutureExt;
+use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future;
 use futures::future::LocalBoxFuture;
-use gpui_util::ResultExt;
+use gpui_util::ResultExt as _;
 use gpui_util::TypeIdHashBuilder;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
-use scheduler::Instant;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
 
@@ -68,11 +67,8 @@ use crate::AssetSource;
 use crate::BackgroundExecutor;
 use crate::Bounds;
 use crate::ClipboardItem;
-use crate::ClipboardReadError;
 use crate::CursorStyle;
 use crate::DispatchPhase;
-use crate::DisplayChanges;
-use crate::DisplayEvent;
 use crate::DisplayId;
 use crate::EventEmitter;
 use crate::FocusHandle;
@@ -86,7 +82,6 @@ use crate::Keystroke;
 use crate::LayoutId;
 use crate::Menu;
 use crate::MenuItem;
-use crate::MissingGlyph;
 use crate::OwnedMenu;
 use crate::PathPromptOptions;
 use crate::Pixels;
@@ -95,21 +90,14 @@ use crate::PlatformDisplay;
 use crate::PlatformKeyboardLayout;
 use crate::PlatformKeyboardMapper;
 use crate::Point;
-use crate::Priority;
-use crate::PromptBuilder;
-use crate::PromptButton;
-use crate::PromptHandle;
-use crate::PromptLevel;
 use crate::Render;
 use crate::RenderImage;
-use crate::RenderablePromptHandle;
 use crate::Reservation;
 use crate::SingleSubscriberSet;
 use crate::SubscriberSet;
 use crate::Subscription;
 use crate::SvgRenderer;
 use crate::Task;
-use crate::TextRenderingMode;
 use crate::TextSystem;
 use crate::Window;
 use crate::WindowAppearance;
@@ -117,8 +105,6 @@ use crate::WindowHandle;
 use crate::WindowId;
 use crate::WindowInvalidator;
 use crate::asset_cache::CachedLoad;
-use crate::colors::Colors;
-use crate::colors::GlobalColors;
 use crate::hash;
 use crate::init_app_menus;
 
@@ -132,6 +118,13 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
 /// Strongly consider removing after stabilization.
+#[expect(clippy::print_stderr, clippy::use_debug, reason = "opt-in borrow tracing")]
+fn track_thread_borrow(event: &str) {
+    if option_env!("TRACK_THREAD_BORROWS").is_some() {
+        eprintln!("{event} {:?}", thread::current().id());
+    }
+}
+
 #[doc(hidden)]
 pub struct AppCell {
     app: RefCell<App>,
@@ -141,30 +134,21 @@ impl AppCell {
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow(&self) -> AppRef<'_> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
+        track_thread_borrow("borrowed");
         AppRef(self.app.borrow())
     }
 
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow_mut(&self) -> AppRefMut<'_> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
+        track_thread_borrow("borrowed");
         AppRefMut(self.app.borrow_mut())
     }
 
     #[doc(hidden)]
     #[track_caller]
     pub fn try_borrow_mut(&self) -> Result<AppRefMut<'_>, BorrowMutError> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
+        track_thread_borrow("borrowed");
         Ok(AppRefMut(self.app.try_borrow_mut()?))
     }
 }
@@ -175,10 +159,7 @@ pub struct AppRef<'a>(Ref<'a, App>);
 
 impl Drop for AppRef<'_> {
     fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = thread::current().id();
-            eprintln!("dropped borrow from {thread_id:?}");
-        }
+        track_thread_borrow("dropped borrow from");
     }
 }
 
@@ -188,10 +169,7 @@ pub struct AppRefMut<'a>(RefMut<'a, App>);
 
 impl Drop for AppRefMut<'_> {
     fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = thread::current().id();
-            eprintln!("dropped {thread_id:?}");
-        }
+        track_thread_borrow("dropped");
     }
 }
 
@@ -235,16 +213,10 @@ impl Application {
     /// Assigns the source of assets for the application.
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
         let mut context_lock = self.0.borrow_mut();
-        let asset_source = Arc::new(asset_source);
-        context_lock.asset_source = asset_source.clone();
+        let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
+        context_lock.asset_source = Arc::clone(&asset_source);
         context_lock.svg_renderer = SvgRenderer::new(asset_source);
         drop(context_lock);
-        self
-    }
-
-    /// Configures arguments to pass when restarting the application.
-    pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
-        self.0.borrow_mut().restart_arguments = arguments;
         self
     }
 
@@ -262,8 +234,8 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
-        let this = self.0.clone();
-        let platform = self.0.borrow().platform.clone();
+        let this = Rc::clone(&self.0);
+        let platform = Rc::clone(&self.0.borrow().platform);
         platform.run(Box::new(move || {
             let cx = &mut *this.borrow_mut();
             // Some platforms only connect to their display server in `run`.
@@ -309,112 +281,22 @@ impl Application {
 
     /// Returns a reference to the [`TextSystem`] associated with this app.
     pub fn text_system(&self) -> Arc<TextSystem> {
-        self.0.borrow().text_system.clone()
+        Arc::clone(&self.0.borrow().text_system)
     }
 }
 
 type Handler = Box<dyn FnMut(&mut App) -> bool + 'static>;
-type DisplayHandler = Box<dyn FnMut(DisplayEvent, &mut App) -> bool + 'static>;
 
-/// The properties of a display that GPUI reports changes to.
-#[derive(Clone, Copy, PartialEq)]
-struct DisplayState {
-    bounds: Bounds<Pixels>,
-    refresh_interval: Option<Duration>,
+/// The refresh interval of each connected display.
+fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, Option<Duration>> {
+    platform.displays().into_iter().map(|display| (display.id(), display.refresh_interval())).collect()
 }
 
-impl DisplayState {
-    fn changes_from(&self, previous: &DisplayState) -> DisplayChanges {
-        let mut changes = DisplayChanges::empty();
-        changes.set(DisplayChanges::BOUNDS, self.bounds != previous.bounds);
-        changes.set(DisplayChanges::REFRESH_INTERVAL, self.refresh_interval != previous.refresh_interval);
-        changes
-    }
-}
-
-fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> {
-    platform
-        .displays()
-        .into_iter()
-        .map(|display| {
-            let state = DisplayState { bounds: display.bounds(), refresh_interval: display.refresh_interval() };
-            (display.id(), state)
-        })
-        .collect()
-}
-
-/// The events that turn one snapshot of the connected displays into the next.
-fn display_events(
-    previous: &FxHashMap<DisplayId, DisplayState>,
-    current: &FxHashMap<DisplayId, DisplayState>,
-) -> Vec<DisplayEvent> {
-    let removed = previous.keys().filter(|id| !current.contains_key(id)).map(|id| DisplayEvent::Removed(*id));
-    let added_or_changed = current.iter().filter_map(|(id, state)| {
-        let Some(previous_state) = previous.get(id) else {
-            return Some(DisplayEvent::Added(*id));
-        };
-        let changes = state.changes_from(previous_state);
-        (!changes.is_empty()).then_some(DisplayEvent::Changed { id: *id, changes })
-    });
-    removed.chain(added_or_changed).collect()
-}
 type Listener = Box<dyn FnMut(&dyn Any, &mut App) -> bool + 'static>;
-type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver = Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = (Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>, &'static Location<'static>);
-type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
-
-struct MissingGlyphCallbackEntry {
-    registration: Rc<()>,
-    callback: Option<MissingGlyphCallback>,
-}
-
-#[derive(Default)]
-struct MissingGlyphCallbackSlot {
-    entry: RefCell<Option<MissingGlyphCallbackEntry>>,
-}
-
-impl MissingGlyphCallbackSlot {
-    fn replace(&self, callback: MissingGlyphCallback) -> Rc<()> {
-        let registration = Rc::new(());
-        self.entry
-            .borrow_mut()
-            .replace(MissingGlyphCallbackEntry { registration: registration.clone(), callback: Some(callback) });
-        registration
-    }
-
-    fn invoke(&self, missing_glyphs: &[MissingGlyph], cx: &mut App) {
-        let Some((registration, mut callback)) = self
-            .entry
-            .borrow_mut()
-            .as_mut()
-            .and_then(|entry| entry.callback.take().map(|callback| (entry.registration.clone(), callback)))
-        else {
-            return;
-        };
-        callback(missing_glyphs, cx);
-
-        let mut entry = self.entry.borrow_mut();
-        let is_current = entry.as_ref().is_some_and(|entry| Rc::ptr_eq(&entry.registration, &registration));
-        if is_current {
-            let Some(entry) = entry.as_mut() else {
-                return;
-            };
-            entry.callback = Some(callback);
-        }
-    }
-
-    fn remove(&self, registration: &Rc<()>) -> bool {
-        let mut entry = self.entry.borrow_mut();
-        let is_current = entry.as_ref().is_some_and(|entry| Rc::ptr_eq(&entry.registration, registration));
-        if is_current {
-            entry.take();
-        }
-        is_current
-    }
-}
 
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -482,20 +364,15 @@ pub struct App {
     pub(crate) observers: SubscriberSet<EntityId, Handler>,
     pub(crate) event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
-    missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
-    pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
-    displays: FxHashMap<DisplayId, DisplayState>,
+    displays: FxHashMap<DisplayId, Option<Duration>>,
     pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
     pub(crate) quit_observers: SingleSubscriberSet<QuitHandler>,
-    pub(crate) restart_observers: SingleSubscriberSet<Handler>,
-    pub(crate) window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances.
@@ -520,15 +397,12 @@ pub struct App {
     // below is plain data, the drop order is insignificant here
     pub(crate) pending_notifications: FxHashSet<EntityId>,
     pub(crate) pending_global_notifications: HashSet<TypeId, TypeIdHashBuilder>,
-    pub(crate) restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
     pub(crate) ui_snapshots: bool,
-    pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
-    pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
     pub(crate) window_update_stack: Vec<WindowId>,
     pub(crate) mode: GpuiMode,
@@ -555,17 +429,16 @@ impl App {
 
         let app = Rc::new_cyclic(|this| AppCell {
             app: RefCell::new(App {
-                this: this.clone(),
-                platform: platform.clone(),
+                this: Weak::clone(this),
+                platform: Rc::clone(&platform),
                 text_system,
-                text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 active_drag: None,
                 background_executor,
                 foreground_executor,
-                svg_renderer: SvgRenderer::new(asset_source.clone()),
+                svg_renderer: SvgRenderer::new(Arc::clone(&asset_source)),
                 loading_assets: FxHashMap::default(),
                 asset_source,
                 globals_by_type: HashMap::default(),
@@ -589,22 +462,15 @@ impl App {
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
-                keystroke_interceptors: SingleSubscriberSet::new(),
                 keyboard_layout_observers: SingleSubscriberSet::new(),
-                missing_glyph_callback: Rc::default(),
-                display_observers: SingleSubscriberSet::new(),
                 displays: read_displays(platform.as_ref()),
                 system_sleep_observers: SingleSubscriberSet::new(),
                 system_wake_observers: SingleSubscriberSet::new(),
                 global_observers: SubscriberSet::new(),
                 quit_observers: SingleSubscriberSet::new(),
-                restart_observers: SingleSubscriberSet::new(),
-                restart_arguments: Vec::new(),
-                window_closed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Vec::default(),
                 propagate_event: true,
                 ui_snapshots: false,
-                prompt_builder: Some(PromptBuilder::Default),
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
@@ -695,7 +561,7 @@ impl App {
         for (observer, location) in self.quit_observers.remove() {
             let future = observer(self);
             let done = Rc::new(Cell::new(false));
-            pending.push((location, done.clone()));
+            pending.push((location, Rc::clone(&done)));
             futures.push(
                 async move {
                     future.await;
@@ -719,12 +585,12 @@ impl App {
                 .map(|(location, _)| location.to_string())
                 .collect::<Vec<_>>();
             log::error!("timed out after {SHUTDOWN_TIMEOUT:?} waiting on app_will_quit handlers: {}", stuck.join(", "));
-        };
+        }
 
         self.quitting = false;
     }
 
-    /// Get the id of the current keyboard layout
+    /// Get the id of the current keyboard layout.
     pub fn keyboard_layout(&self) -> &dyn PlatformKeyboardLayout {
         self.keyboard_layout.as_ref()
     }
@@ -734,7 +600,7 @@ impl App {
         &self.keyboard_mapper
     }
 
-    /// Invokes a handler when the current keyboard layout changes
+    /// Invokes a handler when the current keyboard layout changes.
     pub fn on_keyboard_layout_change<F>(&self, mut callback: F) -> Subscription
     where
         F: 'static + FnMut(&mut App),
@@ -914,7 +780,7 @@ impl App {
 
     /// Returns handles to all open windows in the application.
     /// Each handle could be downcast to a handle typed for the root view of that window.
-    /// To find all windows of a given type, you could filter on
+    /// To find all windows of a given type, you could filter on.
     pub fn windows(&self) -> Vec<AnyWindowHandle> {
         self.windows.keys().filter_map(|window_id| self.window_handles.get(&window_id).copied()).collect()
     }
@@ -950,7 +816,7 @@ impl App {
                     let root_view = build_root_view(&mut window, cx);
                     cx.window_update_stack.pop();
                     window.root.replace(root_view.into());
-                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+                    window.defer(cx, |window: &mut Window, _| window.appearance_changed());
 
                     // allow a window to draw at least once before returning
                     // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
@@ -960,7 +826,7 @@ impl App {
                     clear.clear(cx);
 
                     cx.window_handles.insert(id, window.handle);
-                    cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    cx.windows.get_mut(id).expect("window slot was reserved above").replace(Box::new(window));
                     Ok(handle)
                 }
                 Err(e) => {
@@ -1027,25 +893,7 @@ impl App {
     }
 
     pub(crate) fn displays_changed(&mut self) {
-        let current = read_displays(self.platform.as_ref());
-        let events = display_events(&self.displays, &current);
-        self.displays = current;
-        for event in &events {
-            let DisplayEvent::Changed { id, .. } = *event else {
-                continue;
-            };
-            for handle in self.windows() {
-                self.update_window(handle, |_, window, cx| {
-                    if window.display_id == Some(id) {
-                        window.notify_display_observers(cx);
-                    }
-                })
-                .log_err();
-            }
-        }
-        for event in events {
-            self.display_observers.clone().retain(|callback| (callback)(event, self));
-        }
+        self.displays = read_displays(self.platform.as_ref());
     }
 
     pub(crate) fn knows_display(&self, id: DisplayId) -> bool {
@@ -1055,19 +903,7 @@ impl App {
     /// The refresh interval of a connected display, as of the platform's last
     /// display change notification.
     pub(crate) fn display_refresh_interval(&self, id: DisplayId) -> Option<Duration> {
-        self.displays.get(&id)?.refresh_interval
-    }
-
-    /// Invokes a handler when a display is connected, disconnected, or its
-    /// properties change.
-    pub fn observe_displays<F>(&self, mut callback: F) -> Subscription
-    where
-        F: 'static + FnMut(DisplayEvent, &mut App),
-    {
-        self.display_observers.insert(Box::new(move |event, cx| {
-            callback(event, cx);
-            true
-        }))
+        *self.displays.get(&id)?
     }
 
     /// Invokes a handler when the system wakes from sleep.
@@ -1111,37 +947,16 @@ impl App {
         self.platform.read_from_clipboard()
     }
 
-    /// Reads data from the platform clipboard, resolving once the contents
-    /// are available.
-    ///
-    /// Prefer this over [`App::read_from_clipboard`] in code that can await:
-    /// on platforms where clipboard access is asynchronous and
-    /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
-    pub fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_clipboard_async()
-    }
-
-    /// Sets the text rendering mode for the application.
-    pub fn set_text_rendering_mode(&mut self, mode: TextRenderingMode) {
-        self.text_rendering_mode.set(mode);
-    }
-
-    /// Returns the current text rendering mode for the application.
-    pub fn text_rendering_mode(&self) -> TextRenderingMode {
-        self.text_rendering_mode.get()
-    }
-
     /// Writes data to the platform clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item)
+        self.platform.write_to_clipboard(item);
     }
 
     /// Reads data from macOS's "Find" pasteboard.
     ///
     /// Used to share the current search string between apps.
     ///
-    /// <https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find>
+    /// <https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find>.
     pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_find_pasteboard()
     }
@@ -1150,9 +965,9 @@ impl App {
     ///
     /// Used to share the current search string between apps.
     ///
-    /// <https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find>
+    /// <https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find>.
     pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        self.platform.write_to_find_pasteboard(item)
+        self.platform.write_to_find_pasteboard(item);
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -1190,29 +1005,17 @@ impl App {
 
     /// Reveals the specified path at the platform level, such as in Finder on macOS.
     pub fn reveal_path(&self, path: &Path) {
-        self.platform.reveal_path(path)
+        self.platform.reveal_path(path);
     }
 
     /// Opens the specified path with the system's default application.
     pub fn open_with_system(&self, path: &Path) {
-        self.platform.open_with_system(path)
+        self.platform.open_with_system(path);
     }
 
     /// Returns whether the user has configured scrollbars to auto-hide at the platform level.
     pub fn should_auto_hide_scrollbars(&self) -> bool {
         self.platform.should_auto_hide_scrollbars()
-    }
-
-    /// Restarts the application.
-    pub fn restart(&mut self) {
-        self.restart_observers.clone().retain(|observer| observer(self));
-        self.platform.restart(mem::take(&mut self.restart_arguments))
-    }
-
-    /// Configures when the application should automatically quit.
-    /// By default, [`QuitMode::Explicit`] is used.
-    pub const fn set_quit_mode(&mut self, mode: QuitMode) {
-        self.quit_mode = mode;
     }
 
     /// Sets whether the application participates in the system's foreground UI.
@@ -1242,7 +1045,7 @@ impl App {
                 return;
             }
             _ => {}
-        };
+        }
 
         self.pending_effects.push_back(effect);
     }
@@ -1317,7 +1120,7 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        let focus_handles = self.focus_handles.clone();
+        let focus_handles = Arc::clone(&self.focus_handles);
         let mut focus_handles = focus_handles.write();
         let FocusMap { handles, dropped_handles } = &mut *focus_handles;
         if dropped_handles.is_empty() {
@@ -1388,7 +1191,7 @@ impl App {
                 })
                 .expect("All windows should be off the stack when flushing effects");
             } else {
-                (observer)(entity.clone(), &mut None, self)
+                (observer)(entity.clone(), &mut None, self);
             }
             true
         });
@@ -1418,7 +1221,7 @@ impl App {
         let mut result = None;
         self.update_window_erased(id, &mut |arguments| {
             if let Some((root_view, window, cx)) = arguments {
-                result = Some(update.take().unwrap()(root_view, window, cx));
+                result = Some(update.take().expect("update is called once")(root_view, window, cx));
             } else {
                 drop(update.take());
                 drop(result.take());
@@ -1431,7 +1234,7 @@ impl App {
     /// so it can be held across `await` points.
     pub fn to_async(&self) -> AsyncApp {
         AsyncApp {
-            app: self.this.clone(),
+            app: Weak::clone(&self.this),
             background_executor: self.background_executor.clone(),
             foreground_executor: self.foreground_executor.clone(),
         }
@@ -1444,9 +1247,7 @@ impl App {
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        if self.quitting {
-            panic!("Can't spawn on main thread after on_app_quit")
-        };
+        assert!(!self.quitting, "Can't spawn on main thread after on_app_quit");
         &self.foreground_executor
     }
 
@@ -1461,24 +1262,7 @@ impl App {
     {
         let mut cx = self.prepare_spawn();
 
-        self.foreground_executor.spawn(async move { f(&mut cx).await }.boxed_local())
-    }
-
-    /// Spawns the future returned by the given function on the main thread with
-    /// the given priority. The closure will be invoked with [AsyncApp], which
-    /// allows the application state to be accessed across await points.
-    pub fn spawn_with_priority<AsyncFn, R>(&self, priority: Priority, f: AsyncFn) -> Task<R>
-    where
-        AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
-        R: 'static,
-    {
-        if self.quitting {
-            log::error!("Can't spawn on main thread after on_app_quit")
-        };
-
-        let mut cx = self.to_async();
-
-        self.foreground_executor.spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+        self.foreground_executor.spawn(async move { f(&mut cx).await })
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -1497,39 +1281,6 @@ impl App {
         &self.text_system
     }
 
-    /// Invokes a callback with grapheme clusters that exhausted font fallback.
-    ///
-    /// Registering a callback replaces the previous callback and enables missing-glyph
-    /// detection. The callback runs on the foreground executor after shaping has
-    /// released its internal locks. Dropping its subscription disables detection until
-    /// another callback is registered.
-    ///
-    /// Reports are queued without blocking shaping, then deduplicated before delivery.
-    /// The bounded queue can drop reports on overflow. Dropped reports may be reported
-    /// again when the text is reshaped; no retry is scheduled automatically.
-    pub fn on_missing_glyphs(&self, callback: impl FnMut(&[MissingGlyph], &mut App) + 'static) -> Subscription {
-        let registration = self.missing_glyph_callback.replace(Box::new(callback));
-
-        if let Some(mut receiver) = self.text_system.take_missing_glyph_receiver() {
-            let callback = self.missing_glyph_callback.clone();
-            self.spawn(async move |cx| {
-                while let Ok(missing_glyphs) = receiver.recv().await {
-                    cx.update(|cx| callback.invoke(&missing_glyphs, cx));
-                }
-            })
-            .detach();
-        }
-        self.text_system.enable_missing_glyph_reporting();
-
-        let callback = self.missing_glyph_callback.clone();
-        let text_system = self.text_system.clone();
-        Subscription::new(move || {
-            if callback.remove(&registration) {
-                text_system.disable_missing_glyph_reporting();
-            }
-        })
-    }
-
     /// Check whether a global of the given type has been assigned.
     pub fn has_global<G: Global>(&self) -> bool {
         self.globals_by_type.contains_key(&TypeId::of::<G>())
@@ -1538,26 +1289,17 @@ impl App {
     /// Access the global of the given type. Panics if a global for that type has not been assigned.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
-            .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
+        self.globals_by_type.get(&TypeId::of::<G>()).map_or_else(
+            || panic!("no state of type {} exists", type_name::<G>()),
+            |any_state| any_state.downcast_ref::<G>().expect("globals are keyed by their type id"),
+        )
     }
 
     /// Access the global of the given type if a value has been assigned.
     pub fn try_global<G: Global>(&self) -> Option<&G> {
-        self.globals_by_type.get(&TypeId::of::<G>()).map(|any_state| any_state.downcast_ref::<G>().unwrap())
-    }
-
-    /// Access the global of the given type mutably. Panics if a global for that type has not been assigned.
-    #[track_caller]
-    pub fn global_mut<G: Global>(&mut self) -> &mut G {
-        let global_type = TypeId::of::<G>();
-        self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type
-            .get_mut(&global_type)
-            .and_then(|any_state| any_state.downcast_mut::<G>())
-            .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
+            .get(&TypeId::of::<G>())
+            .map(|any_state| any_state.downcast_ref::<G>().expect("globals are keyed by their type id"))
     }
 
     /// Access the global of the given type mutably. A default value is assigned if a global of this type has not
@@ -1565,7 +1307,11 @@ impl App {
     pub fn default_global<G: Global + Default>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
-        self.globals_by_type.entry(global_type).or_insert_with(|| Box::<G>::default()).downcast_mut::<G>().unwrap()
+        self.globals_by_type
+            .entry(global_type)
+            .or_insert_with(|| Box::<G>::default())
+            .downcast_mut::<G>()
+            .expect("globals are keyed by their type id")
     }
 
     /// Sets the value of the global of the given type.
@@ -1584,7 +1330,7 @@ impl App {
             .remove(&global_type)
             .unwrap_or_else(|| panic!("no global added for {}", type_name::<G>()))
             .downcast()
-            .unwrap()
+            .expect("globals are keyed by their type id")
     }
 
     /// Register a callback to be invoked when a global of the given type is updated.
@@ -1606,8 +1352,7 @@ impl App {
         GlobalLease::new(
             self.globals_by_type
                 .remove(&TypeId::of::<G>())
-                .with_context(|| format!("no global registered of type {}", type_name::<G>()))
-                .unwrap(),
+                .unwrap_or_else(|| panic!("no global registered of type {}", type_name::<G>())),
         )
     }
 
@@ -1634,8 +1379,8 @@ impl App {
             Box::new(move |any_entity: AnyEntity, window: &mut Option<&mut Window>, cx: &mut App| {
                 any_entity
                     .downcast::<T>()
-                    .unwrap()
-                    .update(cx, |entity_state, cx| on_new(entity_state, window.as_deref_mut(), cx))
+                    .expect("observer is registered for this entity type")
+                    .update(cx, |entity_state, cx| on_new(entity_state, window.as_deref_mut(), cx));
             }),
         )
     }
@@ -1654,7 +1399,7 @@ impl App {
             handle.entity_id(),
             Box::new(move |entity, cx| {
                 let entity = entity.downcast_mut().expect("invalid entity type");
-                on_release(entity, cx)
+                on_release(entity, cx);
             }),
         )
     }
@@ -1672,7 +1417,7 @@ impl App {
     {
         let window_handle = window.handle;
         self.observe_release(handle, move |entity, cx| {
-            let _ = window_handle.update(cx, |_, window, cx| on_release(entity, window, cx));
+            window_handle.update(cx, |_, window, cx| on_release(entity, window, cx)).ok();
         })
     }
 
@@ -1700,45 +1445,10 @@ impl App {
         )
     }
 
-    /// Register a callback to be invoked when a keystroke is received by the application
-    /// in any window. Note that this fires _before_ all other action and event mechanisms have resolved
-    /// unlike [`App::observe_keystrokes`] which fires after. This means that `cx.stop_propagation` calls
-    /// within interceptors will prevent action dispatch
-    pub fn intercept_keystrokes(
-        &mut self,
-        mut f: impl FnMut(&KeystrokeEvent, &mut Window, &mut App) + 'static,
-    ) -> Subscription {
-        fn inner(
-            keystroke_interceptors: &SingleSubscriberSet<KeystrokeObserver>,
-            handler: KeystrokeObserver,
-        ) -> Subscription {
-            keystroke_interceptors.insert(handler)
-        }
-
-        inner(
-            &self.keystroke_interceptors,
-            Box::new(move |event, window, cx| {
-                f(event, window, cx);
-                true
-            }),
-        )
-    }
-
     /// Register key bindings.
     pub fn bind_keys(&mut self, bindings: impl IntoIterator<Item = KeyBinding>) {
         self.keymap.borrow_mut().add_bindings(bindings);
         self.pending_effects.push_back(Effect::RefreshWindows);
-    }
-
-    /// Clear all key bindings in the app.
-    pub fn clear_key_bindings(&mut self) {
-        self.keymap.borrow_mut().clear();
-        self.pending_effects.push_back(Effect::RefreshWindows);
-    }
-
-    /// Get all key bindings in the app.
-    pub fn key_bindings(&self) -> Rc<RefCell<Keymap>> {
-        self.keymap.clone()
     }
 
     /// Register a global handler for actions invoked via the keyboard. These handlers are run at
@@ -1747,8 +1457,8 @@ impl App {
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Self) + 'static) -> &mut Self {
         self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(move |action, phase, cx| {
             if phase == DispatchPhase::Bubble {
-                let action = action.downcast_ref().unwrap();
-                listener(action, cx)
+                let action = action.downcast_ref().expect("actions are keyed by their type id");
+                listener(action, cx);
             }
         }));
         self
@@ -1792,11 +1502,6 @@ impl App {
         RefCell::borrow(&self.keymap).all_bindings_for_input(input)
     }
 
-    /// Get a map from an action name to the documentation.
-    pub fn action_documentation(&self) -> &FxHashMap<&'static str, &'static str> {
-        self.actions.documentation()
-    }
-
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
     #[track_caller]
@@ -1813,22 +1518,6 @@ impl App {
         ))
     }
 
-    /// Register a callback to be invoked when the application is about to restart.
-    ///
-    /// These callbacks are called before any `on_app_quit` callbacks.
-    pub fn on_app_restart(&self, mut on_restart: impl 'static + FnMut(&mut App)) -> Subscription {
-        self.restart_observers.insert(Box::new(move |cx| {
-            on_restart(cx);
-            true
-        }))
-    }
-
-    /// Register a callback to be invoked when a window is closed
-    /// The window is no longer accessible at the point this callback is invoked.
-    pub fn on_window_closed(&self, on_closed: impl FnMut(&mut App, WindowId) + 'static) -> Subscription {
-        self.window_closed_observers.insert(Box::new(on_closed))
-    }
-
     pub(crate) fn clear_pending_keystrokes(&mut self) {
         for window in self.windows() {
             window
@@ -1842,13 +1531,10 @@ impl App {
     /// Checks if the given action is bound in the current context, as defined by the app's current focus,
     /// the bindings in the element tree, and any global action listeners.
     pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        let mut action_available = false;
-        if let Some(window) = self.active_window()
-            && let Ok(window_action_available) =
-                window.update(self, |_, window, cx| window.is_action_available(action, cx))
-        {
-            action_available = window_action_available;
-        }
+        let action_available = self
+            .active_window()
+            .and_then(|window| window.update(self, |_, window, cx| window.is_action_available(action, cx)).ok())
+            .unwrap_or(false);
 
         action_available || self.global_action_listeners.contains_key(&action.as_any().type_id())
     }
@@ -1864,9 +1550,9 @@ impl App {
         self.platform.get_menus()
     }
 
-    /// Sets the right click menu for the app icon in the dock
+    /// Sets the right click menu for the app icon in the dock.
     pub fn set_dock_menu(&self, menus: Vec<MenuItem>) {
-        self.platform.set_dock_menu(menus, &self.keymap.borrow())
+        self.platform.set_dock_menu(menus, &self.keymap.borrow());
     }
 
     /// Adds given path to the bottom of the list of recent paths for the application.
@@ -1877,18 +1563,8 @@ impl App {
         self.platform.add_recent_document(path);
     }
 
-    /// Updates the jump list with the updated list of recent paths for the application, only used on Windows for now.
-    /// Note that this also sets the dock menu on Windows.
-    pub fn update_jump_list(
-        &self,
-        menus: Vec<MenuItem>,
-        entries: Vec<SmallVec<[PathBuf; 2]>>,
-    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
-        self.platform.update_jump_list(menus, entries)
-    }
-
     /// Dispatch an action to the currently active window or global action handler
-    /// See [`crate::Action`] for more information on how actions work
+    /// See [`crate::Action`] for more information on how actions work.
     pub fn dispatch_action(&mut self, action: &dyn Action) {
         if let Some(active_window) = self.active_window() {
             active_window.update(self, |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)).log_err();
@@ -1938,7 +1614,8 @@ impl App {
 
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
+        let drag = self.active_drag.as_ref()?;
+        drag.cursor_style
     }
 
     /// Stops active drag and clears any related effects.
@@ -1963,30 +1640,7 @@ impl App {
         }
     }
 
-    /// Set the prompt renderer for GPUI. This will replace the default or platform specific
-    /// prompts with this custom implementation.
-    pub fn set_prompt_builder(
-        &mut self,
-        renderer: impl Fn(
-            PromptLevel,
-            &str,
-            Option<&str>,
-            &[PromptButton],
-            PromptHandle,
-            &mut Window,
-            &mut App,
-        ) -> RenderablePromptHandle
-        + 'static,
-    ) {
-        self.prompt_builder = Some(PromptBuilder::Custom(Box::new(renderer)));
-    }
-
-    /// Reset the prompt builder to the default implementation.
-    pub fn reset_prompt_builder(&mut self) {
-        self.prompt_builder = Some(PromptBuilder::Default);
-    }
-
-    /// Remove an asset from GPUI's cache
+    /// Remove an asset from GPUI's cache.
     pub fn remove_asset<A: Asset>(&mut self, source: &A::Source) {
         let asset_id = (TypeId::of::<A>(), hash(source));
         self.loading_assets.remove(&asset_id);
@@ -2047,11 +1701,6 @@ impl App {
         self.window_invalidators_by_entity.insert(entity_id, window_invalidators);
     }
 
-    /// Returns `true` if the platform file picker supports selecting a mix of files and directories.
-    pub fn can_select_mixed_files_and_dirs(&self) -> bool {
-        self.platform.can_select_mixed_files_and_dirs()
-    }
-
     /// Removes an image from the sprite atlas on all windows.
     ///
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
@@ -2059,20 +1708,13 @@ impl App {
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
         // remove the texture from all other windows
         for window in self.windows.values_mut().flatten() {
-            _ = window.drop_image(image.clone());
+            _ = window.drop_image(Arc::clone(&image));
         }
 
         // remove the texture from the current window
         if let Some(window) = current_window {
             _ = window.drop_image(image);
         }
-    }
-
-    /// Initializes gpui's default colors for the application.
-    ///
-    /// These colors can be accessed through `cx.default_colors()`.
-    pub fn init_colors(&mut self) {
-        self.set_global(GlobalColors(Arc::new(Colors::default())));
     }
 
     #[inline(never)]
@@ -2087,7 +1729,7 @@ impl App {
                 return;
             };
 
-            let root_view = window.root.clone().unwrap();
+            let root_view = window.root.clone().expect("window has a root view");
 
             cx.window_update_stack.push(window.handle.id);
             update(Some((root_view, &mut window, cx)));
@@ -2107,11 +1749,6 @@ impl App {
                             }
                         }
                     }
-
-                    cx.window_closed_observers.clone().retain(|callback| {
-                        callback(cx, window_id);
-                        true
-                    });
 
                     if cx.quit_mode == QuitMode::LastWindowClosed && cx.windows.is_empty() {
                         cx.quit();
@@ -2136,7 +1773,7 @@ impl App {
     ) {
         self.update(|cx| {
             let mut lease = cx.entities.lease_erased(handle, entity_type);
-            update(lease.entity.as_deref_mut().unwrap(), cx);
+            update(lease.entity.as_deref_mut().expect("entity is leased"), cx);
             cx.entities.end_lease_erased(handle.entity_id, lease);
         });
     }
@@ -2145,8 +1782,8 @@ impl App {
     #[track_caller]
     fn prepare_spawn(&self) -> AsyncApp {
         if self.quitting {
-            log::error!("Can't spawn on main thread after on_app_quit")
-        };
+            log::error!("Can't spawn on main thread after on_app_quit");
+        }
         self.to_async()
     }
 }
@@ -2199,13 +1836,13 @@ impl AppContext for App {
         let mut update = Some(update);
         let mut result = None;
         self.update_entity_erased(handle, type_name::<T>(), &mut |entity, cx| {
-            let value = update.take().unwrap()(
-                entity.downcast_mut::<T>().unwrap(),
+            let value = update.take().expect("update is called once")(
+                entity.downcast_mut::<T>().expect("entity type matches its handle"),
                 &mut Context::new_context(cx, handle.downgrade()),
             );
             result = Some(value);
         });
-        result.unwrap()
+        result.expect("update was called")
     }
 
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
@@ -2246,7 +1883,8 @@ impl AppContext for App {
             .as_deref()
             .expect("attempted to read a window that is already on the stack");
 
-        let root_view = window.root.clone().unwrap();
+        let root_view = window.root.clone().expect("window has a root view");
+        #[expect(clippy::map_err_ignore, reason = "the error is the unmatched view itself")]
         let view = root_view.downcast::<T>().map_err(|_| anyhow!("root view's type has changed"))?;
 
         Ok(read(view, self))
@@ -2281,14 +1919,14 @@ pub(crate) enum Effect {
 impl Debug for Effect {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Effect::Notify { emitter } => write!(f, "Notify({})", emitter),
-            Effect::Emit { emitter, .. } => write!(f, "Emit({:?})", emitter),
+            Effect::Notify { emitter } => write!(f, "Notify({emitter})"),
+            Effect::Emit { emitter, .. } => write!(f, "Emit({emitter:?})"),
             Effect::RefreshWindows => write!(f, "RefreshWindows"),
             Effect::NotifyGlobalObservers { global_type } => {
-                write!(f, "NotifyGlobalObservers({:?})", global_type)
+                write!(f, "NotifyGlobalObservers({global_type:?})")
             }
             Effect::Defer { .. } => write!(f, "Defer(..)"),
-            Effect::EntityCreated { entity, .. } => write!(f, "EntityCreated({:?})", entity),
+            Effect::EntityCreated { entity, .. } => write!(f, "EntityCreated({entity:?})"),
         }
     }
 }
@@ -2309,30 +1947,30 @@ impl<G: Global> Deref for GlobalLease<G> {
     type Target = G;
 
     fn deref(&self) -> &Self::Target {
-        self.global.downcast_ref().unwrap()
+        self.global.downcast_ref().expect("globals are keyed by their type id")
     }
 }
 
 impl<G: Global> DerefMut for GlobalLease<G> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.global.downcast_mut().unwrap()
+        self.global.downcast_mut().expect("globals are keyed by their type id")
     }
 }
 
 /// Contains state associated with an active drag operation, started by dragging an element
 /// within the window.
 pub struct AnyDrag {
-    /// The view used to render this drag
+    /// The view used to render this drag.
     pub view: AnyView,
 
-    /// The value of the dragged item, to be dropped
+    /// The value of the dragged item, to be dropped.
     pub value: Arc<dyn Any>,
 
     /// This is used to render the dragged item in the same place
-    /// on the original element that the drag was initiated
+    /// on the original element that the drag was initiated.
     pub cursor_offset: Point<Pixels>,
 
-    /// The cursor style to use while dragging
+    /// The cursor style to use while dragging.
     pub cursor_style: Option<CursorStyle>,
 }
 
@@ -2340,7 +1978,7 @@ pub struct AnyDrag {
 /// tooltip behavior on a custom element. Otherwise, use [Div::tooltip](crate::Interactivity::tooltip).
 #[derive(Clone)]
 pub struct AnyTooltip {
-    /// The view used to display the tooltip
+    /// The view used to display the tooltip.
     pub view: AnyView,
 
     /// The absolute position of the mouse when the tooltip was deployed.
@@ -2361,10 +1999,10 @@ pub enum InputPreference {
     KeyBindings,
 }
 
-/// A keystroke event, and potentially the associated action
+/// A keystroke event, and potentially the associated action.
 #[derive(Debug)]
 pub struct KeystrokeEvent {
-    /// The keystroke that occurred
+    /// The keystroke that occurred.
     pub keystroke: Keystroke,
 
     /// Whether this keystroke should prefer character input or key bindings.
@@ -2376,14 +2014,14 @@ pub struct KeystrokeEvent {
     /// even when this is [`InputPreference::CharacterInput`].
     pub input_preference: InputPreference,
 
-    /// The action that was resolved for the keystroke, if any
+    /// The action that was resolved for the keystroke, if any.
     pub action: Option<Box<dyn Action>>,
 
-    /// The context stack at the time
+    /// The context stack at the time.
     pub context_stack: Vec<KeyContext>,
 }
 
-/// A mutable reference to an entity owned by GPUI
+/// A mutable reference to an entity owned by GPUI.
 pub struct GpuiBorrow<'a, T> {
     inner: Option<Lease<T>>,
     app: &'a mut App,
@@ -2399,13 +2037,13 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
 
 impl<T: 'static> borrow::Borrow<T> for GpuiBorrow<'_, T> {
     fn borrow(&self) -> &T {
-        self.inner.as_ref().unwrap().borrow()
+        self.inner.as_ref().expect("borrow is live until drop").borrow()
     }
 }
 
 impl<T: 'static> borrow::BorrowMut<T> for GpuiBorrow<'_, T> {
     fn borrow_mut(&mut self) -> &mut T {
-        self.inner.as_mut().unwrap().borrow_mut()
+        self.inner.as_mut().expect("borrow is live until drop").borrow_mut()
     }
 }
 
@@ -2413,19 +2051,19 @@ impl<T: 'static> ops::Deref for GpuiBorrow<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().unwrap()
+        self.inner.as_ref().expect("borrow is live until drop")
     }
 }
 
 impl<T: 'static> ops::DerefMut for GpuiBorrow<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.inner.as_mut().unwrap()
+        self.inner.as_mut().expect("borrow is live until drop")
     }
 }
 
 impl<T> Drop for GpuiBorrow<'_, T> {
     fn drop(&mut self) {
-        let lease = self.inner.take().unwrap();
+        let lease = self.inner.take().expect("borrow is live until drop");
         self.app.notify(lease.id);
         self.app.entities.end_lease(lease);
         self.app.finish_update();

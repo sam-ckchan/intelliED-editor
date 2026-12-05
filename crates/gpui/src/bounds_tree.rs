@@ -95,7 +95,7 @@ where
     U: Clone + Debug + PartialEq + PartialOrd + Add<U, Output = U> + Sub<Output = U> + Half + Default,
 {
     /// Clears all nodes from the tree.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.nodes.clear();
         self.root = None;
         self.max_leaf = None;
@@ -107,7 +107,7 @@ where
     ///
     /// The ordering is one greater than the maximum ordering of any
     /// existing bounds that intersect with the new bounds.
-    pub fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
+    pub(crate) fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
         // Find maximum ordering among intersecting bounds
         let max_intersecting = self.find_max_ordering(&new_bounds);
         let ordering = max_intersecting + 1;
@@ -143,7 +143,7 @@ where
         self.search_stack.clear();
         self.search_stack.push(NonNull::from(&self.nodes[root_idx]));
 
-        let mut max_found = 0u32;
+        let mut max_found = 0_u32;
 
         while let Some(node) = self.search_stack.pop() {
             // SAFETY: `node` is guaranteed to be valid as the `nodes` stack is unmodified in this function
@@ -301,10 +301,9 @@ where
                     }
                 }
                 break;
-            } else {
-                // Best child is internal, continue descent
-                current_idx = best_child_idx;
             }
+            // Best child is internal, continue descent
+            current_idx = best_child_idx;
         }
 
         // Propagate bounds and max_order updates up the tree
@@ -356,7 +355,7 @@ mod tests {
     fn insert_leaf_preserves_ordering_when_full_nodes_split() {
         let mut tree = BoundsTree::<f32>::default();
         let mut inserted = Vec::<(Bounds<f32>, u32)>::new();
-        for i in 0..96 {
+        for i in 0..96_u32 {
             let bounds = Bounds::new(point((i % 16) as f32 * 3.0, (i % 7) as f32 * 2.0), size(5.0, 5.0));
             let expected = inserted
                 .iter()

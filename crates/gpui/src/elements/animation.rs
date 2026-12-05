@@ -1,10 +1,9 @@
-use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
+use std::time::Instant;
 
 #[allow(clippy::wildcard_imports)]
 pub use easing::*;
-use scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::AnyElement;
@@ -19,37 +18,27 @@ use crate::Window;
 /// An animation that can be applied to an element.
 #[derive(Clone)]
 pub struct Animation {
-    /// The amount of time for which this animation should run
+    /// The amount of time for which this animation should run.
     pub duration: Duration,
-    /// Whether to repeat this animation when it finishes
+    /// Whether to repeat this animation when it finishes.
     pub oneshot: bool,
     /// Whether to derive the phase from a shared clock. See [`Animation::repeat_synced`].
     pub synced: bool,
     /// A function that maps normalized time to an animated value.
     /// The result may exceed 0..1 for easing functions that overshoot.
     pub easing: Rc<dyn Fn(f32) -> f32>,
-    /// The maximum number of times per second this animation re-renders.
-    /// When `None`, the animation re-renders on every frame.
-    pub max_fps: Option<f32>,
 }
 
 impl Animation {
     /// Create a new animation with the given duration.
     /// By default the animation will only run once and will use a linear easing function.
     pub fn new(duration: Duration) -> Self {
-        Self { duration, oneshot: true, synced: false, easing: Rc::new(linear), max_fps: None }
+        Self { duration, oneshot: true, synced: false, easing: Rc::new(linear) }
     }
 
     /// Set the animation to loop when it finishes.
     pub const fn repeat(mut self) -> Self {
         self.oneshot = false;
-        self
-    }
-
-    /// Set the animation to loop when it finishes, phase-locked to a clock shared by the whole [`App`].
-    pub const fn repeat_synced(mut self) -> Self {
-        self.oneshot = false;
-        self.synced = true;
         self
     }
 
@@ -61,20 +50,11 @@ impl Animation {
         self.easing = Rc::new(easing);
         self
     }
-
-    /// Limit how often this animation re-renders. Instead of re-rendering on
-    /// every frame, the animation schedules its next render `1 / max_fps`
-    /// seconds after the current one. Values that are not finite and positive
-    /// are ignored.
-    pub const fn with_max_fps(mut self, max_fps: f32) -> Self {
-        self.max_fps = Some(max_fps);
-        self
-    }
 }
 
-/// An extension trait for adding the animation wrapper to both Elements and Components
+/// An extension trait for adding the animation wrapper to both Elements and Components.
 pub trait AnimationExt {
-    /// Render this component or element with an animation
+    /// Render this component or element with an animation.
     fn with_animation(
         self,
         id: impl Into<ElementId>,
@@ -92,7 +72,7 @@ pub trait AnimationExt {
         }
     }
 
-    /// Render this component or element with a chain of animations
+    /// Render this component or element with a chain of animations.
     fn with_animations(
         self,
         id: impl Into<ElementId>,
@@ -113,7 +93,7 @@ pub trait AnimationExt {
 
 impl<E: IntoElement + 'static> AnimationExt for E {}
 
-/// A GPUI element that applies an animation to another element
+/// A GPUI element that applies an animation to another element.
 pub struct AnimationElement<E> {
     id: ElementId,
     element: Option<E>,
@@ -151,9 +131,6 @@ impl<E: IntoElement + 'static> IntoElement for AnimationElement<E> {
 struct AnimationState {
     start: Instant,
     animation_ix: usize,
-    /// Whether a throttled re-render (see [`Animation::with_max_fps`]) is
-    /// already scheduled, so overlapping renders don't stack extra timers.
-    delayed_frame_pending: Rc<Cell<bool>>,
 }
 
 impl<E: IntoElement + 'static> Element for AnimationElement<E> {
@@ -170,12 +147,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        window.with_element_state(global_id.unwrap(), |state, window| {
-            let mut state = state.unwrap_or_else(|| AnimationState {
-                start: Instant::now(),
-                animation_ix: 0,
-                delayed_frame_pending: Rc::new(Cell::new(false)),
-            });
+        window.with_element_state(global_id.expect("animation elements always have an id"), |state, window| {
+            let mut state = state.unwrap_or_else(|| AnimationState { start: Instant::now(), animation_ix: 0 });
             let animation_ix = state.animation_ix;
             let duration = self.animations[animation_ix].duration;
 
@@ -199,7 +172,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     }
                     delta = 1.0;
                 } else {
-                    delta %= 1.0;
+                    delta = delta.fract();
                 }
             }
             let delta = (self.animations[animation_ix].easing)(delta);
@@ -208,24 +181,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
             if !done {
-                match self.animations[animation_ix].max_fps {
-                    Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 => {
-                        if !state.delayed_frame_pending.get() {
-                            state.delayed_frame_pending.set(true);
-                            let delayed_frame_pending = state.delayed_frame_pending.clone();
-                            let view = window.current_view();
-                            let interval = Duration::from_secs_f32(1.0 / max_fps);
-                            window
-                                .spawn(cx, async move |cx| {
-                                    cx.background_executor().timer(interval).await;
-                                    delayed_frame_pending.set(false);
-                                    cx.update(move |_, cx| cx.notify(view)).ok();
-                                })
-                                .detach();
-                        }
-                    }
-                    _ => window.request_animation_frame(),
-                }
+                window.request_animation_frame();
             }
 
             ((element.request_layout(window, cx), element), state)
@@ -248,7 +204,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         _id: Option<&GlobalElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
         element: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
+        (): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -259,17 +215,12 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 mod easing {
     use std::f32::consts::PI;
 
-    /// The linear easing function, or delta itself
+    /// The linear easing function, or delta itself.
     pub const fn linear(delta: f32) -> f32 {
         delta
     }
 
-    /// The quadratic easing function, delta * delta
-    pub fn quadratic(delta: f32) -> f32 {
-        delta * delta
-    }
-
-    /// The quadratic ease-in-out function, which starts and ends slowly but speeds up in the middle
+    /// The quadratic ease-in-out function, which starts and ends slowly but speeds up in the middle.
     pub fn ease_in_out(delta: f32) -> f32 {
         if delta < 0.5 {
             2.0 * delta * delta
@@ -279,22 +230,22 @@ mod easing {
         }
     }
 
-    /// The Quint ease-out function, which starts quickly and decelerates to a stop
+    /// The Quint ease-out function, which starts quickly and decelerates to a stop.
     pub fn ease_out_quint() -> impl Fn(f32) -> f32 {
         move |delta| 1.0 - (1.0 - delta).powi(5)
     }
 
-    /// A custom easing function for pulsating alpha that slows down as it approaches 0.1
+    /// A custom easing function for pulsating alpha that slows down as it approaches 0.1.
     pub fn pulsating_between(min: f32, max: f32) -> impl Fn(f32) -> f32 {
         let range = max - min;
 
         move |delta| {
             // Use a combination of sine and cubic functions for a more natural breathing rhythm
             let t = (delta * 2.0 * PI).sin();
-            let breath = (t * t * t + t) / 2.0;
+            let breath = f32::midpoint(t * t * t, t);
 
             // Map the breath to our desired alpha range
-            let normalized_alpha = (breath + 1.0) / 2.0;
+            let normalized_alpha = f32::midpoint(breath, 1.0);
 
             min + (normalized_alpha * range)
         }

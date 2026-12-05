@@ -34,7 +34,7 @@ impl AssetSource for () {
     }
 }
 
-/// A unique identifier for the image cache
+/// A unique identifier for the image cache.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ImageId(pub usize);
 
@@ -45,9 +45,9 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
-/// A cached and processed image, in BGRA format
+/// A cached and processed image, in BGRA format.
 pub struct RenderImage {
-    /// The ID associated with this image
+    /// The ID associated with this image.
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
@@ -77,13 +77,10 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(|frame| {
-                let (width, height) = frame.buffer().dimensions();
-                size(width.into(), height.into())
-            })
-            .unwrap_or_default()
+        self.data.get(frame_index).map_or_default(|frame| {
+            let (width, height) = frame.buffer().dimensions();
+            size(width.into(), height.into())
+        })
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -91,9 +88,9 @@ impl RenderImage {
         self.size(frame_index).map(|v| (v.0 as f32 / self.scale_factor).into())
     }
 
-    /// Get the delay of this frame from the previous
+    /// Get the delay of this frame from the previous.
     pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data.get(frame_index).map(|frame| frame.delay()).unwrap_or(Delay::from_numer_denom_ms(100, 1))
+        self.data.get(frame_index).map_or_else(|| Delay::from_numer_denom_ms(100, 1), image::Frame::delay)
     }
 
     /// Get the number of frames for this image.

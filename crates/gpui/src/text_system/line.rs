@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use crate::App;
 use crate::Bounds;
 use crate::DevicePixels;
-use crate::Half;
+use crate::Half as _;
 use crate::Hsla;
 use crate::LineLayout;
 use crate::Pixels;
@@ -47,16 +47,16 @@ pub struct DecorationRun {
     /// The length of the run in utf-8 bytes.
     pub len: u32,
 
-    /// The color for this run
+    /// The color for this run.
     pub color: Hsla,
 
-    /// The background color for this run
+    /// The background color for this run.
     pub background_color: Option<Hsla>,
 
-    /// The underline style for this run
+    /// The underline style for this run.
     pub underline: Option<UnderlineStyle>,
 
-    /// The strikethrough style for this run
+    /// The strikethrough style for this run.
     pub strikethrough: Option<StrikethroughStyle>,
 }
 
@@ -238,7 +238,7 @@ impl ShapedLine {
         // Partition decoration runs. A run straddling the boundary is split into two.
         let mut left_decorations = SmallVec::new();
         let mut right_decorations = SmallVec::new();
-        let mut decoration_offset = 0u32;
+        let mut decoration_offset = 0_u32;
         let split_point = byte_index as u32;
 
         for decoration in &self.decoration_runs {
@@ -446,9 +446,9 @@ fn paint_line(
         let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
-        let text_system = cx.text_system().clone();
+        let text_system = Arc::clone(cx.text_system());
         let mut glyph_origin = point(
-            aligned_origin_x(origin, align_width.unwrap_or(layout.width), px(0.0), &align, layout, wraps.peek()),
+            aligned_origin_x(origin, align_width.unwrap_or(layout.width), px(0.0), align, layout, wraps.peek()),
             origin.y,
         );
         let mut prev_glyph_position = Point::default();
@@ -468,7 +468,7 @@ fn paint_line(
                     if let Some((underline_origin, underline_style, underline_range)) = current_underline.as_mut() {
                         if glyph_origin.x == underline_origin.x {
                             underline_origin.x -= max_glyph_size.width.half();
-                        };
+                        }
                         paint_underline(
                             underline_range.clone(),
                             *underline_origin,
@@ -486,7 +486,7 @@ fn paint_line(
                     if let Some((strikethrough_origin, strikethrough_style)) = current_strikethrough.as_mut() {
                         if glyph_origin.x == strikethrough_origin.x {
                             strikethrough_origin.x -= max_glyph_size.width.half();
-                        };
+                        }
                         window.paint_strikethrough(
                             *strikethrough_origin,
                             glyph_origin.x - strikethrough_origin.x,
@@ -504,7 +504,7 @@ fn paint_line(
                         origin,
                         align_width.unwrap_or(layout.width),
                         glyph.position.x,
-                        &align,
+                        align,
                         layout,
                         wraps.peek(),
                     );
@@ -529,22 +529,24 @@ fn paint_line(
                     if let Some(style_run) = style_run {
                         let style_run_start = run_end;
                         if let Some((_, underline_style, underline_range)) = &mut current_underline {
-                            if style_run.underline.as_ref() != Some(underline_style) {
-                                finished_underline = current_underline.take();
-                            } else {
+                            if style_run.underline.as_ref() == Some(underline_style) {
                                 underline_range.end = style_run_start + style_run.len as usize;
+                            } else {
+                                finished_underline = current_underline.take();
                             }
                         }
                         if let Some(run_underline) = style_run.underline.as_ref() {
-                            current_underline.get_or_insert((
-                                point(glyph_origin.x, glyph_origin.y + underline_y_offset),
-                                UnderlineStyle {
-                                    color: Some(run_underline.color.unwrap_or(style_run.color)),
-                                    thickness: run_underline.thickness,
-                                    wavy: run_underline.wavy,
-                                },
-                                style_run_start..style_run_start + style_run.len as usize,
-                            ));
+                            current_underline.get_or_insert_with(|| {
+                                (
+                                    point(glyph_origin.x, glyph_origin.y + underline_y_offset),
+                                    UnderlineStyle {
+                                        color: Some(run_underline.color.unwrap_or(style_run.color)),
+                                        thickness: run_underline.thickness,
+                                        wavy: run_underline.wavy,
+                                    },
+                                    style_run_start..style_run_start + style_run.len as usize,
+                                )
+                            });
                         }
                         if let Some((_, strikethrough_style)) = &mut current_strikethrough
                             && style_run.strikethrough.as_ref() != Some(strikethrough_style)
@@ -552,16 +554,18 @@ fn paint_line(
                             finished_strikethrough = current_strikethrough.take();
                         }
                         if let Some(run_strikethrough) = style_run.strikethrough.as_ref() {
-                            current_strikethrough.get_or_insert((
-                                point(
-                                    glyph_origin.x,
-                                    glyph_origin.y + (((layout.ascent * 0.5) + baseline_offset.y) * 0.5),
-                                ),
-                                StrikethroughStyle {
-                                    color: Some(run_strikethrough.color.unwrap_or(style_run.color)),
-                                    thickness: run_strikethrough.thickness,
-                                },
-                            ));
+                            current_strikethrough.get_or_insert_with(|| {
+                                (
+                                    point(
+                                        glyph_origin.x,
+                                        glyph_origin.y + (((layout.ascent * 0.5) + baseline_offset.y) * 0.5),
+                                    ),
+                                    StrikethroughStyle {
+                                        color: Some(run_strikethrough.color.unwrap_or(style_run.color)),
+                                        thickness: run_strikethrough.thickness,
+                                    },
+                                )
+                            });
                         }
 
                         run_end += style_run.len as usize;
@@ -576,7 +580,7 @@ fn paint_line(
                 if let Some((mut underline_origin, underline_style, underline_range)) = finished_underline {
                     if underline_origin.x == glyph_origin.x {
                         underline_origin.x -= max_glyph_size.width.half();
-                    };
+                    }
                     paint_underline(
                         underline_range,
                         underline_origin,
@@ -589,7 +593,7 @@ fn paint_line(
                 if let Some((mut strikethrough_origin, strikethrough_style)) = finished_strikethrough {
                     if strikethrough_origin.x == glyph_origin.x {
                         strikethrough_origin.x -= max_glyph_size.width.half();
-                    };
+                    }
                     window.paint_strikethrough(
                         strikethrough_origin,
                         glyph_origin.x - strikethrough_origin.x,
@@ -631,8 +635,8 @@ fn paint_line(
 
         if let Some((mut underline_start, underline_style, underline_range)) = current_underline.take() {
             if last_line_end_x == underline_start.x {
-                underline_start.x -= max_glyph_size.width.half()
-            };
+                underline_start.x -= max_glyph_size.width.half();
+            }
             paint_underline(
                 underline_range,
                 underline_start,
@@ -644,8 +648,8 @@ fn paint_line(
 
         if let Some((mut strikethrough_start, strikethrough_style)) = current_strikethrough.take() {
             if last_line_end_x == strikethrough_start.x {
-                strikethrough_start.x -= max_glyph_size.width.half()
-            };
+                strikethrough_start.x -= max_glyph_size.width.half();
+            }
             window.paint_strikethrough(
                 strikethrough_start,
                 last_line_end_x - strikethrough_start.x,
@@ -655,6 +659,10 @@ fn paint_line(
 
         Ok(())
     })
+}
+
+fn has_background(decoration_runs: &[DecorationRun]) -> bool {
+    decoration_runs.iter().any(|run| run.background_color.is_some())
 }
 
 fn paint_line_background(
@@ -668,15 +676,19 @@ fn paint_line_background(
     window: &mut Window,
     cx: &App,
 ) -> Result<()> {
+    // Painting backgrounds walks every glyph and opens a layer, so skip it when there's nothing to paint.
+    if !has_background(decoration_runs) {
+        return Ok(());
+    }
     let line_bounds = line_paint_bounds(origin, layout, line_height, align, align_width, wrap_boundaries);
     window.paint_layer(line_bounds, |window| {
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
         let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
-        let text_system = cx.text_system().clone();
+        let text_system = Arc::clone(cx.text_system());
         let mut glyph_origin = point(
-            aligned_origin_x(origin, align_width.unwrap_or(layout.width), px(0.0), &align, layout, wraps.peek()),
+            aligned_origin_x(origin, align_width.unwrap_or(layout.width), px(0.0), align, layout, wraps.peek()),
             origin.y,
         );
         let mut prev_glyph_position = Point::default();
@@ -691,7 +703,7 @@ fn paint_line_background(
                     wraps.next();
                     if let Some((background_origin, background_color)) = current_background.as_mut() {
                         if glyph_origin.x == background_origin.x {
-                            background_origin.x -= max_glyph_size.width.half()
+                            background_origin.x -= max_glyph_size.width.half();
                         }
                         window.paint_quad(fill(
                             Bounds {
@@ -712,7 +724,7 @@ fn paint_line_background(
                         origin,
                         align_width.unwrap_or(layout.width),
                         glyph.position.x,
-                        &align,
+                        align,
                         layout,
                         wraps.peek(),
                     );
@@ -740,7 +752,8 @@ fn paint_line_background(
                             finished_background = current_background.take();
                         }
                         if let Some(run_background) = style_run.background_color {
-                            current_background.get_or_insert((point(glyph_origin.x, glyph_origin.y), run_background));
+                            current_background
+                                .get_or_insert_with(|| (point(glyph_origin.x, glyph_origin.y), run_background));
                         }
                         run_end += style_run.len as usize;
                     } else {
@@ -753,7 +766,7 @@ fn paint_line_background(
                     let width = glyph_origin.x - background_origin.x;
                     if background_origin.x == glyph_origin.x {
                         background_origin.x -= max_glyph_size.width.half();
-                    };
+                    }
                     window.paint_quad(fill(
                         Bounds { origin: background_origin, size: size(width, line_height) },
                         background_color,
@@ -771,8 +784,8 @@ fn paint_line_background(
 
         if let Some((mut background_origin, background_color)) = current_background.take() {
             if last_line_end_x == background_origin.x {
-                background_origin.x -= max_glyph_size.width.half()
-            };
+                background_origin.x -= max_glyph_size.width.half();
+            }
             window.paint_quad(fill(
                 Bounds { origin: background_origin, size: size(last_line_end_x - background_origin.x, line_height) },
                 background_color,
@@ -822,7 +835,7 @@ fn aligned_origin_x(
     origin: Point<Pixels>,
     align_width: Pixels,
     last_glyph_x: Pixels,
-    align: &TextAlign,
+    align: TextAlign,
     layout: &LineLayout,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
@@ -857,6 +870,15 @@ mod tests {
     use crate::red;
     use crate::text_system::monospace_glyphs;
     use crate::white;
+
+    #[test]
+    fn has_background_only_when_a_run_has_one() {
+        assert!(!super::has_background(&[]));
+        assert!(!super::has_background(&[run(1, white()), run(2, red())]));
+        let mut highlighted = run(2, red());
+        highlighted.background_color = Some(white());
+        assert!(super::has_background(&[run(1, white()), highlighted]));
+    }
 
     fn run(len: u32, color: Hsla) -> DecorationRun {
         DecorationRun { len, color, background_color: None, underline: None, strikethrough: None }

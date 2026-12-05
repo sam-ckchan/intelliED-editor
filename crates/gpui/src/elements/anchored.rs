@@ -57,7 +57,7 @@ impl Anchored {
     }
 
     /// Sets the position in window coordinates
-    /// (otherwise the location the anchored element is rendered is used)
+    /// (otherwise the location the anchored element is rendered is used).
     pub const fn position(mut self, anchor: Point<Pixels>) -> Self {
         self.anchor_position = Some(anchor);
         self
@@ -87,7 +87,7 @@ impl Anchored {
 
 impl ParentElement for Anchored {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements)
+        self.children.extend(elements);
     }
 }
 
@@ -132,7 +132,7 @@ impl Element for Anchored {
             .iter()
             .map(|id| window.layout_bounds(*id))
             .reduce(|acc, bounds| acc.union(&bounds))
-            .unwrap();
+            .expect("child layout ids are non-empty");
 
         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
             self.anchor_position,
@@ -155,7 +155,7 @@ impl Element for Anchored {
                 );
                 if !(switched.left() < limits.left() || switched.right() > limits.right()) {
                     anchor = anchor.other_side_along(Axis::Horizontal);
-                    desired = switched
+                    desired = switched;
                 }
             }
 
@@ -198,7 +198,7 @@ impl Element for Anchored {
             for child in &mut self.children {
                 child.prepaint(window, cx);
             }
-        })
+        });
     }
 
     fn paint(
@@ -225,7 +225,7 @@ impl IntoElement for Anchored {
 }
 
 /// Which algorithm to use when fitting the anchored element to be inside the window.
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AnchoredFitMode {
     /// Snap the anchored element to the window edge.
     SnapToWindow,
@@ -236,7 +236,7 @@ pub enum AnchoredFitMode {
 }
 
 /// Which algorithm to use when positioning the anchored element.
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AnchoredPositionMode {
     /// Position the anchored element relative to the window.
     Window,
@@ -246,7 +246,7 @@ pub enum AnchoredPositionMode {
 
 impl AnchoredPositionMode {
     fn get_position_and_bounds(
-        &self,
+        self,
         anchor_position: Option<Point<Pixels>>,
         anchor: Anchor,
         size: Size<Pixels>,

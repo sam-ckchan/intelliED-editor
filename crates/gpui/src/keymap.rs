@@ -188,17 +188,18 @@ impl Keymap {
         let mut pending_bindings = SmallVec::<[(BindingIndex, &KeyBinding); 1]>::new();
 
         for (ix, binding) in keymap_bindings {
-            let Some(depth) = self.binding_enabled(binding, context_stack) else {
-                continue;
-            };
+            // Keystroke matching is cheaper and rejects most bindings.
             let Some(pending) = binding.match_keystrokes(input) else {
                 continue;
             };
+            let Some(depth) = self.binding_enabled(binding, context_stack) else {
+                continue;
+            };
 
-            if !pending {
-                matched_bindings.push((depth, BindingIndex(ix), binding));
-            } else {
+            if pending {
                 pending_bindings.push((BindingIndex(ix), binding));
+            } else {
+                matched_bindings.push((depth, BindingIndex(ix), binding));
             }
         }
 
@@ -262,48 +263,30 @@ impl Keymap {
             Some(contexts.len())
         }
     }
+}
 
-    /// Find the bindings that can follow the current input sequence, in precedence order. Only
-    /// includes bindings that dispatch would run for their full keystrokes, so bindings disabled
-    /// with `null` or `Unbind` are left out.
-    pub fn possible_next_bindings_for_input(
-        &self,
-        input: &[Keystroke],
-        context_stack: &[KeyContext],
-    ) -> Vec<KeyBinding> {
-        // Keeps `null` and `Unbind` bindings, which can disable candidates.
-        let bindings_extending_input = self
-            .bindings()
-            .enumerate()
-            .rev()
-            .filter(|(_, binding)| binding.match_keystrokes(input).is_some_and(|pending| pending))
-            .collect::<Vec<_>>();
+#[cfg(test)]
+#[allow(unreachable_pub, reason = "actions! emits pub structs")]
+mod tests {
+    use super::*;
+    use crate::Keystroke;
 
-        let mut full_input = SmallVec::<[&Keystroke; 4]>::new();
-        let mut candidates = bindings_extending_input
-            .iter()
-            .filter(|(_, binding)| !is_no_action(&*binding.action) && !is_unbind(&*binding.action))
-            .filter_map(|&(ix, binding)| {
-                let depth = self.binding_enabled(binding, context_stack)?;
-                // Use the typed input rather than the binding's own keystrokes. A typed keystroke
-                // can match through its physical key, like `alt-s`, or the character it produced,
-                // like `ß`.
-                full_input.clear();
-                full_input.extend(input.iter());
-                full_input.extend(binding.keystrokes[input.len()..].iter().map(AsKeystroke::as_keystroke));
-                let (dispatched, _) = self.resolve_bindings_for_input(
-                    &full_input,
-                    context_stack,
-                    bindings_extending_input.iter().copied(),
-                );
-                dispatched
-                    .iter()
-                    .any(|(dispatched_ix, _)| *dispatched_ix == BindingIndex(ix))
-                    .then_some((depth, ix, binding))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_unstable_by(|(depth_a, ix_a, _), (depth_b, ix_b, _)| depth_b.cmp(depth_a).then(ix_b.cmp(ix_a)));
+    actions!(keymap_test, [First, Second]);
 
-        candidates.into_iter().map(|(_, _, binding)| binding.clone()).collect()
+    #[test]
+    fn bindings_for_input_requires_both_keystrokes_and_context() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("cmd-a", First, Some("Editor")),
+            KeyBinding::new("cmd-b", Second, Some("Pane")),
+        ]);
+        let input = [Keystroke::parse("cmd-a").unwrap()];
+
+        let (bindings, pending) = keymap.bindings_for_input(&input, &[KeyContext::parse("Editor").unwrap()]);
+        assert!(!pending);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action().partial_eq(&First));
+
+        let (bindings, _) = keymap.bindings_for_input(&input, &[KeyContext::parse("Pane").unwrap()]);
+        assert!(bindings.is_empty());
     }
 }

@@ -1,5 +1,3 @@
-use std::ops::Deref;
-
 use futures::channel::oneshot;
 
 use super::Window;
@@ -11,14 +9,14 @@ use crate::Entity;
 use crate::EventEmitter;
 use crate::FocusHandle;
 use crate::Focusable;
-use crate::InteractiveElement;
+use crate::InteractiveElement as _;
 use crate::IntoElement;
-use crate::ParentElement;
+use crate::ParentElement as _;
 use crate::PromptButton;
 use crate::PromptLevel;
 use crate::Render;
-use crate::StatefulInteractiveElement;
-use crate::Styled;
+use crate::StatefulInteractiveElement as _;
+use crate::Styled as _;
 use crate::div;
 use crate::opaque_grey;
 use crate::white;
@@ -43,7 +41,7 @@ impl PromptHandle {
         Self { sender }
     }
 
-    /// Construct a new prompt handle from a view of the appropriate types
+    /// Construct a new prompt handle from a view of the appropriate types.
     pub fn with_view<V: Prompt + Render>(
         self,
         view: Entity<V>,
@@ -79,9 +77,8 @@ pub struct RenderablePromptHandle {
     pub(crate) view: Box<dyn PromptViewHandle>,
 }
 
-/// Use this function in conjunction with [App::set_prompt_builder] to force
-/// GPUI to always use the fallback prompt renderer.
-pub fn fallback_prompt_renderer(
+/// Renders a prompt in the window, for platforms without native prompt dialogs.
+pub(crate) fn fallback_prompt_renderer(
     level: PromptLevel,
     message: &str,
     detail: Option<&str>,
@@ -92,8 +89,8 @@ pub fn fallback_prompt_renderer(
 ) -> RenderablePromptHandle {
     let renderer = cx.new(|cx| FallbackPromptRenderer {
         _level: level,
-        message: message.to_string(),
-        detail: detail.map(ToString::to_string),
+        message: message.to_owned(),
+        detail: detail.map(str::to_owned),
         actions: actions.to_vec(),
         focus: cx.focus_handle(),
     });
@@ -179,41 +176,5 @@ pub(crate) trait PromptViewHandle {
 impl<V: Prompt + Render> PromptViewHandle for Entity<V> {
     fn any_view(&self) -> AnyView {
         self.clone().into()
-    }
-}
-
-pub(crate) enum PromptBuilder {
-    Default,
-    Custom(
-        Box<
-            dyn Fn(
-                PromptLevel,
-                &str,
-                Option<&str>,
-                &[PromptButton],
-                PromptHandle,
-                &mut Window,
-                &mut App,
-            ) -> RenderablePromptHandle,
-        >,
-    ),
-}
-
-impl Deref for PromptBuilder {
-    type Target = dyn Fn(
-        PromptLevel,
-        &str,
-        Option<&str>,
-        &[PromptButton],
-        PromptHandle,
-        &mut Window,
-        &mut App,
-    ) -> RenderablePromptHandle;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Default => &fallback_prompt_renderer,
-            Self::Custom(f) => f.as_ref(),
-        }
     }
 }

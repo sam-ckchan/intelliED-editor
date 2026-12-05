@@ -90,7 +90,6 @@ impl AtlasBackend for MetalAtlasTextures {
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
         };
 
         let Some(texture_slot) =
@@ -117,7 +116,6 @@ impl MetalAtlasTextures {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-                AtlasTextureKind::Subpixel => unreachable!(),
             };
 
             if let Some(tile) = textures.iter_mut().rev().find_map(|texture| texture.allocate(size)) {
@@ -132,7 +130,7 @@ impl MetalAtlasTextures {
     fn push_texture(&mut self, min_size: Size<DevicePixels>, kind: AtlasTextureKind) -> &mut MetalAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size { width: DevicePixels(1024), height: DevicePixels(1024) };
         // Max texture size on all modern Apple GPUs. Anything bigger than that crashes in validateWithDevice.
-        const MAX_ATLAS_SIZE: Size<DevicePixels> = Size { width: DevicePixels(16384), height: DevicePixels(16384) };
+        const MAX_ATLAS_SIZE: Size<DevicePixels> = Size { width: DevicePixels(0x4000), height: DevicePixels(0x4000) };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
         let texture_descriptor = MTLTextureDescriptor::new();
         unsafe {
@@ -143,7 +141,6 @@ impl MetalAtlasTextures {
         let (pixel_format, usage) = match kind {
             AtlasTextureKind::Monochrome => (MTLPixelFormat::A8Unorm, MTLTextureUsage::ShaderRead),
             AtlasTextureKind::Polychrome => (MTLPixelFormat::BGRA8Unorm, MTLTextureUsage::ShaderRead),
-            AtlasTextureKind::Subpixel => unreachable!(),
         };
         texture_descriptor.setPixelFormat(pixel_format);
         texture_descriptor.setUsage(usage);
@@ -160,7 +157,6 @@ impl MetalAtlasTextures {
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
         };
 
         let index = texture_list.free_list.pop();
@@ -179,16 +175,14 @@ impl MetalAtlasTextures {
             texture_list.textures.push(Some(atlas_texture));
             texture_list.textures.last_mut()
         }
-        .unwrap()
-        .as_mut()
-        .unwrap()
+        .and_then(Option::as_mut)
+        .expect("texture slot was just filled")
     }
 
     fn texture(&self, id: AtlasTextureId) -> Option<&MetalAtlasTexture> {
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
         };
         textures.textures.get(id.index as usize)?.as_ref()
     }
@@ -229,7 +223,7 @@ impl MetalAtlasTexture {
             self.metal_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
-                NonNull::new(bytes.as_ptr().cast_mut()).unwrap().cast(),
+                NonNull::new(bytes.as_ptr().cast_mut()).expect("texture bytes are non-null").cast(),
                 bounds.size.width.to_bytes(self.bytes_per_pixel()) as usize,
             );
         }
@@ -239,7 +233,7 @@ impl MetalAtlasTexture {
         match self.metal_texture.pixelFormat() {
             MTLPixelFormat::A8Unorm | MTLPixelFormat::R8Unorm => 1,
             MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::BGRA8Unorm => 4,
-            _ => unimplemented!(),
+            _ => unreachable!("unsupported atlas pixel format"),
         }
     }
 

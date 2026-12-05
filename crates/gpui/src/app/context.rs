@@ -7,7 +7,7 @@ use std::ops;
 use std::sync::Arc;
 
 use anyhow::Result;
-use futures::FutureExt;
+use futures::FutureExt as _;
 use gpui_util::Deferred;
 
 use super::App;
@@ -27,7 +27,6 @@ use crate::FocusOutEvent;
 use crate::Focusable;
 use crate::Global;
 use crate::KeystrokeObserver;
-use crate::Priority;
 use crate::Reservation;
 use crate::SingleSubscriberSet;
 use crate::Subscription;
@@ -36,7 +35,6 @@ use crate::WeakEntity;
 use crate::WeakFocusHandle;
 use crate::Window;
 use crate::WindowHandle;
-use crate::WindowVisibility;
 
 /// The app context, with specialized behavior for the given entity.
 pub struct Context<'a, T> {
@@ -93,7 +91,7 @@ impl<'a, T: 'static> Context<'a, T> {
         self.app.observe_internal(entity, move |entity, cx| invoke_observer(&observer, entity, cx, &mut on_notify))
     }
 
-    /// Observe changes to ourselves
+    /// Observe changes to ourselves.
     pub fn observe_self(&mut self, mut on_event: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription
     where
         T: 'static,
@@ -102,7 +100,7 @@ impl<'a, T: 'static> Context<'a, T> {
         self.app.observe(&this, move |this, cx| this.update(cx, |this, cx| on_event(this, cx)))
     }
 
-    /// Subscribe to an event type from another entity
+    /// Subscribe to an event type from another entity.
     pub fn subscribe<T2, Evt>(
         &mut self,
         entity: &Entity<T2>,
@@ -119,7 +117,7 @@ impl<'a, T: 'static> Context<'a, T> {
         })
     }
 
-    /// Subscribe to an event type from ourself
+    /// Subscribe to an event type from ourself.
     pub fn subscribe_self<Evt>(
         &mut self,
         mut on_event: impl FnMut(&mut T, &Evt, &mut Context<T>) + 'static,
@@ -146,7 +144,7 @@ impl<'a, T: 'static> Context<'a, T> {
         )
     }
 
-    /// Register a callback to be run on the release of another entity
+    /// Register a callback to be run on the release of another entity.
     pub fn observe_release<T2>(
         &self,
         entity: &Entity<T2>,
@@ -169,7 +167,7 @@ impl<'a, T: 'static> Context<'a, T> {
         )
     }
 
-    /// Register a callback to for updates to the given global
+    /// Register a callback to for updates to the given global.
     pub fn observe_global<G: 'static>(&mut self, mut f: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription
     where
         T: 'static,
@@ -180,17 +178,6 @@ impl<'a, T: 'static> Context<'a, T> {
             .insert_pending(TypeId::of::<G>(), Box::new(move |cx| handle.update(cx, |view, cx| f(view, cx)).is_ok()));
         self.defer(move |_| activate());
         subscription
-    }
-
-    /// Register a callback to be invoked when the application is about to restart.
-    pub fn on_app_restart(&self, mut on_restart: impl FnMut(&mut T, &mut App) + 'static) -> Subscription
-    where
-        T: 'static,
-    {
-        let handle = self.weak_entity();
-        self.app.on_app_restart(move |cx| {
-            handle.update(cx, |entity, cx| on_restart(entity, cx)).ok();
-        })
     }
 
     /// Arrange for the given function to be invoked whenever the application is quit.
@@ -261,18 +248,13 @@ impl<'a, T: 'static> Context<'a, T> {
         move |e: E, window: &mut Window, cx: &mut App| view.update(cx, |view, cx| f(view, e, window, cx))
     }
 
-    /// Run something using this entity and cx, when the returned struct is dropped
+    /// Run something using this entity and cx, when the returned struct is dropped.
     pub fn on_drop(&self, f: impl FnOnce(&mut T, &mut Context<T>) + 'static) -> Deferred<impl FnOnce()> {
         let this = self.weak_entity();
         let mut cx = self.to_async();
         gpui_util::defer(move || {
             this.update(&mut cx, f).ok();
         })
-    }
-
-    /// Focus the given view in the given window. View type is required to implement Focusable.
-    pub fn focus_view<W: Focusable>(&mut self, view: &Entity<W>, window: &mut Window) {
-        window.focus(&view.focus_handle(self), self);
     }
 
     /// Sets a given callback to be run on the next frame.
@@ -396,45 +378,6 @@ impl<'a, T: 'static> Context<'a, T> {
             .insert(Box::new(move |window, cx| view.update(cx, |view, cx| callback(view, window, cx)).is_ok()))
     }
 
-    /// Registers a callback to be invoked when the window's visibility changes
-    /// (see [`WindowVisibility`]).
-    pub fn observe_window_visibility(
-        &self,
-        window: &mut Window,
-        mut callback: impl FnMut(&mut T, WindowVisibility, &mut Window, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let view = self.weak_entity();
-        window.visibility_observers.insert(Box::new(move |visibility, window, cx| {
-            view.update(cx, |view, cx| callback(view, visibility, window, cx)).is_ok()
-        }))
-    }
-
-    /// Registers a callback to be invoked when the window appearance changes.
-    pub fn observe_window_appearance(
-        &self,
-        window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let view = self.weak_entity();
-        window
-            .appearance_observers
-            .insert(Box::new(move |window, cx| view.update(cx, |view, cx| callback(view, window, cx)).is_ok()))
-    }
-
-    /// Registers a callback invoked when the window moves to another display
-    /// or its display's refresh interval changes. See
-    /// [`Window::observe_window_display`].
-    pub fn observe_window_display(
-        &self,
-        window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let view = self.weak_entity();
-        window
-            .display_observers
-            .insert(Box::new(move |window, cx| view.update(cx, |view, cx| callback(view, window, cx)).is_ok()))
-    }
-
     /// Registers a callback for [`App::observe_keystrokes`] that updates this entity.
     pub fn observe_keystrokes(
         &mut self,
@@ -488,7 +431,7 @@ impl<'a, T: 'static> Context<'a, T> {
                 if event.previous_focus_path.last() != Some(&focus_id)
                     && event.current_focus_path.last() == Some(&focus_id)
                 {
-                    listener(view, window, cx)
+                    listener(view, window, cx);
                 }
             })
             .is_ok()
@@ -511,7 +454,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) = window.new_focus_listener(Box::new(move |event, window, cx| {
             view.update(cx, |view, cx| {
                 if event.is_focus_in(focus_id) {
-                    listener(view, window, cx)
+                    listener(view, window, cx);
                 }
             })
             .is_ok()
@@ -535,7 +478,7 @@ impl<'a, T: 'static> Context<'a, T> {
                 if event.previous_focus_path.last() == Some(&focus_id)
                     && event.current_focus_path.last() != Some(&focus_id)
                 {
-                    listener(view, window, cx)
+                    listener(view, window, cx);
                 }
             })
             .is_ok()
@@ -579,7 +522,7 @@ impl<'a, T: 'static> Context<'a, T> {
                     let event = FocusOutEvent {
                         blurred: WeakFocusHandle { id: blurred_id, handles: Arc::downgrade(&cx.focus_handles) },
                     };
-                    listener(view, event, window, cx)
+                    listener(view, event, window, cx);
                 }
             })
             .is_ok()
@@ -601,21 +544,6 @@ impl<'a, T: 'static> Context<'a, T> {
     {
         let view = self.weak_entity();
         window.spawn(self, async move |cx| f(view, cx).await)
-    }
-
-    /// Schedule a future to be run asynchronously with the given priority.
-    /// The given callback is invoked with a [`WeakEntity<V>`] to avoid leaking the entity for a long-running process.
-    /// It's also given an [`AsyncWindowContext`], which can be used to access the state of the entity across await points.
-    /// The returned future will be polled on the main thread.
-    #[track_caller]
-    #[inline(always)]
-    pub fn spawn_in_with_priority<AsyncFn, R>(&self, priority: Priority, window: &Window, f: AsyncFn) -> Task<R>
-    where
-        R: 'static,
-        AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncWindowContext) -> R + 'static,
-    {
-        let view = self.weak_entity();
-        window.spawn_with_priority(priority, self, async move |cx| f(view, cx).await)
     }
 
     /// Register a callback to be invoked when the given global state changes.
@@ -671,7 +599,7 @@ impl<'a, T: 'static> Context<'a, T> {
         T: Focusable,
     {
         let view = self.entity();
-        window.defer(self, move |window, cx| view.read(cx).focus_handle(cx).focus(window, cx))
+        window.defer(self, move |window, cx| view.read(cx).focus_handle(cx).focus(window, cx));
     }
 }
 

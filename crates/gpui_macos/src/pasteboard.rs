@@ -25,18 +25,18 @@ use crate::ns::id;
 use crate::ns::nil;
 use crate::ns_string;
 
-pub struct Pasteboard {
+pub(crate) struct Pasteboard {
     inner: Retained<AnyObject>,
     text_hash_type: Retained<AnyObject>,
     metadata_type: Retained<AnyObject>,
 }
 
 impl Pasteboard {
-    pub fn general() -> Option<Self> {
+    pub(crate) fn general() -> Option<Self> {
         unsafe { Self::new(msg_send![class!(NSPasteboard), generalPasteboard]) }
     }
 
-    pub fn find() -> Option<Self> {
+    pub(crate) fn find() -> Option<Self> {
         unsafe {
             Self::new(msg_send![
                 class!(NSPasteboard),
@@ -52,12 +52,12 @@ impl Pasteboard {
         // outlive the autorelease pool in which it was created.
         Some(Self {
             inner: unsafe { Retained::retain(inner)? },
-            text_hash_type: unsafe { Retained::retain(ns_string("ed-text-hash")).unwrap() },
-            metadata_type: unsafe { Retained::retain(ns_string("ed-metadata")).unwrap() },
+            text_hash_type: unsafe { Retained::retain(ns_string("ed-text-hash")).expect("ns_string is non-null") },
+            metadata_type: unsafe { Retained::retain(ns_string("ed-metadata")).expect("ns_string is non-null") },
         })
     }
 
-    pub fn read(&self) -> Option<ClipboardItem> {
+    pub(crate) fn read(&self) -> Option<ClipboardItem> {
         unsafe {
             // Check for file paths first
             let filenames: id = msg_send![&*self.inner, propertyListForType: NSFilenamesPboardType];
@@ -105,7 +105,6 @@ impl Pasteboard {
             let contains: bool = !types.is_null() && msg_send![types, containsObject: ut_type.inner()];
             if contains {
                 self.data_for_type(ut_type.inner_mut()).map(|bytes| {
-                    let bytes = bytes.to_vec();
                     let id = hash(&bytes);
 
                     ClipboardItem { entries: vec![ClipboardEntry::Image(Image { format, bytes, id })] }
@@ -159,7 +158,7 @@ impl Pasteboard {
         }
     }
 
-    pub fn write(&self, item: ClipboardItem) {
+    pub(crate) fn write(&self, item: ClipboardItem) {
         unsafe {
             match item.entries.as_slice() {
                 [] => {
@@ -259,16 +258,16 @@ impl Pasteboard {
 
 /// Returns an autoreleased `NSData` copy of `bytes`.
 unsafe fn ns_data(bytes: *const u8, length: usize) -> id {
-    unsafe { msg_send![class!(NSData), dataWithBytes: bytes as *const c_void, length: length] }
+    unsafe { msg_send![class!(NSData), dataWithBytes: bytes.cast::<c_void>(), length: length] }
 }
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
-    /// [Apple's documentation](https://developer.apple.com/documentation/appkit/nspasteboardnamefind?language=objc)
-    pub static NSPasteboardNameFind: id;
-    pub static NSFilenamesPboardType: id;
-    pub static NSPasteboardTypePNG: id;
-    pub static NSPasteboardTypeString: id;
+    /// [Apple's documentation](https://developer.apple.com/documentation/appkit/nspasteboardnamefind?language=objc).
+    pub(crate) static NSPasteboardNameFind: id;
+    pub(crate) static NSFilenamesPboardType: id;
+    pub(crate) static NSPasteboardTypePNG: id;
+    pub(crate) static NSPasteboardTypeString: id;
 }
 
 impl From<ImageFormat> for UTType {
@@ -284,30 +283,30 @@ impl From<ImageFormat> for UTType {
 }
 
 // See https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/
-pub struct UTType(id);
+pub(crate) struct UTType(id);
 
 impl UTType {
-    pub fn png() -> Self {
+    pub(crate) fn png() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/png
         Self(unsafe { NSPasteboardTypePNG }) // This is a rare case where there's a built-in NSPasteboardType
     }
 
-    pub fn jpeg() -> Self {
+    pub(crate) fn jpeg() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/jpeg
         Self(unsafe { ns_string("public.jpeg") })
     }
 
-    pub fn gif() -> Self {
+    pub(crate) fn gif() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/gif
         Self(unsafe { ns_string("com.compuserve.gif") })
     }
 
-    pub fn webp() -> Self {
+    pub(crate) fn webp() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/webp
         Self(unsafe { ns_string("org.webmproject.webp") })
     }
 
-    pub fn svg() -> Self {
+    pub(crate) fn svg() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/svg
         Self(unsafe { ns_string("public.svg-image") })
     }
@@ -316,7 +315,7 @@ impl UTType {
         self.0
     }
 
-    pub const fn inner_mut(&self) -> *mut AnyObject {
+    pub(crate) const fn inner_mut(&self) -> *mut AnyObject {
         self.0
     }
 }
@@ -341,7 +340,7 @@ mod tests {
         let pasteboard = unsafe { Pasteboard::new(msg_send![class!(NSPasteboard), pasteboardWithUniqueName]) }.unwrap();
         let dir = env::temp_dir().canonicalize().unwrap();
         let paths: SmallVec<[PathBuf; 2]> = smallvec::smallvec![dir.join("a.txt"), dir.join("b.txt")];
-        let text = "a\nb".to_string();
+        let text = "a\nb".to_owned();
         pasteboard.write(ClipboardItem {
             entries: vec![
                 ClipboardEntry::ExternalPaths(ExternalPaths(paths.clone())),

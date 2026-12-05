@@ -26,7 +26,7 @@ use serde_json::json;
 macro_rules! actions {
     ($namespace:path, [ $( $(#[$attr:meta])* $name:ident),* $(,)? ]) => {
         $(
-            #[derive(::std::clone::Clone, ::std::cmp::PartialEq, ::std::default::Default, ::std::fmt::Debug, gpui::Action)]
+            #[derive(::std::clone::Clone, PartialEq, Eq, ::std::default::Default, ::std::fmt::Debug, gpui::Action)]
             #[action(namespace = $namespace)]
             $(#[$attr])*
             pub struct $name;
@@ -73,16 +73,16 @@ macro_rules! actions {
 /// `#[register_action]` macro, which only generates the code needed to register your action before
 /// `main`.
 pub trait Action: Any + Send {
-    /// Clone the action into a new box
+    /// Clone the action into a new box.
     fn boxed_clone(&self) -> Box<dyn Action>;
 
-    /// Do a partial equality check on this action and the other
+    /// Do a partial equality check on this action and the other.
     fn partial_eq(&self, action: &dyn Action) -> bool;
 
-    /// Get the name of this action, for displaying in UI
+    /// Get the name of this action, for displaying in UI.
     fn name(&self) -> &'static str;
 
-    /// Get the name of this action type (static)
+    /// Get the name of this action type (static).
     fn name_for_type() -> &'static str
     where
         Self: Sized;
@@ -92,15 +92,6 @@ pub trait Action: Any + Send {
     fn build(value: serde_json::Value) -> Result<Box<dyn Action>>
     where
         Self: Sized;
-
-    /// The documentation for this action, if any. When using the derive macro for actions
-    /// this will be automatically generated from the doc comments on the action struct.
-    fn documentation() -> Option<&'static str>
-    where
-        Self: Sized,
-    {
-        None
-    }
 }
 
 impl Debug for dyn Action {
@@ -162,8 +153,7 @@ type ActionBuilder = fn(json: serde_json::Value) -> anyhow::Result<Box<dyn Actio
 pub(crate) struct ActionRegistry {
     by_name: FxHashMap<&'static str, ActionData>,
     names_by_type_id: HashMap<TypeId, &'static str, TypeIdHashBuilder>,
-    all_names: Vec<&'static str>,                         // So we can return a static slice.
-    documentation: FxHashMap<&'static str, &'static str>, // action name -> documentation
+    all_names: Vec<&'static str>, // So we can return a static slice.
 }
 
 impl Default for ActionRegistry {
@@ -171,7 +161,6 @@ impl Default for ActionRegistry {
         let mut this = ActionRegistry {
             by_name: FxHashMap::default(),
             names_by_type_id: HashMap::default(),
-            documentation: FxHashMap::default(),
             all_names: Vec::default(),
         };
 
@@ -197,7 +186,6 @@ pub struct MacroActionData {
     pub name: &'static str,
     pub type_id: TypeId,
     pub build: ActionBuilder,
-    pub documentation: Option<&'static str>,
 }
 
 inventory::collect!(MacroActionBuilder);
@@ -213,19 +201,14 @@ impl ActionRegistry {
 
     fn insert_action(&mut self, action: MacroActionData) {
         let name = action.name;
-        if self.by_name.contains_key(name) {
-            panic!("Action with name `{name}` already registered");
-        }
+        assert!(!self.by_name.contains_key(name), "Action with name `{name}` already registered");
         self.by_name.insert(name, ActionData { build: action.build });
         self.names_by_type_id.insert(action.type_id, name);
         self.all_names.push(name);
-        if let Some(documentation) = action.documentation {
-            self.documentation.insert(name, documentation);
-        }
     }
 
     /// Construct an action based on its name and optional JSON parameters sourced from the keymap.
-    pub fn build_action_type(&self, type_id: &TypeId) -> Result<Box<dyn Action>> {
+    pub(crate) fn build_action_type(&self, type_id: &TypeId) -> Result<Box<dyn Action>> {
         let name =
             self.names_by_type_id.get(type_id).with_context(|| format!("no action type registered for {type_id:?}"))?;
 
@@ -233,7 +216,7 @@ impl ActionRegistry {
     }
 
     /// Construct an action based on its name and optional JSON parameters sourced from the keymap.
-    pub fn build_action(
+    pub(crate) fn build_action(
         &self,
         name: &str,
         params: Option<serde_json::Value>,
@@ -244,12 +227,8 @@ impl ActionRegistry {
             .map_err(|e| ActionBuildError::BuildError { name: name.into(), error: e })
     }
 
-    pub const fn all_action_names(&self) -> &[&'static str] {
+    pub(crate) const fn all_action_names(&self) -> &[&'static str] {
         self.all_names.as_slice()
-    }
-
-    pub const fn documentation(&self) -> &FxHashMap<&'static str, &'static str> {
-        &self.documentation
     }
 }
 
@@ -281,7 +260,7 @@ mod no_action {
     /// In keymap JSON this is written as:
     ///
     /// `["intellied::Unbind", "editor::NewLine"]`
-    #[derive(Clone, Debug, PartialEq, Deserialize, gpui::Action)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, gpui::Action)]
     #[action(namespace = intellied)]
     pub struct Unbind(pub gpui::SharedString);
 

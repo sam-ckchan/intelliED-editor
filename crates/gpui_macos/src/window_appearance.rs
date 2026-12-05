@@ -1,7 +1,7 @@
 use gpui::WindowAppearance;
 use objc2::msg_send;
 
-use crate::NSStringExt;
+use crate::NSStringExt as _;
 use crate::ns::id;
 
 pub(crate) unsafe fn window_appearance_from_native(appearance: id) -> WindowAppearance {
@@ -35,10 +35,10 @@ fn appearance_from_name(name: &str) -> WindowAppearance {
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
-    pub static NSAppearanceNameAqua: id;
-    pub static NSAppearanceNameDarkAqua: id;
-    pub static NSAppearanceNameVibrantLight: id;
-    pub static NSAppearanceNameVibrantDark: id;
+    pub(crate) static NSAppearanceNameAqua: id;
+    pub(crate) static NSAppearanceNameDarkAqua: id;
+    pub(crate) static NSAppearanceNameVibrantLight: id;
+    pub(crate) static NSAppearanceNameVibrantDark: id;
 }
 
 #[cfg(test)]

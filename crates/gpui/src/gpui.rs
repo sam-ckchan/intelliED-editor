@@ -16,13 +16,10 @@ mod assets;
 mod bounds_tree;
 mod color;
 /// The default colors used by GPUI.
-pub mod colors;
 mod element;
 mod elements;
 mod executor;
 mod frame_stats;
-mod platform_scheduler;
-pub(crate) use platform_scheduler::PlatformScheduler;
 mod geometry;
 mod global;
 mod input;
@@ -57,7 +54,7 @@ pub mod private {
 
 mod seal {
     /// A mechanism for restricting implementations of a trait to only those in GPUI.
-    /// See: <https://predr.ag/blog/definitive-guide-to-sealed-traits-in-rust/>
+    /// See: <https://predr.ag/blog/definitive-guide-to-sealed-traits-in-rust/>.
     pub trait Sealed {}
 }
 
@@ -197,12 +194,12 @@ pub trait AppContext {
     where
         T: 'static;
 
-    /// Spawn a future on a background thread
+    /// Spawn a future on a background thread.
     fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
     where
         R: Send + 'static;
 
-    /// Read a global from this app context
+    /// Read a global from this app context.
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global;
@@ -228,7 +225,7 @@ pub trait VisualContext: AppContext {
     /// Returns the handle of the window associated with this context.
     fn window_handle(&self) -> AnyWindowHandle;
 
-    /// Update a view with the given callback
+    /// Update a view with the given callback.
     fn update_window_entity<T: 'static, R>(
         &mut self,
         entity: &Entity<T>,
@@ -279,7 +276,7 @@ where
     C: borrow::BorrowMut<App>,
 {
     fn set_global<G: Global>(&mut self, global: G) {
-        self.borrow_mut().set_global(global)
+        self.borrow_mut().set_global(global);
     }
 
     #[track_caller]
@@ -300,17 +297,4 @@ where
         self.borrow_mut().default_global::<G>();
         self.update_global(f)
     }
-}
-
-/// Information about the GPU GPUI is running on.
-#[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone)]
-pub struct GpuSpecs {
-    /// Whether the GPU is really a fake (like `llvmpipe`) running on the CPU.
-    pub is_software_emulated: bool,
-    /// The name of the device, as reported by Vulkan.
-    pub device_name: String,
-    /// The name of the driver, as reported by Vulkan.
-    pub driver_name: String,
-    /// Further information about the driver, as reported by Vulkan.
-    pub driver_info: String,
 }

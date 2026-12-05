@@ -4,8 +4,8 @@ use std::any::TypeId;
 use std::any::type_name;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::fmt;
 use std::fmt::Display;
-use std::fmt::{self};
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::marker::PhantomData;
@@ -50,12 +50,12 @@ impl From<u64> for EntityId {
 }
 
 impl EntityId {
-    /// Converts this entity id to a [NonZeroU64]
+    /// Converts this entity id to a [NonZeroU64].
     pub fn as_non_zero_u64(self) -> NonZeroU64 {
-        NonZeroU64::new(self.0.as_ffi()).unwrap()
+        NonZeroU64::new(self.0.as_ffi()).expect("entity ids are never zero")
     }
 
-    /// Converts this entity id to a [u64]
+    /// Converts this entity id to a [u64].
     pub fn as_u64(self) -> u64 {
         self.0.as_ffi()
     }
@@ -104,7 +104,7 @@ pub(super) struct LeaseInner {
 }
 
 impl EntityMap {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::default(),
@@ -116,13 +116,13 @@ impl EntityMap {
     }
 
     /// Reserve a slot for an entity, which you can subsequently use with `insert`.
-    pub fn reserve<T: 'static>(&self) -> Slot<T> {
+    pub(crate) fn reserve<T: 'static>(&self) -> Slot<T> {
         let id = self.ref_counts.write().counts.insert(1.into());
         Slot(Entity::new(id, Arc::downgrade(&self.ref_counts)))
     }
 
     /// Insert an entity into a slot obtained by calling `reserve`.
-    pub fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
+    pub(crate) fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
     where
         T: 'static,
     {
@@ -135,17 +135,17 @@ impl EntityMap {
 
     /// Move an entity to the stack.
     #[track_caller]
-    pub fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
+    pub(crate) fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
         Lease { inner: self.lease_erased(pointer, type_name::<T>()), id: pointer.entity_id, entity_type: PhantomData }
     }
 
     /// Returns an entity after moving it to the stack.
-    pub fn end_lease<T>(&mut self, lease: Lease<T>) {
+    pub(crate) fn end_lease<T>(&mut self, lease: Lease<T>) {
         self.end_lease_erased(lease.id, lease.inner);
     }
 
     #[inline(always)]
-    pub fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
+    pub(crate) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
         self.read_inner(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
             .unwrap_or_else(|| double_lease_panic("read", type_name::<T>()))
@@ -159,14 +159,14 @@ impl EntityMap {
     }
 
     pub(super) fn end_lease_erased(&mut self, entity_id: EntityId, mut lease: LeaseInner) {
-        self.end_lease_inner(entity_id, lease.entity.take().unwrap());
+        self.end_lease_inner(entity_id, lease.entity.take().expect("entity is leased"));
     }
 
     /// Records entities accessed by a reused draw. Entities released since it
     /// recorded them are skipped, because the window would otherwise subscribe
     /// to them again after `App` has cleaned up their subscriptions, and
     /// nothing would clean those up.
-    pub fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+    pub(crate) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
         let ref_counts = self.ref_counts.read();
         self.accessed_entities
             .get_mut()
@@ -175,19 +175,19 @@ impl EntityMap {
     }
 
     /// Clears the accessed entities and ends any scope left open.
-    pub fn clear_accessed(&mut self) {
+    pub(crate) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
         accessed_entities.frame.clear();
     }
 
-    pub fn push_access_scope(&mut self) {
+    pub(crate) fn push_access_scope(&mut self) {
         self.accessed_entities.get_mut().scopes.push(FxHashSet::default());
     }
 
     /// Ends the innermost scope, adds its accessed entities to the scope
     /// around it, and returns them.
-    pub fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
+    pub(crate) fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         let Some(scope) = accessed_entities.scopes.pop() else {
             return FxHashSet::default();
@@ -198,23 +198,23 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    pub(crate) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+    pub(crate) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
-    pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
+    pub(crate) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
         let ref_counts = &mut *self.ref_counts.write();
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
         let accessed_entities = self.accessed_entities.get_mut();
 
         dropped_entity_ids
             .filter_map(|entity_id| {
-                ref_counts.counts.remove(entity_id).unwrap();
+                ref_counts.counts.remove(entity_id).expect("dropped entity has a ref count");
                 accessed_entities.frame.remove(&entity_id);
                 for scope in &mut accessed_entities.scopes {
                     scope.remove(&entity_id);
@@ -259,21 +259,19 @@ impl<T: 'static> ops::Deref for Lease<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.inner.entity.as_ref().unwrap().downcast_ref().unwrap()
+        self.inner.entity.as_ref().expect("entity is leased").downcast_ref().expect("entity type matches its handle")
     }
 }
 
 impl<T: 'static> ops::DerefMut for Lease<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.entity.as_mut().unwrap().downcast_mut().unwrap()
+        self.inner.entity.as_mut().expect("entity is leased").downcast_mut().expect("entity type matches its handle")
     }
 }
 
 impl Drop for LeaseInner {
     fn drop(&mut self) {
-        if self.entity.is_some() && !panicking() {
-            panic!("Leases must be ended with EntityMap::end_lease")
-        }
+        assert!(!(self.entity.is_some() && !panicking()), "Leases must be ended with EntityMap::end_lease");
     }
 }
 
@@ -309,7 +307,7 @@ impl AnyEntity {
         AnyWeakEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
-            entity_ref_counts: self.entity_map.clone(),
+            entity_ref_counts: Weak::clone(&self.entity_map),
         }
     }
 
@@ -333,7 +331,7 @@ impl Clone for AnyEntity {
             assert_ne!(prev_count, 0, "Detected over-release of a entity.");
         }
 
-        Self { entity_id: self.entity_id, entity_type: self.entity_type, entity_map: self.entity_map.clone() }
+        Self { entity_id: self.entity_id, entity_type: self.entity_type, entity_map: Weak::clone(&self.entity_map) }
     }
 }
 
@@ -397,7 +395,7 @@ impl fmt::Debug for AnyEntity {
 }
 
 /// A strong, well-typed reference to a struct which is managed
-/// by GPUI
+/// by GPUI.
 #[derive(Deref, DerefMut)]
 pub struct Entity<T> {
     #[deref]
@@ -417,13 +415,13 @@ impl<T: 'static> Entity<T> {
         Self { any_entity: AnyEntity::new(id, TypeId::of::<T>(), entity_map), entity_type: PhantomData }
     }
 
-    /// Get the entity ID associated with this entity
+    /// Get the entity ID associated with this entity.
     #[inline]
     pub const fn entity_id(&self) -> EntityId {
         self.any_entity.entity_id
     }
 
-    /// Downgrade this entity pointer to a non-retaining weak pointer
+    /// Downgrade this entity pointer to a non-retaining weak pointer.
     #[inline]
     pub fn downgrade(&self) -> WeakEntity<T> {
         WeakEntity { any_entity: self.any_entity.downgrade(), entity_type: self.entity_type }
@@ -464,7 +462,7 @@ impl<T: 'static> Entity<T> {
         self.update(cx, |entity, cx| {
             *entity = value;
             cx.notify();
-        })
+        });
     }
 
     /// Updates the entity referenced by this handle with the given function if
@@ -548,7 +546,7 @@ impl AnyWeakEntity {
         self.entity_id
     }
 
-    /// Check if this weak handle can be upgraded, or if the entity has already been dropped
+    /// Check if this weak handle can be upgraded, or if the entity has already been dropped.
     pub fn is_upgradable(&self) -> bool {
         let ref_count = self
             .entity_ref_counts
@@ -573,7 +571,7 @@ impl AnyWeakEntity {
         Some(AnyEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
-            entity_map: self.entity_ref_counts.clone(),
+            entity_map: Weak::clone(&self.entity_ref_counts),
         })
     }
 
@@ -673,7 +671,7 @@ impl<T> Clone for WeakEntity<T> {
 }
 
 impl<T: 'static> WeakEntity<T> {
-    /// Upgrade this weak entity reference into a strong entity reference
+    /// Upgrade this weak entity reference into a strong entity reference.
     pub fn upgrade(&self) -> Option<Entity<T>> {
         Some(Entity { any_entity: self.any_entity.upgrade()?, entity_type: self.entity_type })
     }

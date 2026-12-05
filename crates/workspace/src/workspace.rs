@@ -5,7 +5,6 @@ use ed_actions::mode::Editor;
 use ed_actions::mode::Terminal;
 use ui::font;
 pub mod dock;
-pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
 mod modal_layer;
@@ -103,7 +102,6 @@ use gpui::point;
 use gpui::size;
 use gpui_util::TypeIdHashBuilder;
 #[allow(clippy::wildcard_imports)]
-pub use history_manager::*;
 pub use item::Item;
 pub use item::ItemHandle;
 pub use item::ProjectItem;
@@ -305,8 +303,6 @@ actions!(
         ResetOpenDocksSize,
         /// Resets all panes in the center group to equal sizes, preserving the split layout.
         ResetPaneSizes,
-        /// Reloads the application
-        Reload,
         /// Formats and saves the current file, regardless of the format_on_save setting.
         FormatAndSave,
         /// Saves the current file with a new name.
@@ -639,10 +635,8 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     theme_preview::init(cx);
     toast_layer::init(cx);
     persistence::init(app_state.fs.clone(), cx);
-    history_manager::init(app_state.fs.clone(), cx);
 
     cx.on_action(|_: &CloseWindow, cx| Workspace::close_global(cx))
-        .on_action(|_: &Reload, cx| reload(cx))
         .on_action(|action: &Open, cx: &mut App| {
             let app_state = AppState::global(cx);
             prompt_and_open_paths(
@@ -653,11 +647,10 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
             );
         })
         .on_action(|_: &OpenFiles, cx: &mut App| {
-            let directories = cx.can_select_mixed_files_and_dirs();
             let app_state = AppState::global(cx);
             prompt_and_open_paths(
                 app_state,
-                PathPromptOptions { files: true, directories, multiple: true, prompt: None },
+                PathPromptOptions { files: true, directories: true, multiple: true, prompt: None },
                 true,
                 cx,
             );
@@ -4250,17 +4243,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn update_history(&self, cx: &mut App) {
+    fn update_history(&self, cx: &App) {
         let Some(location) = self.project_location(cx) else {
             return;
         };
         if let Some(store) = ProjectsStore::try_global(cx) {
-            store.record_recent(location.clone(), cx);
-        }
-        if let Some(manager) = HistoryManager::global(cx) {
-            manager.update(cx, |this, cx| {
-                this.update_history(HistoryManagerEntry::new(&location.path_list()), cx);
-            });
+            store.record_recent(location, cx);
         }
     }
 
@@ -5456,24 +5444,6 @@ pub fn open_new(
             .ok();
         Ok(())
     })
-}
-
-pub fn reload(cx: &mut App) {
-    let mut workspace_windows =
-        cx.windows().into_iter().filter_map(|window| window.downcast::<Workspace>()).collect::<Vec<_>>();
-
-    // If multiple windows have unsaved changes, and need a save prompt,
-    // prompt in the active window before switching to a different window.
-    workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-
-    cx.spawn(async move |cx| {
-        if !prepare_windows_to_quit(&workspace_windows, cx).await {
-            return anyhow::Ok(());
-        }
-        cx.update(|cx| cx.restart());
-        anyhow::Ok(())
-    })
-    .detach_and_log_err(cx);
 }
 
 pub async fn prepare_windows_to_quit(workspace_windows: &[WindowHandle<Workspace>], cx: &mut AsyncApp) -> bool {

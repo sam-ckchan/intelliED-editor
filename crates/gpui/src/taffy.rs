@@ -2,7 +2,6 @@ use std::cmp;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::mem;
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;
@@ -46,7 +45,7 @@ type NodeMeasureFn = Box<MeasureFn>;
 struct NodeContext {
     measure: NodeMeasureFn,
 }
-pub struct TaffyLayoutEngine {
+pub(crate) struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
@@ -58,7 +57,7 @@ pub struct TaffyLayoutEngine {
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         TaffyLayoutEngine {
@@ -70,14 +69,14 @@ impl TaffyLayoutEngine {
         }
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.taffy.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
     }
 
-    pub fn request_layout(
+    pub(crate) fn request_layout(
         &mut self,
         style: Style,
         rem_size: Pixels,
@@ -97,7 +96,7 @@ impl TaffyLayoutEngine {
         }
     }
 
-    pub fn request_measured_layout(
+    pub(crate) fn request_measured_layout(
         &mut self,
         style: Style,
         rem_size: Pixels,
@@ -116,7 +115,7 @@ impl TaffyLayoutEngine {
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. Explicitly styled
     /// dimensions are preserved.
-    pub fn stretch_auto_size_to_fill(&mut self, id: LayoutId, size: Size<Pixels>, scale_factor: f32) {
+    pub(crate) fn stretch_auto_size_to_fill(&mut self, id: LayoutId, size: Size<Pixels>, scale_factor: f32) {
         let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
         let stretch_width = style.size.width.is_auto();
         let stretch_height = style.size.height.is_auto();
@@ -143,7 +142,7 @@ impl TaffyLayoutEngine {
             count += 1;
 
             // Count all of this child's children.
-            count += self.count_all_children(LayoutId(child))?
+            count += self.count_all_children(LayoutId(child))?;
         }
 
         Ok(count)
@@ -151,6 +150,7 @@ impl TaffyLayoutEngine {
 
     // Used to understand performance
     #[allow(dead_code)]
+    #[expect(clippy::print_stdout, clippy::use_debug, reason = "manual layout debugging helper")]
     fn max_depth(&self, depth: u32, parent: LayoutId) -> anyhow::Result<u32> {
         println!("{parent:?} at depth {depth} has {} children", self.taffy.child_count(parent.0));
 
@@ -177,7 +177,7 @@ impl TaffyLayoutEngine {
         Ok(edges)
     }
 
-    pub fn compute_layout(
+    pub(crate) fn compute_layout(
         &mut self,
         id: LayoutId,
         available_space: Size<AvailableSpace>,
@@ -319,7 +319,7 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).copied() {
             return layout;
         }
@@ -355,15 +355,15 @@ impl TaffyLayoutEngine {
     }
 }
 
-/// A unique identifier for a layout node, generated when requesting a layout from Taffy
+/// A unique identifier for a layout node, generated when requesting a layout from Taffy.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(transparent)]
 pub struct LayoutId(NodeId);
 
 impl LayoutId {
-    fn to_taffy_slice(node_ids: &[Self]) -> &[taffy::NodeId] {
+    const fn to_taffy_slice(node_ids: &[Self]) -> &[taffy::NodeId] {
         // SAFETY: LayoutId is repr(transparent) to taffy::tree::NodeId.
-        unsafe { mem::transmute::<&[LayoutId], &[taffy::NodeId]>(node_ids) }
+        unsafe { std::slice::from_raw_parts(node_ids.as_ptr().cast(), node_ids.len()) }
     }
 }
 
@@ -420,10 +420,8 @@ impl ToTaffy<style::Style> for Style {
             taffy::Line { start: placement.start.into(), end: placement.end.into() }
         }
 
-        fn to_grid_repeat<T: style::CheapCloneStr>(
-            unit: &Option<GridTemplate>,
-        ) -> Vec<taffy::GridTemplateComponent<T>> {
-            unit.map(|template| {
+        fn to_grid_repeat<T: style::CheapCloneStr>(unit: Option<GridTemplate>) -> Vec<taffy::GridTemplateComponent<T>> {
+            unit.map_or_default(|template| {
                 match template.min_size {
                     // grid-template-*: repeat(<number>, minmax(0, 1fr));
                     crate::GridTemplateMinSize::Zero => {
@@ -439,7 +437,6 @@ impl ToTaffy<style::Style> for Style {
                     }
                 }
             })
-            .unwrap_or_default()
         }
 
         style::Style {
@@ -455,20 +452,20 @@ impl ToTaffy<style::Style> for Style {
             margin: self.margin.to_taffy(rem_size, scale_factor),
             padding: self.padding.to_taffy(rem_size, scale_factor),
             border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
-            align_items: self.align_items.map(|x| x.into()),
-            align_self: self.align_self.map(|x| x.into()),
-            align_content: self.align_content.map(|x| x.into()),
-            justify_content: self.justify_content.map(|x| x.into()),
+            align_items: self.align_items.map(Into::into),
+            align_self: self.align_self.map(Into::into),
+            align_content: self.align_content.map(Into::into),
+            justify_content: self.justify_content.map(Into::into),
             gap: self.gap.to_taffy(rem_size, scale_factor),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
             flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
-            grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
-            grid_row: self.grid_location.as_ref().map(|location| to_grid_line(&location.row)).unwrap_or_default(),
-            grid_column: self.grid_location.as_ref().map(|location| to_grid_line(&location.column)).unwrap_or_default(),
+            grid_template_rows: to_grid_repeat(self.grid_rows),
+            grid_template_columns: to_grid_repeat(self.grid_cols),
+            grid_row: self.grid_location.as_ref().map_or_default(|location| to_grid_line(&location.row)),
+            grid_column: self.grid_location.as_ref().map_or_default(|location| to_grid_line(&location.column)),
             ..Default::default()
         }
     }
@@ -607,15 +604,15 @@ where
     }
 }
 
-/// The space available for an element to be laid out in
+/// The space available for an element to be laid out in.
 #[derive(Copy, Clone, Default, Debug, Eq, PartialEq)]
 pub enum AvailableSpace {
-    /// The amount of space available is the specified number of pixels
+    /// The amount of space available is the specified number of pixels.
     Definite(Pixels),
-    /// The amount of space available is indefinite and the node should be laid out under a min-content constraint
+    /// The amount of space available is indefinite and the node should be laid out under a min-content constraint.
     #[default]
     MinContent,
-    /// The amount of space available is indefinite and the node should be laid out under a max-content constraint
+    /// The amount of space available is indefinite and the node should be laid out under a max-content constraint.
     MaxContent,
 }
 

@@ -14,7 +14,7 @@ use lyon::path::Builder;
 use lyon::path::BuilderImpl;
 use lyon::path::Polygon;
 use lyon::path::builder::WithSvg;
-use lyon::path::traits::SvgPathBuilder;
+use lyon::path::traits::SvgPathBuilder as _;
 use lyon::tessellation::BuffersBuilder;
 pub use lyon::tessellation::FillOptions;
 use lyon::tessellation::FillTessellator;
@@ -30,11 +30,11 @@ use crate::Point;
 use crate::point;
 use crate::px;
 
-/// Style of the PathBuilder
+/// Style of the PathBuilder.
 pub enum PathStyle {
-    /// Stroke style
+    /// Stroke style.
     Stroke(StrokeOptions),
-    /// Fill style
+    /// Fill style.
     Fill(FillOptions),
 }
 
@@ -42,7 +42,7 @@ pub enum PathStyle {
 pub struct PathBuilder {
     raw: WithSvg<BuilderImpl>,
     transform: Option<Transform>,
-    /// PathStyle of the PathBuilder
+    /// PathStyle of the PathBuilder.
     pub style: PathStyle,
     dash_array: Option<Vec<Pixels>>,
 }
@@ -107,7 +107,7 @@ impl PathBuilder {
 
     /// Sets the dash array of the [`PathBuilder`].
     ///
-    /// [MDN](https://developer.mozilla.org/en-US/docs/Web/SVG/Reference/Attribute/stroke-dasharray)
+    /// [MDN](https://developer.mozilla.org/en-US/docs/Web/SVG/Reference/Attribute/stroke-dasharray).
     pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self {
         // If an odd number of values is provided, then the list of values is repeated to yield an even number of values.
         // Thus, 5,3,2 is equivalent to 5,3,2,5,3,2.
@@ -155,7 +155,7 @@ impl PathBuilder {
 
     /// Adds a polygon.
     pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
-        let points = points.iter().copied().map(|p| p.into()).collect::<Vec<_>>();
+        let points = points.iter().copied().map(Into::into).collect::<Vec<_>>();
         self.raw.add_polygon(Polygon { points: points.as_ref(), closed });
     }
 
@@ -177,7 +177,7 @@ impl PathBuilder {
         if let Some(transform) = self.transform {
             self.transform = Some(transform.then_translate(Vector2D::new(to.x.0, to.y.0)));
         } else {
-            self.transform = Some(Transform::translation(to.x.0, to.y.0))
+            self.transform = Some(Transform::translation(to.x.0, to.y.0));
         }
     }
 
@@ -215,11 +215,11 @@ impl PathBuilder {
 
         match self.style {
             PathStyle::Stroke(options) => Self::tessellate_stroke(self.dash_array, &path, &options),
-            PathStyle::Fill(options) => Self::tessellate_fill(&path, &options),
+            PathStyle::Fill(options) => Self::tessellate_fill(&path, options),
         }
     }
 
-    fn tessellate_fill(path: &path::Path, options: &FillOptions) -> Result<Path<Pixels>, Error> {
+    fn tessellate_fill(path: &path::Path, options: FillOptions) -> Result<Path<Pixels>, Error> {
         // Will contain the result of the tessellation.
         let mut buf: VertexBuffers<math::Point, u16> = VertexBuffers::new();
         let mut tessellator = FillTessellator::new();
@@ -227,7 +227,7 @@ impl PathBuilder {
         // Compute the tessellation.
         tessellator.tessellate_path(
             path,
-            options,
+            &options,
             &mut BuffersBuilder::new(&mut buf, |vertex: FillVertex| vertex.position()),
         )?;
 

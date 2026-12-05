@@ -4,6 +4,7 @@ use std::ops::Add;
 use std::ops::Range;
 use std::ops::Sub;
 use std::slice;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -21,6 +22,7 @@ use crate::Point;
 use crate::Radians;
 use crate::ScaledPixels;
 use crate::Size;
+use crate::Transformation;
 use crate::bounds_tree::BoundsTree;
 use crate::point;
 
@@ -56,8 +58,8 @@ pub struct Scene {
     pub paths: Vec<Path<ScaledPixels>>,
     pub underlines: Vec<Underline>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
-    pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
+    animations: Vec<SpriteAnimation>,
 }
 
 #[expect(missing_docs)]
@@ -71,8 +73,36 @@ impl Scene {
         self.quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
-        self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
+        self.animations.clear();
+    }
+
+    /// Inserts a sprite that [`Self::advance_animations`] keeps turning.
+    pub(crate) fn insert_animated_sprite(&mut self, mut sprite: MonochromeSprite, animation: SpriteAnimation) {
+        sprite.animation = self.animations.len() as u32 + 1;
+        let sprite_count = self.monochrome_sprites.len();
+        self.insert_primitive(sprite);
+        // A sprite that is clipped away isn't inserted.
+        if self.monochrome_sprites.len() > sprite_count {
+            self.animations.push(animation);
+        }
+    }
+
+    pub(crate) const fn has_animations(&self) -> bool {
+        !self.animations.is_empty()
+    }
+
+    /// Moves every animated sprite to its pose at `elapsed` time on the app's
+    /// synced animation clock, without the scene being rebuilt.
+    pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
+        for animation in &self.animations {
+            if let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) {
+                sprite.transformation = animation
+                    .base
+                    .turned(animation.period, elapsed)
+                    .into_matrix(animation.center, animation.scale_factor);
+            }
+        }
     }
 
     pub const fn len(&self) -> usize {
@@ -125,10 +155,6 @@ impl Scene {
                 sprite.order = order;
                 self.monochrome_sprites.push(*sprite);
             }
-            Primitive::SubpixelSprite(sprite) => {
-                sprite.order = order;
-                self.subpixel_sprites.push(*sprite);
-            }
             Primitive::PolychromeSprite(sprite) => {
                 sprite.order = order;
                 self.polychrome_sprites.push(*sprite);
@@ -140,7 +166,16 @@ impl Scene {
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Primitive(primitive) => {
+                    // Animation ids index the scene they were inserted into.
+                    if let Primitive::MonochromeSprite(sprite) = primitive
+                        && let Some(animation) = prev_scene.animations.get((sprite.animation as usize).wrapping_sub(1))
+                    {
+                        self.insert_animated_sprite(*sprite, *animation);
+                    } else {
+                        self.insert_primitive(primitive.clone());
+                    }
+                }
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -148,13 +183,23 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        self.shadows.sort_by_key(|shadow| shadow.order);
-        self.quads.sort_by_key(|quad| quad.order);
+        let keys = &mut Vec::new();
+        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        // Paths aren't `Copy` and there are few of them.
         self.paths.sort_by_key(|path| path.order);
-        self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites.sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
-        self.subpixel_sprites.sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
-        self.polychrome_sprites.sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
+        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
+        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| (sprite.order, sprite.tile.texture_id.index));
+        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| (sprite.order, sprite.tile.texture_id.index));
+
+        // Sorting moved the sprites, so animations learn where theirs ended up.
+        if !self.animations.is_empty() {
+            for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut((sprite.animation as usize).wrapping_sub(1)) {
+                    animation.sprite_index = index;
+                }
+            }
+        }
     }
 
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
@@ -169,8 +214,6 @@ impl Scene {
             underlines_iter: self.underlines.iter().peekable(),
             monochrome_sprites_start: 0,
             monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
         }
@@ -186,7 +229,6 @@ pub(crate) enum PrimitiveKind {
     Path,
     Underline,
     MonochromeSprite,
-    SubpixelSprite,
     PolychromeSprite,
 }
 
@@ -204,7 +246,6 @@ pub enum Primitive {
     Path(Path<ScaledPixels>),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),
-    SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
 }
 
@@ -217,7 +258,6 @@ impl Primitive {
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
-            Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
         }
     }
@@ -229,7 +269,6 @@ impl Primitive {
             Primitive::Path(path) => &path.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
-            Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
         }
     }
@@ -246,8 +285,6 @@ struct BatchIterator<'a> {
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites_start: usize,
     monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
-    subpixel_sprites_start: usize,
-    subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
 }
@@ -262,7 +299,6 @@ impl Iterator for BatchIterator<'_> {
             (self.paths_iter.peek().map(|q| q.order), PrimitiveKind::Path),
             (self.underlines_iter.peek().map(|u| u.order), PrimitiveKind::Underline),
             (self.monochrome_sprites_iter.peek().map(|s| s.order), PrimitiveKind::MonochromeSprite),
-            (self.subpixel_sprites_iter.peek().map(|s| s.order), PrimitiveKind::SubpixelSprite),
             (self.polychrome_sprites_iter.peek().map(|s| s.order), PrimitiveKind::PolychromeSprite),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -321,7 +357,8 @@ impl Iterator for BatchIterator<'_> {
                 Some(PrimitiveBatch::Underlines(underlines_start..underlines_end))
             }
             PrimitiveKind::MonochromeSprite => {
-                let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
+                let texture_id =
+                    self.monochrome_sprites_iter.peek().expect("batch kind came from a peeked sprite").tile.texture_id;
                 let sprites_start = self.monochrome_sprites_start;
                 let mut sprites_end = sprites_start + 1;
                 self.monochrome_sprites_iter.next();
@@ -337,25 +374,9 @@ impl Iterator for BatchIterator<'_> {
                 self.monochrome_sprites_start = sprites_end;
                 Some(PrimitiveBatch::MonochromeSprites { texture_id, range: sprites_start..sprites_end })
             }
-            PrimitiveKind::SubpixelSprite => {
-                let texture_id = self.subpixel_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.subpixel_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.subpixel_sprites_iter.next();
-                while self
-                    .subpixel_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.subpixel_sprites_start = sprites_end;
-                Some(PrimitiveBatch::SubpixelSprites { texture_id, range: sprites_start..sprites_end })
-            }
             PrimitiveKind::PolychromeSprite => {
-                let texture_id = self.polychrome_sprites_iter.peek().unwrap().tile.texture_id;
+                let texture_id =
+                    self.polychrome_sprites_iter.peek().expect("batch kind came from a peeked sprite").tile.texture_id;
                 let sprites_start = self.polychrome_sprites_start;
                 let mut sprites_end = sprites_start + 1;
                 self.polychrome_sprites_iter.next();
@@ -382,19 +403,8 @@ pub enum PrimitiveBatch {
     Quads(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
-    MonochromeSprites {
-        texture_id: AtlasTextureId,
-        range: Range<usize>,
-    },
-    #[allow(dead_code)]
-    SubpixelSprites {
-        texture_id: AtlasTextureId,
-        range: Range<usize>,
-    },
-    PolychromeSprites {
-        texture_id: AtlasTextureId,
-        range: Range<usize>,
-    },
+    MonochromeSprites { texture_id: AtlasTextureId, range: Range<usize> },
+    PolychromeSprites { texture_id: AtlasTextureId, range: Range<usize> },
 }
 
 impl PrimitiveBatch {
@@ -407,9 +417,6 @@ impl PrimitiveBatch {
             Self::Underlines(range) => format!("underlines ({})", range.len()),
             Self::MonochromeSprites { texture_id, range } => {
                 format!("monochrome sprites ({}) on atlas {}", range.len(), texture_id.index)
-            }
-            Self::SubpixelSprites { texture_id, range } => {
-                format!("subpixel sprites ({}) on atlas {}", range.len(), texture_id.index)
             }
             Self::PolychromeSprites { texture_id, range } => {
                 format!("polychrome sprites ({}) on atlas {}", range.len(), texture_id.index)
@@ -496,9 +503,9 @@ pub enum BorderStyle {
 #[repr(C)]
 pub struct TransformationMatrix {
     /// 2x2 matrix containing rotation and scale,
-    /// stored row-major
+    /// stored row-major.
     pub rotation_scale: [[f32; 2]; 2],
-    /// translation vector
+    /// translation vector.
     pub translation: [f32; 2],
 }
 
@@ -510,12 +517,12 @@ impl TransformationMatrix {
         Self { rotation_scale: [[1.0, 0.0], [0.0, 1.0]], translation: [0.0, 0.0] }
     }
 
-    /// Move the origin by a given point
+    /// Move the origin by a given point.
     pub fn translate(self, point: Point<ScaledPixels>) -> Self {
         self.compose(Self { rotation_scale: [[1.0, 0.0], [0.0, 1.0]], translation: [point.x.0, point.y.0] })
     }
 
-    /// Clockwise rotation in radians around the origin
+    /// Clockwise rotation in radians around the origin.
     pub fn rotate(self, angle: Radians) -> Self {
         self.compose(Self {
             rotation_scale: [[angle.0.cos(), -angle.0.sin()], [angle.0.sin(), angle.0.cos()]],
@@ -523,7 +530,7 @@ impl TransformationMatrix {
         })
     }
 
-    /// Scale around the origin
+    /// Scale around the origin.
     pub fn scale(self, size: Size<f32>) -> Self {
         self.compose(Self { rotation_scale: [[size.width, 0.0], [0.0, size.height]], translation: [0.0, 0.0] })
     }
@@ -563,7 +570,7 @@ impl TransformationMatrix {
         }
     }
 
-    /// Apply transformation to a point, mainly useful for debugging
+    /// Apply transformation to a point, mainly useful for debugging.
     pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
         let input = [point.x.0, point.y.0];
         let mut output = self.translation;
@@ -587,36 +594,37 @@ impl Default for TransformationMatrix {
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    /// One more than the index of the sprite's [`SpriteAnimation`] in its scene, or 0 for none.
+    /// It sits in the instance's alignment padding; renderers ignore it.
+    pub animation: u32,
     pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+}
+
+/// A continuous rotation the window applies to a sprite right before every
+/// present, so the scene can be presented again without being redrawn.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SpriteAnimation {
+    base: Transformation,
+    period: Duration,
+    center: Point<Pixels>,
+    scale_factor: f32,
+    sprite_index: usize,
+}
+
+impl SpriteAnimation {
+    /// `period` must not be zero.
+    pub(crate) const fn new(base: Transformation, period: Duration, center: Point<Pixels>, scale_factor: f32) -> Self {
+        Self { base, period, center, scale_factor, sprite_index: usize::MAX }
+    }
 }
 
 impl From<MonochromeSprite> for Primitive {
     fn from(sprite: MonochromeSprite) -> Self {
         Primitive::MonochromeSprite(sprite)
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct SubpixelSprite {
-    pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
-    pub tile: AtlasTile,
-    pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ContentMask<ScaledPixels>,
-    pub color: Hsla,
-    pub transformation: TransformationMatrix,
-}
-
-impl From<SubpixelSprite> for Primitive {
-    fn from(sprite: SubpixelSprite) -> Self {
-        Primitive::SubpixelSprite(sprite)
     }
 }
 
@@ -769,5 +777,153 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+/// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
+/// primitive into place once. Primitives are large, so a comparison sort that shuffles them
+/// directly spends most of its time copying. Ties keep insertion order, as `sort_by_key`
+/// does, because the index is part of what is sorted.
+fn sort_in_place<T: Copy>(primitives: &mut [T], keys: &mut Vec<(u64, u32)>, key: impl Fn(&T) -> (u32, u32)) {
+    if primitives.is_sorted_by_key(&key) {
+        return;
+    }
+    keys.clear();
+    keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
+        let (major, minor) = key(primitive);
+        ((u64::from(major) << 32) | u64::from(minor), index as u32)
+    }));
+    keys.sort_unstable();
+
+    // `keys[target].1` is the source index for `target`. Follow each cycle of that
+    // permutation, marking visited slots by pointing them at themselves.
+    for start in 0..primitives.len() {
+        if keys[start].1 as usize == start {
+            continue;
+        }
+        let displaced = primitives[start];
+        let mut target = start;
+        loop {
+            let source = keys[target].1 as usize;
+            keys[target].1 = target as u32;
+            if source == start {
+                primitives[target] = displaced;
+                break;
+            }
+            primitives[target] = primitives[source];
+            target = source;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::MonochromeSprite;
+    use super::Scene;
+    use super::SpriteAnimation;
+    use super::TransformationMatrix;
+    use super::sort_in_place;
+    use crate::AtlasTextureId;
+    use crate::AtlasTextureKind;
+    use crate::AtlasTile;
+    use crate::Bounds;
+    use crate::ContentMask;
+    use crate::DevicePixels;
+    use crate::Hsla;
+    use crate::ScaledPixels;
+    use crate::TileId;
+    use crate::Transformation;
+    use crate::point;
+    use crate::px;
+    use crate::size;
+
+    fn sprite(x: f32, visible: bool) -> MonochromeSprite {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(16.), ScaledPixels(16.)),
+        };
+        MonochromeSprite {
+            order: 0,
+            animation: 0,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId { index: 0, kind: AtlasTextureKind::Monochrome },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::<DevicePixels>::default(),
+            },
+            bounds,
+            content_mask: ContentMask { bounds: if visible { bounds } else { Bounds::default() } },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn spin() -> SpriteAnimation {
+        SpriteAnimation::new(Transformation::default(), Duration::from_secs(2), point(px(0.), px(0.)), 1.)
+    }
+
+    fn animated_sprite_xs(scene: &Scene) -> Vec<f32> {
+        scene
+            .monochrome_sprites
+            .iter()
+            .filter(|sprite| sprite.animation != 0)
+            .map(|sprite| sprite.bounds.origin.x.0)
+            .collect()
+    }
+
+    #[test]
+    fn animated_sprites_turn_in_place_and_survive_replay() {
+        let mut scene = Scene::default();
+        // Overlapping sprites get increasing orders, so sorting keeps this order.
+        scene.insert_primitive(sprite(0., true));
+        scene.insert_animated_sprite(sprite(100., false), spin());
+        scene.insert_animated_sprite(sprite(4., true), spin());
+        scene.insert_primitive(sprite(8., true));
+        assert!(scene.has_animations());
+        assert_eq!(animated_sprite_xs(&scene), [4.], "a clipped sprite takes no animation");
+
+        // A cached view's primitives are replayed into the next scene, where
+        // animation ids are assigned afresh.
+        let mut next = Scene::default();
+        next.insert_animated_sprite(sprite(200., true), spin());
+        next.replay(0..scene.len(), &scene);
+        next.finish();
+        assert_eq!(animated_sprite_xs(&next), [200., 4.]);
+
+        // A quarter turn: only the animated sprites move.
+        next.advance_animations(Duration::from_millis(500));
+        for sprite in &next.monochrome_sprites {
+            let [[cos, _], [sin, _]] = sprite.transformation.rotation_scale;
+            let expected = if sprite.animation == 0 { (1., 0.) } else { (0., 1.) };
+            assert!((cos - expected.0).abs() < 1e-5 && (sin - expected.1).abs() < 1e-5);
+        }
+
+        next.clear();
+        assert!(!next.has_animations());
+    }
+
+    #[test]
+    fn sort_in_place_matches_stable_sort_by_key() {
+        // (key, id) pairs; ties on key must keep id order.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut items: Vec<(u32, u32)> = (0..500)
+            .map(|id| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed % 37, id)
+            })
+            .collect();
+        let mut expected = items.clone();
+        expected.sort_by_key(|item| item.0);
+
+        sort_in_place(&mut items, &mut Vec::new(), |item| (item.0, 0));
+        assert_eq!(items, expected);
+
+        // Already sorted input is left alone.
+        sort_in_place(&mut items, &mut Vec::new(), |item| (item.0, 0));
+        assert_eq!(items, expected);
     }
 }

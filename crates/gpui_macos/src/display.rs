@@ -22,6 +22,7 @@ use objc2_core_graphics::CGError;
 use objc2_core_graphics::CGGetActiveDisplayList;
 use uuid::Uuid;
 
+use crate::ns::NSPoint;
 use crate::ns::NSRect;
 use crate::ns::NSUInteger;
 use crate::ns::array_iter;
@@ -37,13 +38,13 @@ unsafe impl Send for MacDisplay {}
 
 impl MacDisplay {
     /// Get the screen with the given [`DisplayId`].
-    pub fn find_by_id(id: DisplayId) -> Option<Self> {
+    pub(crate) fn find_by_id(id: DisplayId) -> Option<Self> {
         Self::all().find(|screen| screen.id() == id)
     }
 
     /// Get the primary screen - the one with the menu bar, and whose bottom left
     /// corner is at the origin of the AppKit coordinate system.
-    pub fn primary() -> Self {
+    pub(crate) fn primary() -> Self {
         // Instead of iterating through all active systems displays via `all()` we use the first
         // NSScreen and gets its CGDirectDisplayID, because we can't be sure that `CGGetActiveDisplayList`
         // will always return a list of active displays (machine might be sleeping).
@@ -57,12 +58,21 @@ impl MacDisplay {
         }
     }
 
-    /// The screen the user is working on (`NSScreen.mainScreen`): the key
-    /// window's screen, else the one whose menu bar is active. `None` without
-    /// a window server connection.
-    pub fn main() -> Option<Self> {
+    /// The screen the user is working on: the one under the mouse cursor,
+    /// else `NSScreen.mainScreen`. Not `mainScreen` first: without a key
+    /// window (e.g. at launch) it is the menu bar's screen, which stays on the
+    /// primary display unless displays have separate Spaces. `None` without a
+    /// window server connection.
+    pub(crate) fn main() -> Option<Self> {
         unsafe {
-            let screen: id = msg_send![class!(NSScreen), mainScreen];
+            let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let screens: id = msg_send![class!(NSScreen), screens];
+            let screen = array_iter(screens)
+                .find(|&screen| {
+                    let frame: NSRect = msg_send![screen, frame];
+                    contains_point(frame, mouse)
+                })
+                .unwrap_or_else(|| msg_send![class!(NSScreen), mainScreen]);
             (screen != nil).then(|| Self::for_screen(screen))
         }
     }
@@ -81,7 +91,7 @@ impl MacDisplay {
     ///
     /// Empty if the system can't list them, e.g. without a window server
     /// connection.
-    pub fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         // We're assuming there aren't more than 32 displays connected to the system.
         let mut displays = Vec::with_capacity(32);
         let mut display_count = 0;
@@ -93,11 +103,29 @@ impl MacDisplay {
         if result == CGError::Success {
             // SAFETY: `CGGetActiveDisplayList` initialized `display_count`
             // entries, at most the capacity it was given.
-            unsafe { displays.set_len(display_count as usize) };
+            unsafe {
+                displays.set_len(display_count as usize);
+            }
         } else {
             log::error!("Failed to get active display list. Result: {}", result.0);
         }
         displays.into_iter().map(MacDisplay)
+    }
+
+    /// Find the NSScreen corresponding to this display.
+    unsafe fn get_nsscreen(&self) -> id {
+        let screens: id = unsafe { msg_send![class!(NSScreen), screens] };
+        let screen_number_key: id = unsafe { ns_string("NSScreenNumber") };
+
+        for screen in unsafe { array_iter(screens) } {
+            let device_description: id = unsafe { msg_send![screen, deviceDescription] };
+            let screen_number: id = unsafe { msg_send![device_description, objectForKey: screen_number_key] };
+            let screen_id: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
+            if screen_id as CGDirectDisplayID == self.0 {
+                return screen;
+            }
+        }
+        nil
     }
 }
 
@@ -183,36 +211,50 @@ impl PlatformDisplay for MacDisplay {
             }
         };
         refresh_interval_from_hz(screen_hertz).or_else(|| {
-            CGDisplayCopyDisplayMode(self.0)
-                .and_then(|mode| refresh_interval_from_hz(CGDisplayMode::refresh_rate(Some(&mode))))
+            let mode = CGDisplayCopyDisplayMode(self.0)?;
+            refresh_interval_from_hz(CGDisplayMode::refresh_rate(Some(&mode)))
         })
     }
 }
 
-impl MacDisplay {
-    /// Find the NSScreen corresponding to this display
-    unsafe fn get_nsscreen(&self) -> id {
-        let screens: id = unsafe { msg_send![class!(NSScreen), screens] };
-        let screen_number_key: id = unsafe { ns_string("NSScreenNumber") };
-
-        for screen in unsafe { array_iter(screens) } {
-            let device_description: id = unsafe { msg_send![screen, deviceDescription] };
-            let screen_number: id = unsafe { msg_send![device_description, objectForKey: screen_number_key] };
-            let screen_id: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
-            if screen_id as CGDirectDisplayID == self.0 {
-                return screen;
-            }
-        }
-        nil
-    }
+/// Whether AppKit's bottom-left-origin `frame` contains `point`, matching
+/// `NSMouseInRect` (unflipped): the top edge is in, the bottom edge is not, so
+/// a cursor on the boundary between two stacked screens belongs to one.
+fn contains_point(frame: NSRect, point: NSPoint) -> bool {
+    point.x >= frame.origin.x
+        && point.x < frame.origin.x + frame.size.width
+        && point.y > frame.origin.y
+        && point.y <= frame.origin.y + frame.size.height
 }
 
 #[cfg(test)]
 mod tests {
+    use objc2_foundation::NSSize;
+
     use super::MacDisplay;
+    use super::contains_point;
+    use crate::ns::NSPoint;
+    use crate::ns::NSRect;
 
     #[test]
-    fn test_main_display_is_an_active_display() {
+    fn contains_point_works() {
+        // A second display to the right of and above the primary one.
+        let primary = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1728., 1117.));
+        let second = NSRect::new(NSPoint::new(1728., -323.), NSSize::new(2560., 1440.));
+        let on_second = NSPoint::new(2946., -267.);
+        assert!(contains_point(second, on_second));
+        assert!(!contains_point(primary, on_second));
+        // Shared vertical edge: belongs to the right screen only.
+        let edge = NSPoint::new(1728., 500.);
+        assert!(contains_point(second, edge));
+        assert!(!contains_point(primary, edge));
+        // Top edge in, bottom edge out.
+        assert!(contains_point(primary, NSPoint::new(10., 1117.)));
+        assert!(!contains_point(primary, NSPoint::new(10., 0.)));
+    }
+
+    #[test]
+    fn main_display_is_an_active_display() {
         // `None` without a window server connection (e.g. headless CI).
         if let Some(main) = MacDisplay::main() {
             assert!(MacDisplay::all().any(|display| display.0 == main.0), "{}", main.0);
