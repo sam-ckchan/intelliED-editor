@@ -30,7 +30,8 @@ missing client is an error naming the `brew install` that provides it.
   (defaults to `kind host`), host, port (follows the kind's default while
   untouched), user, password (masked; editing shows the saved one), database
   (optional for MySQL and ClickHouse). Test Connection runs `SELECT 1`. A
-  ClickHouse host may be a full `http(s)://` URL.
+  ClickHouse host may be a full `http(s)://` URL;
+  a bare host uses `https` on ports 443 and 8443, `http` otherwise.
 - Delete asks first and removes the Keychain password; the database is not
   touched.
 

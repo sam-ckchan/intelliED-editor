@@ -172,12 +172,7 @@ pub fn invocation(kind: DbKind, params: &ConnectionParams, sql: &str, scratch_di
             Invocation { args, env: Vec::new(), stdin: sql.to_string(), credentials_file: Some((credentials, file)) }
         }
         DbKind::ClickHouse => {
-            let base = if params.host.starts_with("http://") || params.host.starts_with("https://") {
-                params.host.trim_end_matches('/').to_string()
-            } else {
-                format!("http://{}:{}", params.host, params.port)
-            };
-            let mut url = format!("{base}/?default_format=TabSeparatedWithNames");
+            let mut url = format!("{}/?default_format=TabSeparatedWithNames", clickhouse_base_url(params));
             if !params.database.is_empty() {
                 write!(url, "&database={}", percent_encode(&params.database)).ok();
             }
@@ -198,6 +193,16 @@ pub fn invocation(kind: DbKind, params: &ConnectionParams, sql: &str, scratch_di
             Invocation { args, env: Vec::new(), stdin: config, credentials_file: None }
         }
     }
+}
+
+/// The HTTP interface's base URL. A bare host on ClickHouse's TLS ports (443, 8443)
+/// gets `https`, as the JDBC driver does; plain `http` there gets an empty reply.
+fn clickhouse_base_url(params: &ConnectionParams) -> String {
+    if params.host.starts_with("http://") || params.host.starts_with("https://") {
+        return params.host.trim_end_matches('/').to_string();
+    }
+    let scheme = if matches!(params.port, 443 | 8443) { "https" } else { "http" };
+    format!("{scheme}://{}:{}", params.host, params.port)
 }
 
 /// A double-quoted curl config value.
@@ -679,6 +684,15 @@ mod tests {
             Path::new("/tmp"),
         );
         assert!(https.stdin.contains("url = \"https://ch.example/?default_format=TabSeparatedWithNames\""));
+    }
+
+    #[test]
+    fn test_clickhouse_base_url_uses_https_on_tls_ports() {
+        let url = |host: &str, port| clickhouse_base_url(&ConnectionParams { host: host.into(), port, ..params() });
+        assert_eq!(url("ch.dev", 8123), "http://ch.dev:8123");
+        assert_eq!(url("ch.dev", 443), "https://ch.dev:443");
+        assert_eq!(url("ch.dev", 8443), "https://ch.dev:8443");
+        assert_eq!(url("http://ch.dev:443/", 443), "http://ch.dev:443");
     }
 
     #[test]
