@@ -7,6 +7,8 @@
 ## Last synced
 
 - `upstream/neo` at `8e3a4772` (2026-11-11). Checked 2026-11-16: no new commits.
+- 2026-12-05: upstream moved its work to `upstream/main` (built on `neo`'s `8e3a4772`). Only its macOS
+  optimization work was taken, up to `f9087186`: see `research/macos-upgrade.md`.
 
 ## How to sync
 

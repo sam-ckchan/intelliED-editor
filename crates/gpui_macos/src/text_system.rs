@@ -612,6 +612,7 @@ mod tests {
     use gpui::PlatformTextSystem as _;
     use gpui::font;
     use gpui::px;
+    use objc2_core_foundation::CFRetained;
 
     use super::AppleTextSystem;
     use super::MAX_SIZED_FONTS;
@@ -621,16 +622,20 @@ mod tests {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Menlo")).unwrap();
         let runs = [FontRun { font_id, len: 2 }, FontRun { font_id, len: 3 }];
+        let sized_fonts = || {
+            let state = fonts.0.read();
+            let mut sized: Vec<_> =
+                state.sized_fonts.iter().map(|(key, font)| (*key, CFRetained::as_ptr(&font.0))).collect();
+            sized.sort_by_key(|((font_id, size), _)| (font_id.0, *size));
+            sized
+        };
         fonts.layout_line("fi fl", px(16.), &runs);
-        let first: Vec<_> = fonts.0.read().sized_fonts.iter().map(|(key, font)| (*key, &*font.0 as *const _)).collect();
+        let first = sized_fonts();
         fonts.layout_line("fi fl", px(16.), &runs);
 
         // The exact size, and its `next_up()` neighbour for the second run.
         assert_eq!(first.len(), 2);
-        let state = fonts.0.read();
-        for (key, font) in first {
-            assert!(std::ptr::eq(&*state.sized_fonts[&key].0, font));
-        }
+        assert_eq!(sized_fonts(), first);
     }
 
     #[test]

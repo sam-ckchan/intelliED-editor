@@ -40,7 +40,8 @@ or UNC prefixes. There is no path-style abstraction; code uses
   `cli_default_open_behavior` setting; open requests, Open, and Open Recent
   add to the existing window unless the action asks for a new one. New
   windows show the Launchpad.
-- Quit and restart never ask for confirmation (unsaved changes still prompt).
+- Quit never asks for confirmation (unsaved changes still prompt). There is
+  no app restart and no `workspace::Reload`.
 - Open and Save As use the system dialogs.
 - Terminals, tasks, and environment capture only understand
   POSIX shells (sh/bash/zsh) and fish. Any other shell is treated as POSIX;
@@ -240,9 +241,11 @@ from the installed app only resolve the panic location itself.
 - Glyphs are always rasterized as grayscale coverage masks (monochrome atlas)
   or colour emoji (polychrome atlas). There is no subpixel/LCD text pipeline
   and no text rendering mode setting.
-- The window-sized path render targets are allocated by the first frame that
-  draws paths and released when the drawable size changes, so a window without
-  paths holds none.
+- The window-sized path render targets (about 33 MB at 4K) are allocated by
+  the first frame that draws paths. They are released when the drawable size
+  changes, 10s after the last frame that drew a path, and at once when the
+  window goes idle with no path on screen, so a window without paths holds
+  none.
 - A sprite larger than the 16,384 px atlas limit in either dimension is not
   rendered and allocates no atlas page.
 - The keyboard layout is read once per run: key translation and

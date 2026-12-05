@@ -1395,7 +1395,6 @@ mod tests {
     use gpui::Scene;
     use gpui::size;
     use objc2::rc::Retained;
-    use objc2_metal::MTLTexture as _;
 
     use super::DisplayLinkMode;
     use super::MetalRenderer;

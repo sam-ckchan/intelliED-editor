@@ -36,3 +36,17 @@ No `postage`. Pick by shape:
 `Worktree::refresh_entries_for_paths` / `add_path_prefix_to_scan` return a
 `oneshot::Receiver<()>` that resolves (with `Canceled`) once the scanner has
 processed the request. Callers that don't wait `drop` it explicitly.
+
+# Executors
+
+- Tasks are `async_task` tasks dispatched straight to GCD. `gpui::executor`
+  owns `Task`, `Priority`, and both executors; `PlatformDispatcher` is the only
+  seam (main queue, global queues by priority, `dispatch_after`).
+  There is no scheduler crate, scheduler trait, or test scheduler.
+- Dropping a `Task` cancels it; `detach` lets it finish.
+- Foreground tasks run in spawn order on the main thread. A foreground future
+  polled or dropped off its spawning thread panics.
+- A timer is a single task whose first schedule is the delayed dispatch.
+- No dedicated-thread executors and no fallible (cancel-as-`None`) tasks.
+- Processes, pipes, files and sockets go through `async_macos` (GCD dispatch
+  sources); there is no smol / async-io reactor thread.
