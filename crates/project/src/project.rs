@@ -11,6 +11,7 @@ pub mod buffer_store;
 pub mod color_extractor;
 pub mod git_store;
 pub mod image_store;
+pub mod java_navigation;
 pub mod library;
 pub mod lsp_command;
 pub mod lsp_store;
@@ -1756,6 +1757,10 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
         let position = position.to_point_utf16(buffer.read(cx));
+        // Java has no language server; its names are resolved from imports and source folders.
+        if buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Java") {
+            return self.java_definitions(buffer, position, cx);
+        }
         self.lsp_store.update(cx, |lsp_store, cx| lsp_store.definitions(buffer, position, cx))
     }
 

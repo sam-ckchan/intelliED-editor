@@ -286,6 +286,29 @@
 - Structure comes from `outline.scm` (`document_symbols` off): types, fields
   (one row per declarator), enum constants, and methods / constructors shown
   with their whole parameter list, `handle(List<String> ids, int retries)`.
+- Go to definition (cmd-click, cmd-hover underline) resolves names without a
+  server (`project::java_navigation`), from the `package` / `import` lines:
+  explicit imports, nested types (`Outer.Inner`, an import of a nested type),
+  types declared in the same file, the same package, then wildcard imports.
+  `Type.member` and static imports resolve the member (method, field, enum
+  constant) declared in that type. `obj.method()` on a variable is not
+  resolved yet.
+  - A fully qualified name is looked up as `<package path>/<Class>.java` under
+    every project `src/<set>/java` folder (from the worktrees, no Gradle), then
+    under sibling repositories of the project's folders,
+    `../<repo>/<module>/src/main/java` or `../<repo>/src/main/java`: a local
+    clone of a dependency, such as core-ng next to ub-project, is found with no
+    configuration. `java.*`, `javax.*`, `jdk.*` have no source and resolve to
+    nothing.
+  - The declaration inside the file comes from its outline, so the cursor lands
+    on the type or member name. Buffers opened for this are parsed at once
+    (they would otherwise defer parsing until shown).
+  - A sibling repository opens as a read-only library worktree named after it
+    (`JavaSourcesLibraryProvider`, only for repositories that resolved a name).
+    Once per session, if the repository's latest tag differs from the version
+    the project pins for that module in `gradle/libs.versions.toml`, a toast
+    says so (`core-ng-project is at 9.7.0, but this project uses core-ng
+    9.6.7`).
 - Saving changes nothing: no format on save, no trailing-whitespace or final
   newline fixes, so files shared with IntelliJ users don't pick up whitespace
   diffs.

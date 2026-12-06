@@ -74,6 +74,7 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, cx: &mut App) {
         project::ManifestProvidersStore::global(cx).register(provider);
     }
     LibraryProviders::register(Arc::new(CargoLibraryProvider), cx);
+    LibraryProviders::register(Arc::new(project::java_navigation::JavaSourcesLibraryProvider), cx);
 }
 
 /// Everything that defines a language; each language module builds its own.
