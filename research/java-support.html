@@ -41,7 +41,7 @@
 <p class="sub">Research and decision record · 2026-12-06 · measured on ub-project (HEAD <code>a36ae8423b</code>) and core-ng-project (tag <code>9.6.7</code>)</p>
 
 <div class="card decision">
-  <h3 style="margin-top:0">Decision (proposed)</h3>
+  <h3 style="margin-top:0">Decision (accepted 2026-12-06)</h3>
   <p><b>Build Java navigation without a language server first:</b> a tree-sitter Java grammar plus an
   in-process index of class names to source files. Your core-ng clone is registered as an external source root,
   so clicking a <code>core.framework.*</code> class opens the file in the clone. Keep jdtls (Eclipse's Java language
@@ -224,14 +224,11 @@ Structure (outline), bracket matching, indentation and text objects. <code>spec/
     documents, redirected to the clone for mapped packages.</li>
 </ol>
 
-<h2>6. Open questions for you</h2>
+<h2>6. Answers (2026-12-06)</h2>
 <ul>
-  <li><b>Read-only or editable:</b> should core-ng files opened from ub-project be read-only library files (proposed), or
-    editable like IntelliJ's <code>includeBuild</code>?</li>
-  <li><b>Usages:</b> is cmd-click navigation enough, or do you rely on Find Usages across ub-project often enough that
-    option B is worth its ~1.4 GB?</li>
-  <li><b>Other local repos:</b> are there other libraries you keep local clones of, besides core-ng, that the mapping
-    should cover from the start?</li>
+  <li><b>core-ng files from ub-project:</b> read-only library files.</li>
+  <li><b>Find Usages:</b> not needed for now, so jdtls (option B) is not built; cmd-click navigation is the scope.</li>
+  <li><b>Other local clones:</b> none; core-ng is the only mapping.</li>
 </ul>
 
 <h2>Appendix: method</h2>
