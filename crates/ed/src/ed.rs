@@ -490,10 +490,8 @@ fn open_about_window(cx: &mut App) {
 
     impl AboutWindow {
         fn new(cx: &mut Context<Self>) -> Self {
-            let app_name = "intelliED";
-            let version = env!("CARGO_PKG_VERSION");
-
-            let message: SharedString = format!("{app_name} {version}").into();
+            // No version: every build replaces the last, so there is no history to tell apart.
+            let message = SharedString::new_static("intelliED");
 
             Self {
                 ok_focus_handle: cx.focus_handle(),

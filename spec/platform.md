@@ -122,9 +122,10 @@ or UNC prefixes. There is no path-style abstraction; code uses
   bundle identifier `dev.intellied`, menu/About name `intelliED`. It must not share any user
   data, bundle identity, or single-instance state with an installed upstream Zed.
   `paths::APP_NAME` must equal the binary name (compile-time assert).
-- The About window is compact: app icon, `intelliED <version>` headline, and a
-  single centered OK button (Enter/Escape close it). No separate version
-  label and no Copy button.
+- The About window is compact: app icon, `intelliED` headline, and a
+  single centered OK button (Enter/Escape close it). There is no version
+  anywhere (About, `Info.plist`, the log): every build replaces the last, so
+  there is no history to tell apart. No Copy button.
 - User directories follow the XDG layout; nothing is written under
   `~/Library`. Each base honours its `XDG_*_HOME` variable when absolute:
   - data (`projects.json`) `~/.local/share/intelliED`
@@ -203,8 +204,8 @@ from the installed app only resolve the panic location itself.
 ## Packaging
 
 - `release.fish` builds `target/release/intelliED.app` for the host Mac: the `intelliED`
-  binary in `Contents/MacOS`, `crates/ed/resources/Info.plist` with the
-  Cargo.toml version, an icon generated from `app-icon@2x.png`, and `Document.icns`.
+  binary in `Contents/MacOS`, `crates/ed/resources/Info.plist` (no version
+  keys), an icon generated from `app-icon@2x.png`, and `Document.icns`.
 - `release.fish` signs the bundle with a self-signed keychain identity
   (`intelliED-local`, or `ED_SIGN_IDENTITY`) and stops with setup instructions when it is
   missing. A stable signature keeps macOS privacy grants across rebuilds; ad-hoc
