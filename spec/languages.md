@@ -291,10 +291,22 @@
   explicit imports, nested types (`Outer.Inner`, an import of a nested type),
   types declared in the same file, the same package, then wildcard imports.
   `Type.member` and static imports resolve the member (method, field, enum
-  constant) declared in that type. `obj.method()` on a variable is not
-  resolved yet.
+  constant) declared in that type.
+  - `variable.member` goes through the variable's declared type: the nearest
+    field, parameter, local, for-each, catch or pattern declaration of that
+    name before the click (else the first after it, a field declared below),
+    generics and arrays dropped; `var x = new Foo()` takes `Foo`.
+  - A bare name or `this.name` is looked up in the file's outline (any type in
+    the file); a bare name that isn't a call and has a declaration in the file
+    jumps to that local, parameter or field.
+  - A member not declared in its type is looked up in what the type extends
+    or implements, resolved with that file's imports, nearest first (at most 16
+    types visited). Chained calls (`a.b().c()`) are not resolved: they need
+    type inference.
   - A fully qualified name is looked up as `<package path>/<Class>.java` under
-    every project `src/<set>/java` folder (from the worktrees, no Gradle), then
+    every project `src/<set>/java` folder (found in the worktrees, the file
+    checked on disk since deep folders outside a git repository are scanned
+    lazily; no Gradle), then
     under sibling repositories of the project's folders,
     `../<repo>/<module>/src/main/java` or `../<repo>/src/main/java`: a local
     clone of a dependency, such as core-ng next to ub-project, is found with no
