@@ -211,6 +211,10 @@ Structure (outline), bracket matching, indentation and text objects. <code>spec/
 "languages edited seriously", and Java now is one.</p>
 
 <h2>5. Plan</h2>
+<p><b>Status (2026-12-06):</b> steps 1–3 shipped as <code>d70766f6</code>, <code>577cd643</code> and
+<code>533811e2</code>, with one design change: the core-ng clone is found automatically as a sibling repository
+of the project, so there is no <code>java-sources.json</code>. Step 4 is dropped, since Find Usages is out of
+scope. Step 5 is not planned.</p>
 <ol>
   <li><b>Grammar:</b> add tree-sitter-java, with highlights, outline, brackets and indents queries.</li>
   <li><b>Index and type navigation:</b> scan project and mapped roots, resolve type names (imports, nested types,
