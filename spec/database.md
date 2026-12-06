@@ -43,9 +43,14 @@ missing client is an error naming the `brew install` that provides it.
 - In the right dock (`database::ToggleFocus`), so the right stripe shows its
   "Database" button. A toolbar: New Data Source, Refresh (the selected node,
   or every expanded source), New Query Console.
-- The tree: data source → schemas (PostgreSQL) or databases (MySQL,
-  ClickHouse; system ones hidden) → tables and views → columns with their
-  types. Each level is listed from `information_schema` / `system.*` the
+- The tree: data source → (PostgreSQL) the server's databases → schemas, or
+  (MySQL, ClickHouse) databases; system ones hidden → tables and views →
+  columns with their types. As in IntelliJ, PostgreSQL lists every database
+  the user may connect to (not templates, nor Cloud SQL's `cloudsqladmin` /
+  RDS's `rdsadmin`), not just the source's own: a PostgreSQL connection is per
+  database, so everything under a database node, its tables' data and its
+  consoles connect to that database. A row keeps its name whole and cuts the
+  muted `user@host` detail first. Each level is listed from `information_schema` / `system.*` the
   first time it is expanded; errors show in place.
 - Icons follow OpenIDEA (Apache-2.0, `assets/icons/database`): coloured brand
   icons per data source kind (light / dark variants), drawn as images since

@@ -458,6 +458,13 @@ pub fn error_message(stdout: &str, stderr: &str) -> String {
     if text.is_empty() { "The client failed without a message.".to_string() } else { text.join("\n") }
 }
 
+/// The SQL that lists a PostgreSQL server's databases the user can connect to, as IntelliJ's tree
+/// does: no templates, and not the managed services' internal ones (Cloud SQL's `cloudsqladmin`,
+/// RDS's `rdsadmin`), which grant CONNECT but refuse every login. One name per row.
+pub const POSTGRES_DATABASES_SQL: &str = "SELECT datname FROM pg_database WHERE datallowconn AND NOT \
+                                          datistemplate AND has_database_privilege(datname, 'CONNECT') AND \
+                                          datname NOT IN ('cloudsqladmin', 'rdsadmin') ORDER BY 1";
+
 /// The SQL that lists a connection's schemas (PostgreSQL) or databases, one name per row.
 pub const fn schemas_sql(kind: DbKind) -> &'static str {
     match kind {
@@ -693,6 +700,13 @@ mod tests {
         assert_eq!(url("ch.dev", 443), "https://ch.dev:443");
         assert_eq!(url("ch.dev", 8443), "https://ch.dev:8443");
         assert_eq!(url("http://ch.dev:443/", 443), "http://ch.dev:443");
+    }
+
+    #[test]
+    fn test_postgres_databases_sql_hides_templates_and_managed_service_databases() {
+        assert!(POSTGRES_DATABASES_SQL.contains("NOT datistemplate"));
+        assert!(POSTGRES_DATABASES_SQL.contains("has_database_privilege(datname, 'CONNECT')"));
+        assert!(POSTGRES_DATABASES_SQL.contains("NOT IN ('cloudsqladmin', 'rdsadmin')"));
     }
 
     #[test]

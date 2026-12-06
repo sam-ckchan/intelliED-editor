@@ -46,25 +46,48 @@ use crate::NewDataSource;
 use crate::ToggleFocus;
 use crate::console::QueryConsole;
 use crate::driver;
+use crate::driver::DbKind;
 use crate::driver::QueryResult;
 use crate::source;
 use crate::source::DataSource;
 use crate::source_modal::DataSourceModal;
 
-/// A tree node that has children.
+/// A tree node that has children. Schemas and tables name the PostgreSQL database they are in
+/// (each is its own connection there); it is empty for MySQL and ClickHouse, where the first
+/// level already is the databases.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum NodeKey {
     Source(String),
-    Schema(String, String),
-    Table(String, String, String),
+    /// A PostgreSQL database: source id, database.
+    Database(String, String),
+    /// Source id, database, schema.
+    Schema(String, String, String),
+    /// Source id, database, schema, table.
+    Table(String, String, String, String),
 }
 
 impl NodeKey {
     fn source_id(&self) -> &str {
         match self {
-            NodeKey::Source(id) | NodeKey::Schema(id, _) | NodeKey::Table(id, _, _) => id,
+            NodeKey::Source(id) | NodeKey::Database(id, _) | NodeKey::Schema(id, ..) | NodeKey::Table(id, ..) => id,
         }
     }
+
+    /// The PostgreSQL database the node's queries run in; empty for the source's own.
+    fn database(&self) -> &str {
+        match self {
+            NodeKey::Source(_) => "",
+            NodeKey::Database(_, db) | NodeKey::Schema(_, db, _) | NodeKey::Table(_, db, ..) => db,
+        }
+    }
+}
+
+/// `source` connected to `database` instead of its own, when one is given.
+fn source_in(mut source: DataSource, database: &str) -> DataSource {
+    if !database.is_empty() {
+        source.database = database.to_string();
+    }
+    source
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,9 +107,10 @@ enum Children {
 /// One visible row.
 enum Row {
     Source { source: DataSource, expanded: bool },
-    Schema { key: NodeKey, name: SharedString, expanded: bool },
-    Table { key: NodeKey, name: SharedString, is_view: bool, expanded: bool },
-    Column { name: SharedString, detail: SharedString },
+    Database { key: NodeKey, name: SharedString, expanded: bool },
+    Schema { depth: usize, key: NodeKey, name: SharedString, expanded: bool },
+    Table { depth: usize, key: NodeKey, name: SharedString, is_view: bool, expanded: bool },
+    Column { depth: usize, name: SharedString, detail: SharedString },
     Status { depth: usize, text: SharedString, error: bool },
 }
 
@@ -112,7 +136,9 @@ fn children_from_result(key: &NodeKey, result: &QueryResult) -> Vec<Child> {
             let name: SharedString = row.first()?.clone()?.into();
             let second = row.get(1).cloned().flatten().unwrap_or_default();
             Some(match key {
-                NodeKey::Source(_) => Child { name, detail: SharedString::default(), is_view: false },
+                NodeKey::Source(_) | NodeKey::Database(..) => {
+                    Child { name, detail: SharedString::default(), is_view: false }
+                }
                 NodeKey::Schema(..) => Child { name, detail: SharedString::default(), is_view: second == "view" },
                 NodeKey::Table(..) => Child { name, detail: second.into(), is_view: false },
             })
@@ -163,13 +189,13 @@ impl DatabasePanel {
             let expanded = self.expanded.contains(&key);
             rows.push(Row::Source { source: source.clone(), expanded });
             if expanded {
-                self.push_children(&key, 1, &mut rows);
+                self.push_children(&key, source.kind, 1, &mut rows);
             }
         }
         rows
     }
 
-    fn push_children(&self, key: &NodeKey, depth: usize, rows: &mut Vec<Row>) {
+    fn push_children(&self, key: &NodeKey, kind: DbKind, depth: usize, rows: &mut Vec<Row>) {
         match self.children.get(key) {
             None | Some(Children::Loading) => rows.push(Row::Status { depth, text: "Loading…".into(), error: false }),
             Some(Children::Error(error)) => rows.push(Row::Status { depth, text: error.clone(), error: true }),
@@ -178,31 +204,26 @@ impl DatabasePanel {
             }
             Some(Children::Ready(children)) => {
                 for child in children {
-                    match key {
-                        NodeKey::Source(id) => {
-                            let child_key = NodeKey::Schema(id.clone(), child.name.to_string());
-                            let expanded = self.expanded.contains(&child_key);
-                            rows.push(Row::Schema { key: child_key.clone(), name: child.name.clone(), expanded });
-                            if expanded {
-                                self.push_children(&child_key, depth + 1, rows);
-                            }
-                        }
-                        NodeKey::Schema(id, schema) => {
-                            let child_key = NodeKey::Table(id.clone(), schema.clone(), child.name.to_string());
-                            let expanded = self.expanded.contains(&child_key);
-                            rows.push(Row::Table {
-                                key: child_key.clone(),
-                                name: child.name.clone(),
-                                is_view: child.is_view,
-                                expanded,
-                            });
-                            if expanded {
-                                self.push_children(&child_key, depth + 1, rows);
-                            }
-                        }
+                    let name = child.name.to_string();
+                    let child_key = match key {
+                        NodeKey::Source(id) if kind == DbKind::Postgres => NodeKey::Database(id.clone(), name),
+                        NodeKey::Source(id) => NodeKey::Schema(id.clone(), String::new(), name),
+                        NodeKey::Database(id, db) => NodeKey::Schema(id.clone(), db.clone(), name),
+                        NodeKey::Schema(id, db, schema) => NodeKey::Table(id.clone(), db.clone(), schema.clone(), name),
                         NodeKey::Table(..) => {
-                            rows.push(Row::Column { name: child.name.clone(), detail: child.detail.clone() });
+                            rows.push(Row::Column { depth, name: child.name.clone(), detail: child.detail.clone() });
+                            continue;
                         }
+                    };
+                    let expanded = self.expanded.contains(&child_key);
+                    let (key, name) = (child_key.clone(), child.name.clone());
+                    rows.push(match child_key {
+                        NodeKey::Database(..) => Row::Database { key, name, expanded },
+                        NodeKey::Schema(..) => Row::Schema { depth, key, name, expanded },
+                        _ => Row::Table { depth, key, name, is_view: child.is_view, expanded },
+                    });
+                    if expanded {
+                        self.push_children(&child_key, kind, depth + 1, rows);
                     }
                 }
             }
@@ -226,10 +247,12 @@ impl DatabasePanel {
             return;
         };
         let sql = match &key {
-            NodeKey::Source(_) => driver::schemas_sql(source.kind).to_string(),
-            NodeKey::Schema(_, schema) => driver::tables_sql(source.kind, schema),
-            NodeKey::Table(_, schema, table) => driver::columns_sql(source.kind, schema, table),
+            NodeKey::Source(_) if source.kind == DbKind::Postgres => driver::POSTGRES_DATABASES_SQL.to_string(),
+            NodeKey::Source(_) | NodeKey::Database(..) => driver::schemas_sql(source.kind).to_string(),
+            NodeKey::Schema(_, _, schema) => driver::tables_sql(source.kind, schema),
+            NodeKey::Table(_, _, schema, table) => driver::columns_sql(source.kind, schema, table),
         };
+        let source = source_in(source, key.database());
         self.children.insert(key.clone(), Children::Loading);
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -317,20 +340,24 @@ impl DatabasePanel {
     }
 
     fn open_table(&self, key: &NodeKey, window: &mut Window, cx: &mut Context<Self>) {
-        let NodeKey::Table(id, schema, table) = key else {
+        let NodeKey::Table(id, db, schema, table) = key else {
             return;
         };
         let Some(source) = self.source(id, cx) else {
             return;
         };
         let sql = driver::preview_sql(source.kind, schema, table);
-        self.open_console(source, format!("{schema}.{table}"), sql, true, window, cx);
+        self.open_console(source_in(source, db), format!("{schema}.{table}"), sql, true, window, cx);
     }
 
-    fn new_console(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(source) = self.source(id, cx) {
-            let title = source.name.clone();
-            self.open_console(source, title, String::new(), false, window, cx);
+    /// A console on `key`'s source, connected to the PostgreSQL database `key` is in.
+    fn new_console(&self, key: &NodeKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(source) = self.source(key.source_id(), cx) {
+            let title = match key.database() {
+                "" => source.name.clone(),
+                db => format!("{db} [{}]", source.name),
+            };
+            self.open_console(source_in(source, key.database()), title, String::new(), false, window, cx);
         }
     }
 
@@ -353,9 +380,8 @@ impl DatabasePanel {
                     panel.update(cx, |this, cx| f(this, window, cx)).ok();
                 }
             };
-            let id = source.id.clone();
             let mut menu = menu;
-            if let NodeKey::Table(_, schema, table) = &key {
+            if let NodeKey::Table(_, _, schema, table) = &key {
                 let open_key = key.clone();
                 let name = format!("{schema}.{table}");
                 menu = menu
@@ -369,13 +395,13 @@ impl DatabasePanel {
                     })
                     .separator();
             }
-            let console_id = id;
+            let console_key = key.clone();
             let refresh_key = key.clone();
             menu = menu
                 .entry(
                     "New Query Console",
                     None,
-                    on(Box::new(move |this, window, cx| this.new_console(&console_id, window, cx))),
+                    on(Box::new(move |this, window, cx| this.new_console(&console_key, window, cx))),
                 )
                 .entry("Refresh", None, on(Box::new(move |this, _, cx| this.refresh(refresh_key.clone(), cx))));
             if matches!(key, NodeKey::Source(_)) {
@@ -410,9 +436,11 @@ impl DatabasePanel {
     fn render_row(&self, ix: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
         let (depth, key, expandable, expanded) = match row {
             Row::Source { source, expanded } => (0, Some(NodeKey::Source(source.id.clone())), true, *expanded),
-            Row::Schema { key, expanded, .. } => (1, Some(key.clone()), true, *expanded),
-            Row::Table { key, expanded, .. } => (2, Some(key.clone()), true, *expanded),
-            Row::Column { .. } => (3, None, false, false),
+            Row::Database { key, expanded, .. } => (1, Some(key.clone()), true, *expanded),
+            Row::Schema { depth, key, expanded, .. } | Row::Table { depth, key, expanded, .. } => {
+                (*depth, Some(key.clone()), true, *expanded)
+            }
+            Row::Column { depth, .. } => (*depth, None, false, false),
             Row::Status { depth, .. } => (*depth, None, false, false),
         };
         let dark = !cx.theme().appearance.is_light();
@@ -423,11 +451,12 @@ impl DatabasePanel {
                 Some(SharedString::from(source.detail())),
                 Color::Default,
             ),
+            Row::Database { name, .. } => (Some(tree_icon("database")), name.clone(), None, Color::Default),
             Row::Schema { name, .. } => (Some(tree_icon("schema")), name.clone(), None, Color::Default),
             Row::Table { name, is_view, .. } => {
                 (Some(tree_icon(if *is_view { "view" } else { "table" })), name.clone(), None, Color::Default)
             }
-            Row::Column { name, detail } => {
+            Row::Column { name, detail, .. } => {
                 (Some(tree_icon("column")), name.clone(), Some(detail.clone()), Color::Default)
             }
             Row::Status { text, error, .. } => {
@@ -436,28 +465,37 @@ impl DatabasePanel {
         };
         let selected = key.is_some() && key == self.selected;
         let colors = cx.theme().colors();
-        let mut element =
-            h_flex()
-                .id(("database-row", ix))
-                .w_full()
-                .h(rems(1.75))
-                .pl(px(8. + depth as f32 * 16.))
-                .pr_2()
-                .gap_1p5()
-                .when(selected, |row| row.bg(colors.ghost_element_selected))
-                .hover(|style| style.bg(colors.ghost_element_hover))
-                .child(div().w(px(12.)).flex_none().when(expandable, |div| {
-                    div.child(
-                        Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                }))
-                .children(icon)
-                .child(Label::new(label).color(label_color).single_line().truncate())
-                .children(detail.map(|detail| {
-                    Label::new(detail).color(Color::Muted).size(LabelSize::Small).single_line().truncate()
-                }));
+        let mut element = h_flex()
+            .id(("database-row", ix))
+            .w_full()
+            .h(rems(1.75))
+            .pl(px(8. + depth as f32 * 16.))
+            .pr_2()
+            .gap_1p5()
+            .when(selected, |row| row.bg(colors.ghost_element_selected))
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .child(div().w(px(12.)).flex_none().when(expandable, |div| {
+                div.child(
+                    Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+            }))
+            .children(icon)
+            // As IntelliJ, the name keeps its width and the muted detail is cut first.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(relative(0.75))
+                    .overflow_hidden()
+                    .child(Label::new(label).color(label_color).single_line().truncate()),
+            )
+            .children(detail.map(|detail| {
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Label::new(detail).color(Color::Muted).size(LabelSize::Small).single_line().truncate())
+            }));
         if let Some(key) = key {
             let click_key = key.clone();
             let is_table = matches!(row, Row::Table { .. });
@@ -504,9 +542,10 @@ type MenuAction = Box<dyn Fn(&mut DatabasePanel, &mut Window, &mut Context<Datab
 fn is_under(node: &NodeKey, ancestor: &NodeKey) -> bool {
     match (ancestor, node) {
         (NodeKey::Source(a), node) => node.source_id() == a,
-        (NodeKey::Schema(a, s), NodeKey::Schema(b, t)) | (NodeKey::Schema(a, s), NodeKey::Table(b, t, _)) => {
-            a == b && s == t
+        (NodeKey::Database(a, d), node) => {
+            !matches!(node, NodeKey::Source(_)) && node.source_id() == a && node.database() == d
         }
+        (NodeKey::Schema(a, d, s), NodeKey::Schema(b, e, t) | NodeKey::Table(b, e, t, _)) => a == b && d == e && s == t,
         (NodeKey::Table(..), node) => node == ancestor,
         _ => false,
     }
@@ -535,12 +574,11 @@ impl Render for DatabasePanel {
                 IconButton::new("database-console", IconName::Terminal)
                     .tooltip(Tooltip::text("New Query Console"))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let id =
-                            this.selected.as_ref().map(|key| key.source_id().to_string()).or_else(|| {
-                                this.store.read(cx).sources.sources.first().map(|source| source.id.clone())
-                            });
-                        if let Some(id) = id {
-                            this.new_console(&id, window, cx);
+                        let key = this.selected.clone().or_else(|| {
+                            this.store.read(cx).sources.sources.first().map(|source| NodeKey::Source(source.id.clone()))
+                        });
+                        if let Some(key) = key {
+                            this.new_console(&key, window, cx);
                         }
                     })),
             );
@@ -636,11 +674,13 @@ mod tests {
     fn test_children_from_result() {
         let source = NodeKey::Source("s".into());
         assert_eq!(children_from_result(&source, &result(&[["public", ""]]))[0].name.as_ref(), "public");
-        let schema = NodeKey::Schema("s".into(), "public".into());
+        let database = NodeKey::Database("s".into(), "app".into());
+        assert_eq!(children_from_result(&database, &result(&[["public", ""]]))[0].name.as_ref(), "public");
+        let schema = NodeKey::Schema("s".into(), "app".into(), "public".into());
         let tables = children_from_result(&schema, &result(&[["users", "table"], ["active", "view"]]));
         assert!(!tables[0].is_view);
         assert!(tables[1].is_view);
-        let table = NodeKey::Table("s".into(), "public".into(), "users".into());
+        let table = NodeKey::Table("s".into(), "app".into(), "public".into(), "users".into());
         assert_eq!(children_from_result(&table, &result(&[["id", "integer"]]))[0].detail.as_ref(), "integer");
         // A NULL name is skipped.
         let with_null = QueryResult { rows: vec![vec![None, None]], ..result(&[]) };
@@ -663,14 +703,42 @@ mod tests {
     #[test]
     fn test_is_under() {
         let source = NodeKey::Source("s".into());
-        let schema = NodeKey::Schema("s".into(), "public".into());
-        let table = NodeKey::Table("s".into(), "public".into(), "t".into());
-        let other_schema = NodeKey::Schema("s".into(), "other".into());
+        let database = NodeKey::Database("s".into(), "app".into());
+        let schema = NodeKey::Schema("s".into(), "app".into(), "public".into());
+        let table = NodeKey::Table("s".into(), "app".into(), "public".into(), "t".into());
+        let other_schema = NodeKey::Schema("s".into(), "app".into(), "other".into());
+        // The same schema name in another PostgreSQL database is a different node.
+        let other_db_schema = NodeKey::Schema("s".into(), "logs".into(), "public".into());
         assert!(is_under(&table, &source));
+        assert!(is_under(&table, &database));
+        assert!(is_under(&schema, &database));
+        assert!(is_under(&database, &database));
+        assert!(!is_under(&other_db_schema, &database));
+        assert!(!is_under(&source, &database));
         assert!(is_under(&table, &schema));
         assert!(!is_under(&table, &other_schema));
+        assert!(!is_under(&table, &other_db_schema));
         assert!(is_under(&schema, &schema));
         assert!(!is_under(&source, &schema));
         assert!(!is_under(&NodeKey::Source("x".into()), &source));
+    }
+
+    #[test]
+    fn test_node_database_and_source_in() {
+        let source = DataSource {
+            id: "s".into(),
+            name: "pg".into(),
+            kind: DbKind::Postgres,
+            host: "h".into(),
+            port: 5432,
+            user: "u".into(),
+            database: "postgres".into(),
+        };
+        assert_eq!(NodeKey::Source("s".into()).database(), "");
+        let table = NodeKey::Table("s".into(), "app".into(), "public".into(), "t".into());
+        assert_eq!(table.database(), "app");
+        assert_eq!(source_in(source.clone(), table.database()).database, "app");
+        // MySQL and ClickHouse nodes keep the source's own database.
+        assert_eq!(source_in(source, "").database, "postgres");
     }
 }
