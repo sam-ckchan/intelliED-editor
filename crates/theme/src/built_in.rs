@@ -25,8 +25,9 @@ pub const BUFFER_LINE_HEIGHT: f32 = 1.618;
 /// Opacity reduction applied to unnecessary (e.g. unused) code.
 pub const UNNECESSARY_CODE_FADE: f32 = 0.3;
 
-/// OpenIDEA's three built-in themes (IntelliJ's "Islands", PyCharm 2026.1): rounded islands on a
-/// frame. One is chosen at launch and kept for the life of the process.
+/// The three built-in themes, all on OpenIDEA's islands layout (rounded islands on a frame): Darcula
+/// for dark mode, OpenIDEA's Islands Light and High Contrast otherwise. One is chosen at launch and
+/// kept for the life of the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     Dark,
@@ -35,8 +36,8 @@ pub enum Variant {
 }
 
 impl Variant {
-    /// The variant matching the macOS appearance: light mode is Islands Light, dark mode is Islands
-    /// Dark, or High Contrast when "Increase contrast" is on.
+    /// The variant matching the macOS appearance: light mode is Islands Light, dark mode is
+    /// Darcula, or High Contrast when "Increase contrast" is on.
     pub const fn for_system(appearance: Appearance, increase_contrast: bool) -> Self {
         match (appearance, increase_contrast) {
             (Appearance::Light, _) => Self::Light,
@@ -63,14 +64,14 @@ pub fn init(variant: Variant) {
     THEME.get_or_init(|| build(variant));
 }
 
-/// The theme chosen by `init`, Islands Dark if `init` wasn't called (e.g. in tests).
+/// The theme chosen by `init`, Darcula if `init` wasn't called (e.g. in tests).
 pub fn theme() -> &'static Theme {
     THEME.get_or_init(|| build(Variant::Dark))
 }
 
 pub fn build(variant: Variant) -> Theme {
     let (id, name, appearance, palette) = match variant {
-        Variant::Dark => ("islands-dark", "Islands Dark", Appearance::Dark, &DARK),
+        Variant::Dark => ("darcula", "Darcula", Appearance::Dark, &DARK),
         Variant::Light => ("islands-light", "Islands Light", Appearance::Light, &LIGHT),
         Variant::DarkHighContrast => ("islands-dark-hc", "High Contrast", Appearance::Dark, &DARK_HIGH_CONTRAST),
     };
@@ -167,69 +168,71 @@ pub struct Palette {
     pub ansi: [u32; 16],
 }
 
-/// `:root` in tokens.css.
+/// IntelliJ's Darcula: the Darcula UI theme's colours on the islands layout (frame `#3c3f41`,
+/// islands in the editor's `#2b2b2b`), with the bundled Darcula editor scheme (OpenIDEA's
+/// `src/platform/iclsDarcula.ts`).
 pub const DARK: Palette = Palette {
-    frame: 0x26282c,
-    island: 0x191a1c,
-    popup: 0x26282c,
-    border: 0x26282c,
-    border_popup: 0x33353b,
-    border_strong: 0x40434a,
-    hover: 0x2e2f30,
-    stripe_selected: 0xffffff29,
-    row_selected: 0x2a4371,
-    selected_strong: 0x2e4d89,
-    tab_selected: 0x233558,
+    frame: 0x3c3f41,
+    island: 0x2b2b2b,
+    popup: 0x3c3f41,
+    border: 0x3c3f41,
+    border_popup: 0x4c5052,
+    border_strong: 0x5e6060,
+    hover: 0x37393b,
+    stripe_selected: 0xffffff1f,
+    row_selected: 0x2f65ca,
+    selected_strong: 0x2f65ca,
+    tab_selected: 0x4e5254,
     scrollbar_thumb: 0xffffff33,
     scrollbar_thumb_hover: 0xffffff59,
-    fg_strong: 0xdfe1e5,
-    fg_secondary: 0x9fa2a8,
-    fg_muted: 0x8c8f95,
-    fg_subtle: 0x73767c,
-    fg_faint: 0x5f6269,
-    fg_icon: 0xced0d6,
-    accent: 0x3871e1,
-    link: 0x71a1fe,
-    info: 0x548af7,
-    typo: 0x59a869,
-    danger: 0xf57e84,
-    warning: 0xd59637,
-    success: 0x6db083,
-    vcs_modified: 0x70aeff,
-    vcs_added: 0x73bd79,
-    vcs_deleted: 0x6f737a,
-    vcs_ignored: 0xd69a6b,
-    vcs_conflict: 0xde6a66,
-    fg_editor: 0xbcbec4,
-    fg_whitespace: 0x6f737a,
-    fg_inlay: 0x868a91,
-    syn_keyword: 0xcf8e6d,
-    syn_string: 0x6aab73,
-    syn_number: 0x2aacb8,
-    syn_comment: 0x7a7e85,
-    syn_doc_comment: 0x5f826b,
+    fg_strong: 0xbbbbbb,
+    fg_secondary: 0x999999,
+    fg_muted: 0x8c8c8c,
+    fg_subtle: 0x787878,
+    fg_faint: 0x5f5f5f,
+    fg_icon: 0xafb1b3,
+    accent: 0x4a88c7,
+    link: 0x589df6,
+    info: 0x589df6,
+    typo: 0x659c6b,
+    danger: 0xff6b68,
+    warning: 0xbe9117,
+    success: 0x499c54,
+    vcs_modified: 0x6897bb,
+    vcs_added: 0x629755,
+    vcs_deleted: 0x6c6c6c,
+    vcs_ignored: 0x848504,
+    vcs_conflict: 0xd5756c,
+    fg_editor: 0xa9b7c6,
+    fg_whitespace: 0x606060,
+    fg_inlay: 0x787878,
+    syn_keyword: 0xcc7832,
+    syn_string: 0x6a8759,
+    syn_number: 0x6897bb,
+    syn_comment: 0x808080,
+    syn_doc_comment: 0x629755,
     italic_comments: false,
-    syn_function: 0x56a8f5,
-    syn_constant: 0xc77dbb,
-    syn_annotation: 0xb3ae60,
-    syn_type_parameter: 0x16baac,
-    syn_tag: 0xd5b778,
-    syn_regexp: 0x42c3d4,
-    caret: 0xced0d6,
-    current_line: 0x1f2024,
+    syn_function: 0xffc66d,
+    syn_constant: 0x9876aa,
+    syn_annotation: 0xbbb529,
+    syn_type_parameter: 0x507874,
+    syn_tag: 0xe8bf6a,
+    syn_regexp: 0x6a8759,
+    caret: 0xbbbbbb,
+    current_line: 0x323232,
     editor_selection: 0x214283,
-    line_number: 0x4b5059,
-    line_number_current: 0xa1a3ab,
-    indent_guide: 0x323438,
-    indent_guide_active: 0x4e5157,
-    search_result: 0x114957,
-    search_result_current: 0x165e70,
-    matched_brace: 0x43454a,
-    identifier_under_caret: 0x373b39,
-    identifier_under_caret_write: 0x402f33,
+    line_number: 0x606366,
+    line_number_current: 0xa4a3a3,
+    indent_guide: 0x373737,
+    indent_guide_active: 0x505050,
+    search_result: 0x32593d,
+    search_result_current: 0x155221,
+    matched_brace: 0x3b514d,
+    identifier_under_caret: 0x344134,
+    identifier_under_caret_write: 0x40332b,
     ansi: [
-        0x000000, 0xf27481, 0x6bcc62, 0xe0ce70, 0x5594fa, 0xc092fa, 0x47ccbd, 0xced0d6, //
-        0x4e5157, 0xff6b7a, 0x67ff59, 0xffec1a, 0x3399ff, 0xd970ff, 0x40ffe9, 0xffffff,
+        0x000000, 0xf0524f, 0x5c962c, 0xa68a0d, 0x3993d4, 0xa771bf, 0x00a3a3, 0x808080, //
+        0x595959, 0xff4050, 0x4fc414, 0xe5bf00, 0x1fb0ff, 0xed7eed, 0x00e5e5, 0xffffff,
     ],
 };
 
@@ -758,7 +761,7 @@ mod tests {
     #[test]
     fn test_build_names_and_appearances() {
         let dark = build(Variant::Dark);
-        assert_eq!((dark.name.as_ref(), dark.appearance), ("Islands Dark", Appearance::Dark));
+        assert_eq!((dark.name.as_ref(), dark.appearance), ("Darcula", Appearance::Dark));
         let light = build(Variant::Light);
         assert_eq!((light.name.as_ref(), light.appearance), ("Islands Light", Appearance::Light));
         let high_contrast = build(Variant::DarkHighContrast);
@@ -796,9 +799,10 @@ mod tests {
             let colors = theme.colors();
             // Dark islands sit darker than the frame, light islands lighter.
             assert_eq!(colors.editor_background.l > colors.background.l, theme.appearance.is_light(), "{variant:?}");
-            // Text contrasts with the island it is drawn on.
-            assert!((colors.text.l - colors.editor_background.l).abs() > 0.6, "{variant:?}");
-            assert!((colors.editor_foreground.l - colors.editor_background.l).abs() > 0.6, "{variant:?}");
+            // Text contrasts with the island it is drawn on (Darcula's soft grey on #2b2b2b is the
+            // lowest).
+            assert!((colors.text.l - colors.editor_background.l).abs() > 0.5, "{variant:?}");
+            assert!((colors.editor_foreground.l - colors.editor_background.l).abs() > 0.5, "{variant:?}");
         }
     }
 
@@ -833,7 +837,7 @@ mod tests {
     #[test]
     fn test_syntax_theme_resolves_capture_names() {
         let syntax = syntax_theme(&DARK);
-        assert_eq!(syntax.style_for_name("keyword").and_then(|style| style.color), Some(color(0xcf8e6d)));
+        assert_eq!(syntax.style_for_name("keyword").and_then(|style| style.color), Some(color(0xcc7832)));
         assert_eq!(syntax.style_for_name("string").and_then(|style| style.color), Some(color(DARK.syn_string)));
         assert_eq!(syntax.style_for_name("function").and_then(|style| style.color), Some(color(DARK.syn_function)));
         // Uses stay plain text; only declarations and literals are coloured.
@@ -856,8 +860,8 @@ mod tests {
 
     #[test]
     fn test_theme_defaults_to_islands_dark_and_is_static() {
-        // Tests never call `init`, so the first `theme()` settles on Islands Dark and `init` is a no-op.
-        assert_eq!(theme().name.as_ref(), "Islands Dark");
+        // Tests never call `init`, so the first `theme()` settles on Darcula and `init` is a no-op.
+        assert_eq!(theme().name.as_ref(), "Darcula");
         init(Variant::Light);
         assert!(std::ptr::eq(theme(), theme()));
         assert_eq!(theme(), &build(Variant::Dark));

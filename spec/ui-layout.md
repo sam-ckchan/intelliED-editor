@@ -13,14 +13,17 @@ first and dropped: it read like the old fork rather than OpenIDEA.
 
 ## Theme
 
-- Three built-in themes, OpenIDEA's: Islands Dark (`:root` in its
-  `tokens.css`), Islands Light (`[data-theme="light"]`) and High Contrast
+- Three built-in themes: Darcula (IntelliJ's Darcula UI colours on the
+  islands layout, frame `#3c3f41` and islands in the editor's `#2b2b2b`, with
+  the bundled Darcula editor scheme as OpenIDEA records it in
+  `src/platform/iclsDarcula.ts`), and OpenIDEA's Islands Light
+  (`[data-theme="light"]` in its `tokens.css`) and High Contrast
   (`[data-theme="dark-hc"]`), built in Rust in `theme::built_in`. There is no
   theme JSON, no refinement or fallback derivation, and no `theme_settings`
   crate. To change colours, edit `theme::built_in` and rebuild.
 - The variant is chosen once at launch from macOS, as there is no settings UI:
   light appearance → Islands Light; dark with Accessibility "Increase
-  contrast" on → High Contrast; otherwise Islands Dark. `ED_THEME=light|dark|
+  contrast" on → High Contrast; otherwise Darcula. `ED_THEME=light|dark|
   dark-hc` overrides the choice (for testing; an unknown value is logged and
   ignored). The theme does not follow appearance or contrast changes while
   running; a restart picks them up. Native window chrome is forced to the
@@ -51,7 +54,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
 - The theme is built once into a `OnceLock`: `built_in::init(variant)` (called
   first thing in `ed`'s `app.run`, before anything reads the theme) sets it,
   and `built_in::theme()` / `cx.theme()` return `&'static Theme`, defaulting to
-  Islands Dark if `init` wasn't called (tests). The first of the two wins.
+  Darcula if `init` wasn't called (tests). The first of the two wins.
   There is no theme global and no `Arc` around the theme, the syntax theme or
   the accents (a fixed array); holders keep a `&'static SyntaxTheme`.
 - Terminal dim ANSI colours are the normal colour shaded -30%; bright ones are

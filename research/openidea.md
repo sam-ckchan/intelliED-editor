@@ -36,6 +36,14 @@ re-implemented in GPUI.
   `--h-header` 40px, `--h-tab` 28px, `--radius-tab` 6px,
   `--stripe-icon-button` 30px, `--stripe-outer-padding` 4px and
   `--h-statusbar` 30px.
+  The dark palette has since been replaced by Darcula (below); Islands Light
+  and High Contrast still come from here.
+- `src/platform/iclsDarcula.ts`: IntelliJ's bundled Darcula editor scheme,
+  used for the dark theme's editor and terminal colours (2026-12-06, at the
+  user's request). Its UI colours are IntelliJ's Darcula theme on the islands
+  layout.
+- `src/ui/openidea/database/*.svg`: data source, schema, table, view and
+  column icons in `assets/icons/database`.
 - `src/ui/Tabs.module.css`: pill tabs in the editor island's top row. The
   selected tab has a fill plus a 1px inset outline. There is no underline and
   no separator.
