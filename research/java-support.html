@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>intelliED — Java code navigation: research and decision</title>
+<style>
+  :root { --bg:#2b2b2b; --panel:#3c3f41; --fg:#bbbbbb; --strong:#dfe1e5; --muted:#8c8c8c; --border:#4c5052;
+          --blue:#589df6; --green:#6a8759; --orange:#cc7832; --yellow:#ffc66d; --red:#ff6b68; --purple:#9876aa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 40px 28px 80px; }
+  h1 { color:var(--strong); font-size:28px; margin:0 0 4px; }
+  h2 { color:var(--strong); font-size:21px; margin:44px 0 12px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+  h3 { color:var(--strong); font-size:16px; margin:24px 0 8px; }
+  p, li { max-width: 78ch; }
+  .sub { color:var(--muted); margin:0 0 28px; }
+  code { font:13px "JetBrains Mono", Menlo, monospace; background:#323232; padding:1px 5px; border-radius:4px; color:var(--strong); }
+  pre { font:13px/1.5 "JetBrains Mono", Menlo, monospace; background:#323232; padding:14px 16px; border-radius:8px; overflow-x:auto; color:var(--strong); }
+  table { border-collapse:collapse; width:100%; margin:12px 0 18px; font-size:14px; }
+  th, td { border:1px solid var(--border); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:var(--panel); color:var(--strong); font-weight:600; }
+  td.num { text-align:right; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px 20px; margin:14px 0; }
+  .decision { border-left:4px solid var(--blue); }
+  .warn { border-left:4px solid var(--orange); }
+  .ok { color:var(--green); font-weight:600; } .bad { color:var(--red); font-weight:600; } .mid { color:var(--yellow); font-weight:600; }
+  .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap:14px; }
+  .stat { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .stat b { display:block; font-size:26px; color:var(--strong); font-variant-numeric: tabular-nums; }
+  .stat span { color:var(--muted); font-size:13px; }
+  .bar { height:14px; border-radius:3px; display:inline-block; vertical-align:middle; }
+  .legend { color:var(--muted); font-size:13px; }
+  a { color:var(--blue); }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Java code navigation in intelliED</h1>
+<p class="sub">Research and decision record · 2026-12-06 · measured on ub-project (HEAD <code>a36ae8423b</code>) and core-ng-project (tag <code>9.6.7</code>)</p>
+
+<div class="card decision">
+  <h3 style="margin-top:0">Decision (proposed)</h3>
+  <p><b>Build Java navigation without a language server first:</b> a tree-sitter Java grammar plus an
+  in-process index of class names to source files. Your core-ng clone is registered as an external source root,
+  so clicking a <code>core.framework.*</code> class opens the file in the clone. Keep jdtls (Eclipse's Java language
+  server) as a later, <i>opt-in per project</i> step, if type-aware features (find usages, completion, errors)
+  turn out to be missed.</p>
+  <p style="margin-bottom:0"><b>Why:</b> this covers the clicks you asked for (your own classes, enums and interfaces,
+  plus core-ng APIs) for a few MB instead of ~1.2–2.4 GB. It needs no JDK 25 and no JVM, and it doesn't write
+  Eclipse metadata (<code>.project</code>, <code>.classpath</code>, <code>bin/</code>) into every module of
+  ub-project. jdtls does all three, as measured below.</p>
+</div>
+
+<h2>1. The problem</h2>
+<ul>
+  <li>intelliED has <b>no Java support</b>. <code>.java</code> files fall back to a regex highlighter
+    (<code>crates/language/src/fallback_highlight.rs</code>). No grammar and no language server run, so
+    go-to-definition, usages and outline do nothing. <code>includeBuild</code> in <code>settings.gradle.kts</code>
+    makes no difference to intelliED.</li>
+  <li>What you need: from ub-project, jump to its own types (class, enum, interface, record) and to
+    <b>core-ng APIs as they are in the local clone</b>, without <code>includeBuild(core-ng-project)</code>.</li>
+  <li>The constraint: intelliED exists to avoid IntelliJ's footprint. While writing this, IntelliJ's main process
+    used <b>3.2 GB</b> of resident memory (RSS).</li>
+</ul>
+
+<h2>2. Facts measured</h2>
+
+<div class="grid">
+  <div class="stat"><b>5,465</b><span>.java files in ub-project, in 82 Gradle projects (Gradle 9.9.2, Java 25)</span></div>
+  <div class="stat"><b>97.3%</b><span>of 20,486 imports of ub-project's own classes resolve to a file by package path alone</span></div>
+  <div class="stat"><b>137 / 137</b><span>distinct <code>core.framework.*</code> imports map to a file in the core-ng clone</span></div>
+</div>
+
+<h3>2.1 How far does plain name resolution get? (no language server)</h3>
+<ul>
+  <li><b>Own types:</b> 19,928 of 20,486 project-internal <code>import</code> statements map directly to
+    <code>&lt;module&gt;/src/{main,test}/java/&lt;package path&gt;/&lt;Class&gt;.java</code>. Almost all of the rest are
+    <b>nested types</b>, such as <code>SyncOrderLog.OrderStatus</code> (53 imports) and <code>Login.Level</code> (36).
+    Walking up to the outer class's file resolves them. Only third-party types without source remain, such as
+    <code>co.elastic.clients…</code>.</li>
+  <li><b>core-ng:</b> ub-project has 12,460 <code>core.*</code> import statements over 137 distinct names. Each maps to
+    one of the clone's source roots: <code>core-ng</code>, <code>core-ng-api</code>, <code>core-ng-test</code>,
+    <code>core-ng-search</code>, <code>core-ng-search-test</code> (<code>*/src/main/java</code>).</li>
+  <li><b>Version:</b> ub-project pins <code>coreng = "9.6.7"</code> (<code>gradle/libs.versions.toml</code>). The
+    clone is at commit <code>28f93756a</code>, "release 9.6.7", tag <code>9.6.7</code>, so they match today.</li>
+</ul>
+
+<h3>2.2 jdtls on a clean clone of ub-project</h3>
+<p>jdtls 1.63.0 (latest milestone, 51 MB download) ran on a throwaway <code>git clone --local</code> under
+<code>/tmp</code>, with your Gradle cache warm. All runs imported all 82 projects with no errors.
+"Footprint" is macOS's physical footprint (Activity Monitor's Memory column). It is steadier than RSS, which drops
+when idle memory gets compressed.</p>
+<table>
+  <tr><th>JVM heap setting</th><th>Ready</th><th>Import done</th><th>jdtls footprint (idle)</th><th>Gradle daemon footprint</th><th>Total</th><th>Live heap after GC</th></tr>
+  <tr><td>default (<code>-Xms1G</code>, no <code>-Xmx</code> → 4 GB cap)</td><td class="num">11.8 s</td><td class="num">36 s</td><td class="num">1,331 MB</td><td class="num">572 MB</td><td class="num"><span class="bad">~1.9 GB</span></td><td class="num">311 MB</td></tr>
+  <tr><td>default, first ever run (cold build cache)</td><td class="num">28.5 s</td><td class="num">53 s</td><td class="num">1,434 MB</td><td class="num">993 MB</td><td class="num"><span class="bad">~2.4 GB</span></td><td class="num">311 MB</td></tr>
+  <tr><td><code>-Xmx1G</code></td><td class="num">11.4 s</td><td class="num">35 s</td><td class="num">1,331 MB</td><td class="num">600 MB</td><td class="num"><span class="bad">~1.9 GB</span></td><td class="num">305 MB</td></tr>
+  <tr><td><code>-Xmx512m -Xms128m</code></td><td class="num">11.0 s</td><td class="num">36 s</td><td class="num">810 MB</td><td class="num">593 MB</td><td class="num"><span class="mid">~1.4 GB</span></td><td class="num">176 MB</td></tr>
+  <tr><td><code>-Xmx256m -Xms64m</code></td><td class="num">11.2 s</td><td class="num">40 s</td><td class="num">588 MB</td><td class="num">600 MB</td><td class="num"><span class="mid">~1.2 GB</span></td><td class="num">174 MB</td></tr>
+</table>
+<p class="legend">Footprint is the value 2 minutes after the import. The Gradle daemon is a separate JVM that jdtls starts for the import;
+it stays alive until Gradle's idle timeout. Only the import plus 8 lookups was tested at 256 MB, not long editing sessions or completion.</p>
+
+<h3>2.3 What jdtls returned (go to definition)</h3>
+<table>
+  <tr><th>Clicked</th><th>Result</th><th>Time</th></tr>
+  <tr><td>a type in another module (<code>OrderWebService</code>)</td><td><code>file://…/order-service-interface/…/OrderWebService.java</code></td><td class="num">≈ 500 ms first, 4 ms after</td></tr>
+  <tr><td>an enum-like view type (<code>DrawTypeView</code>)</td><td><code>file://…/common-interface/…</code></td><td class="num">21–78 ms</td></tr>
+  <tr><td>a method on an own type (<code>searchOrderService.search</code>)</td><td><code>file://…/SearchOrderService.java:38</code></td><td class="num">5–7 ms</td></tr>
+  <tr><td>a core-ng class (<code>BadRequestException</code>, <code>@Inject</code>)</td><td><code>jdt://contents/core-ng-9.6.7.jar/core.framework.web.exception/…</code></td><td class="num">6–13 ms</td></tr>
+  <tr><td>a core-ng method (<code>orderRepository.insert</code>, through the <code>Repository</code> interface)</td><td><code>jdt://…/core.framework.db/Repository.java</code> line 35</td><td class="num">24–33 ms</td></tr>
+</table>
+<p>Every <code>jdt://</code> result came back as <b>real source</b> from <code>core-ng-9.6.7-sources.jar</code> in
+<code>~/.gradle/caches</code>, not decompiled code. So jdtls shows the exact core-ng version ub-project builds against.</p>
+
+<div class="card warn">
+  <h3 style="margin-top:0">Costs found beyond memory</h3>
+  <ul style="margin-bottom:0">
+    <li><b>Writes into your repo:</b> 89 <code>.project</code>, 82 <code>.classpath</code>, 89 <code>.settings/</code> and
+      81 <code>bin/</code> folders (88 MB of compiled classes), one set per module. These come from Buildship, the Gradle
+      integration inside jdtls. Setting <code>java.import.generatesMetadataFilesAtProjectRoot=false</code> did <b>not</b>
+      stop it in 1.63.0. ub-project's <code>.gitignore</code> hides them from git, but they are on disk in every module.</li>
+    <li><b>Needs JDK 25:</b> 1.63.0's bundles require Java 25. On JDK 21 it exits with code 13, even though its launcher
+      script only checks for 21.</li>
+    <li><b>Disk:</b> a 382 MB index workspace per project (373 MB of it JDT indexes).</li>
+    <li><b>Robustness:</b> when the JVM fails to start it prints plain text on stdout, which breaks the LSP framing. The client
+      has to handle that.</li>
+    <li><b>intelliED changes needed:</b> it can only open <code>file://</code> locations today
+      (<code>lsp_store.rs</code> <code>open_local_buffer_via_lsp</code>). <code>jdt://</code> needs
+      <code>java/classFileContents</code> and read-only virtual documents; that is what OpenIDEA built. It would also need
+      an install flow, JDK discovery and Gradle daemon lifecycle handling.</li>
+  </ul>
+</div>
+
+<h3>2.4 How OpenIDEA does it (reference)</h3>
+<ul>
+  <li><b>Server:</b> jdtls, installed on demand from Settings, starting 2 s after a Gradle/Maven project opens.</li>
+  <li><b>Memory:</b> capped with <code>-Xmx2G -Xms100m -XX:+UseG1GC -XX:G1PeriodicGCInterval=60000
+    -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30</code>, "so the heap shrinks and memory goes back to the OS once an
+    import is over". No idle shutdown, and no memory budget in its evals.</li>
+  <li><b>JDK:</b> scans installed JDKs and downloads Temurin when none is new enough.</li>
+  <li><b>Library classes:</b> read-only tabs (<code>X.java</code> with source, <code>X.class</code> decompiled, with a
+    "Download Sources" banner).</li>
+  <li><b>No mapping of a dependency to a local checkout.</b> Composite builds are not passed to jdtls.</li>
+</ul>
+
+<h2>3. Options</h2>
+<table>
+  <tr><th></th><th>A. Name index (no server)</th><th>B. jdtls</th><th>C. A now, B opt-in later</th></tr>
+  <tr><td>Own classes, enums, interfaces</td><td class="ok">yes (imports, same package, nested, wildcard)</td><td class="ok">yes</td><td class="ok">yes</td></tr>
+  <tr><td>core-ng classes</td><td class="ok">yes, file in the clone</td><td class="ok">yes, sources jar (or the clone, with redirect)</td><td class="ok">yes</td></tr>
+  <tr><td>Methods / fields on a declared type</td><td class="mid">mostly (declared type of local / param / field, then its supertypes in indexed sources)</td><td class="ok">yes</td><td class="mid">A, then B</td></tr>
+  <tr><td><code>var</code>, chained calls, lambdas, overloads, inherited from jars</td><td class="bad">often wrong or nothing</td><td class="ok">yes</td><td class="mid">only with B</td></tr>
+  <tr><td>Find usages / rename / completion / compile errors</td><td class="bad">no (text search only)</td><td class="ok">yes</td><td class="mid">only with B</td></tr>
+  <tr><td>Extra memory while a Java file is open</td><td class="ok">a few MB (index of ~6k names)</td><td class="bad">1.2–2.4 GB (jdtls + Gradle daemon)</td><td class="ok">a few MB until B is enabled</td></tr>
+  <tr><td>Ready after opening</td><td class="ok">index scan, well under a second (estimate)</td><td class="mid">11–29 s ready, 35–53 s import</td><td></td></tr>
+  <tr><td>Writes into the repo</td><td class="ok">nothing</td><td class="bad">.project / .classpath / .settings / bin in every module</td><td></td></tr>
+  <tr><td>Requirements</td><td class="ok">none</td><td class="bad">JDK 25, 51 MB download, 382 MB index per project</td><td></td></tr>
+  <tr><td>Build effort</td><td class="mid">medium: grammar, index, resolver</td><td class="bad">large: install, JDK, Gradle, jdt:// documents, settings</td><td class="mid">medium now</td></tr>
+</table>
+
+<h2>4. Design of option A</h2>
+<pre>
+ click on a name in a .java file
+        │
+        ▼
+ tree-sitter-java: what is under the cursor?  ── type name / member access / annotation
+        │
+        ▼
+ resolve the type's fully qualified name (FQCN):
+   1. explicit import            import core.framework.web.Request;
+   2. nested type of an import   import app…SyncOrderLog;  →  SyncOrderLog.OrderStatus
+   3. same package / same file
+   4. wildcard imports           import app.order.api.*;
+   5. java.lang.*                (no source: nothing to open)
+        │
+        ▼
+ FQCN → file, from the index of source roots:
+   project:  */src/{main,test}/java   (found by scanning, no Gradle)
+   external: core-ng clone             */src/main/java   (from the mapping)
+        │
+        ▼
+ member (obj.method()): find obj's declared type in the file, resolve it as above,
+ find the method in that file, else walk extends / implements in indexed sources
+</pre>
+
+<h3>4.1 Mapping external sources (the core-ng clone)</h3>
+<ul>
+  <li><b>Where:</b> one global file, <code>&lt;data dir&gt;/java-sources.json</code>, like <code>databases.json</code>:
+    <code>[{"packages": ["core.framework"], "path": "~/Desktop/sam/projects/core-ng-project"}]</code>.
+    It applies to every project that imports those packages, so ub-project, lottery and others share it.
+    Its source roots are found by scanning for <code>*/src/main/java</code>.</li>
+  <li><b>How it opens:</b> as an "External Libraries" worktree. intelliED already has this for Rust crates
+    (<code>LibraryProvider</code>, read-only, grouped in the Project tool window). Read-only avoids editing core-ng by
+    accident from inside ub-project. You edit core-ng in its own project. <i>Open question below.</i></li>
+  <li><b>Version check:</b> read the dependency version ub-project pins (<code>libs.versions.toml</code> <code>coreng</code>)
+    and the clone's <code>git describe --tags</code>. If they differ, show a banner on files from the clone:
+    "core-ng clone is at 9.7.0; ub-project uses 9.6.7". This answers your question: after a <code>git pull</code> you
+    see the newest code, and intelliED tells you when that isn't what ub-project runs.</li>
+  <li><b>Unmapped packages:</b> a click on an unresolved third-party type (<code>co.elastic…</code>) does nothing
+    rather than open a wrong file. A later step could read sources jars from <code>~/.gradle/caches</code>, since they
+    are there (<code>core-ng-9.6.7-sources.jar</code> was found).</li>
+</ul>
+
+<h3>4.2 What else the grammar adds</h3>
+<p>The tree-sitter-java grammar replaces the regex highlighter, which gives proper Darcula highlighting (Javadoc green,
+annotations <span style="color:var(--yellow)">#BBB529</span>). It also brings what every bundled language gets:
+Structure (outline), bracket matching, indentation and text objects. <code>spec/languages.md</code> limits grammars to
+"languages edited seriously", and Java now is one.</p>
+
+<h2>5. Plan</h2>
+<ol>
+  <li><b>Grammar:</b> add tree-sitter-java, with highlights, outline, brackets and indents queries.</li>
+  <li><b>Index and type navigation:</b> scan project and mapped roots, resolve type names (imports, nested types,
+    same package, wildcards), cmd-click / go to definition. Add <code>java-sources.json</code>, the core-ng library
+    worktree and the version banner.</li>
+  <li><b>Members:</b> a field / method / enum constant on a declared type, walking supertypes in indexed sources.</li>
+  <li><b>Usages (text-based):</b> project search for the name, limited to files that import or share a package with the
+    declaring type. This is an approximation, labelled as one.</li>
+  <li><b>Only if 1–4 aren't enough:</b> jdtls opt-in per project, capped at <code>-Xmx512m -Xms128m</code> with
+    OpenIDEA's G1 flags (about 1.4 GB measured). This needs a fix for the metadata it writes, and <code>jdt://</code>
+    documents, redirected to the clone for mapped packages.</li>
+</ol>
+
+<h2>6. Open questions for you</h2>
+<ul>
+  <li><b>Read-only or editable:</b> should core-ng files opened from ub-project be read-only library files (proposed), or
+    editable like IntelliJ's <code>includeBuild</code>?</li>
+  <li><b>Usages:</b> is cmd-click navigation enough, or do you rely on Find Usages across ub-project often enough that
+    option B is worth its ~1.4 GB?</li>
+  <li><b>Other local repos:</b> are there other libraries you keep local clones of, besides core-ng, that the mapping
+    should cover from the start?</li>
+</ul>
+
+<h2>Appendix: method</h2>
+<ul>
+  <li>Import coverage: a script over <code>git ls-files '*.java'</code> in ub-project. Each <code>import</code> was checked
+    against the set of <code>src/{main,test}/java</code> paths. core-ng imports were checked against
+    <code>core-ng-project/*/src/main/java</code>.</li>
+  <li>jdtls: <code>/tmp/jdtls-bench/scripts/bench.py</code>, a small LSP client. JDK 25, <code>-data</code> and
+    <code>-configuration</code> under <code>/tmp</code>, the clone at <code>/tmp/jdtls-bench/ub-project</code>. Per-run
+    logs are in <code>/tmp/jdtls-bench/logs/&lt;tag&gt;/</code>. Repeat with
+    <code>git -C ub-project clean -fdXq &amp;&amp; python3 -I scripts/bench.py --tag &lt;tag&gt; [--xmx 512m --xms 128m]</code>.
+    Memory is from <code>vmmap -summary</code> (physical footprint) and <code>jcmd GC.heap_info</code>.</li>
+  <li>OpenIDEA: the source at <code>/tmp/oi</code> (<code>crates/ide-sdk/src/jdtls.rs</code>, <code>java.rs</code>,
+    <code>crates/ide-lsp/src/lib.rs</code>, <code>languages/java.toml</code>, <code>evals/</code>).</li>
+</ul>
+
+</main>
+</body>
+</html>
