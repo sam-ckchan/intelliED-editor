@@ -1925,7 +1925,7 @@ impl Workspace {
 
     /// Shows `pane`'s group (switching mode if needed), makes it the active pane
     /// there and the user's current pane. Focus is the caller's to move.
-    fn reveal_pane(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reveal_pane(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         self.last_content_pane = pane.downgrade();
         if self.git_history_center.root.contains_pane(pane) {
             if !pane.read(cx).is_zoomed() && self.has_zoomed(WorkspaceMode::GitHistory, cx) {

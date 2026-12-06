@@ -194,9 +194,10 @@ IntelliJ's shelf, separate from git's stash.
 ## Git History mode
 
 Commit history is kept apart from editing, in the Git tool window docked
-under the editors (`ui-layout.md`): its own pane group holding the git graph
-and commit tabs. Commit buffers are read-only blobs with no language server,
-so they are not mixed into editor panes. The workspace is in Git History mode
+under the editors (`ui-layout.md`): its own pane group holding the git graph.
+A commit's diff opens in the editor instead, as IntelliJ opens it in an
+editor tab, so it gets the full editor area rather than the tool window's
+strip. The workspace is in Git History mode
 while focus is inside the tool window and in Editor mode while it is in the
 editors or docks; the tool window stays open either way until hidden (`cmd-9`
 with focus inside, the Git stripe button, or closing its last tab). Where the
@@ -236,22 +237,24 @@ points below say Git History "is shown", read: has focus.
   (as zooming hides docks, other panes and the status bar in Editor mode). Every history tab is read-only, so the tab context menu
   leaves out "Close Multibuffers". History tabs and
   splits are not restored after a restart, but survive switching modes.
-- The graph and commit views open in the active history pane (the last
-  focused one); reopening a graph or commit that is already open activates or
-  replaces its tab in whichever pane holds it. An emptied history pane closes
+- The graph opens in the active history pane (the last focused one); a commit
+  view opens in the active editor pane and switches to Editor mode. Reopening
+  a graph or commit that is already open activates or replaces its tab in
+  whichever pane holds it (a commit tab dragged into a history pane stays
+  there). An emptied history pane closes
   unless it is the last one.
-- The graph and every commit view open only in a history pane: the graph
-  from `git_graph::Open` / File History, commits from the graph, blame, commit
-  tooltips, the stash picker and the git panel. Opening one switches to Git
-  History mode. A new repository-wide graph is always the first tab of its pane.
+- The graph opens only in a history pane (`git_graph::Open` / File History),
+  and switches to Git History mode. Commit views (from the graph, blame,
+  commit tooltips, the stash picker and the git panel) open in the editor. A new repository-wide graph is always the first tab of its pane.
   The repository-wide graph tab is permanent (`Item::is_permanent`): it has no
   close button, no Pin/Unpin entries, and every close path (Close, Close All,
   middle click, max tabs) skips it, so Git History mode is left through the
   window header switch. File history graphs close as usual.
 - "Open Revision" (the buffer header button, "Open File" elsewhere) on a
-  commit diff excerpt opens that revision as a read-only tab in the active
-  history pane, since it can't use workspace features. Buffers that are
-  project files still open in the editor. The revision tab keeps its commit's
+  commit diff excerpt opens that revision as a read-only tab beside the diff:
+  in the editor for a diff in the editor, in the active history pane while
+  Git History is shown. Buffers that are project files always open in the
+  editor. The revision tab keeps its commit's
   sidebar, with the file revealed (folders expanded, row highlighted) whenever
   the tab is focused. It shows the minimap like any editor: "active editor"
   means the active item of the pane shown in the current mode (the active

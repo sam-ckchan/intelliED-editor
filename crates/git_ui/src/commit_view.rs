@@ -103,7 +103,6 @@ use workspace::ToolbarItemEvent;
 use workspace::ToolbarItemLocation;
 use workspace::ToolbarItemView;
 use workspace::Workspace;
-use workspace::WorkspaceMode;
 use workspace::item::ItemEvent;
 use workspace::item::TabTooltipContent;
 use workspace::notifications::NotificationId;
@@ -463,18 +462,21 @@ impl CommitView {
                                 });
                             view._revision_subscriptions.push(subscription);
                         });
-                        // Reopening a commit replaces its tab, in whichever history pane holds it.
+                        // A commit opens in the editor like a file, as IntelliJ opens a commit's
+                        // diff in an editor tab. Reopening it replaces its tab in whichever pane
+                        // holds it.
                         let pane = workspace
-                            .git_history_panes()
-                            .into_iter()
+                            .panes()
+                            .iter()
+                            .chain(workspace.git_history_panes())
                             .find(|pane| {
                                 pane.read(cx)
                                     .items_of_type::<CommitView>()
                                     .any(|view| view.read(cx).commit.sha == commit_sha)
                             })
-                            .unwrap_or_else(|| workspace.git_history_pane())
+                            .unwrap_or_else(|| workspace.active_pane())
                             .clone();
-                        workspace.set_active_git_history_pane(&pane, window, cx);
+                        workspace.reveal_pane(&pane, window, cx);
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
@@ -493,7 +495,6 @@ impl CommitView {
                                 pane.add_item(Box::new(commit_view), true, true, None, window, cx);
                             }
                         });
-                        workspace.set_mode(WorkspaceMode::GitHistory, window, cx);
                     })
                     .log_err()
             })
@@ -898,7 +899,7 @@ impl CommitView {
                     let Some(pane) = workspace.pane_for_item_id(commit_view_id) else {
                         return;
                     };
-                    workspace.set_active_git_history_pane(&pane, window, cx);
+                    workspace.reveal_pane(&pane, window, cx);
                     pane.update(cx, |pane, cx| {
                         let ix = pane.items().position(|item| item.item_id() == commit_view_id);
                         if let Some(ix) = ix {
@@ -1040,7 +1041,7 @@ impl CommitView {
             + 'static,
     {
         let Some(commit_view) =
-            workspace.git_history_pane().read(cx).active_item().and_then(|item| item.downcast::<CommitView>())
+            workspace.shown_pane().read(cx).active_item().and_then(|item| item.downcast::<CommitView>())
         else {
             return;
         };
@@ -1091,12 +1092,8 @@ impl CommitView {
         workspace
             .update_in(cx, |workspace, window, cx| {
                 let commit_view_id = commit_view.entity_id();
-                let pane = workspace
-                    .git_history_panes()
-                    .into_iter()
-                    .find(|pane| pane.read(cx).items().any(|item| item.item_id() == commit_view_id))
-                    .unwrap_or_else(|| workspace.git_history_pane())
-                    .clone();
+                let pane =
+                    workspace.pane_for_item_id(commit_view_id).unwrap_or_else(|| workspace.active_pane().clone());
                 pane.update(cx, |pane, cx| pane.close_item_by_id(commit_view_id, SaveIntent::Skip, window, cx))
             })?
             .await?;
