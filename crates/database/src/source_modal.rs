@@ -103,6 +103,13 @@ pub fn validate(id: String, kind: DbKind, values: &FormValues) -> Result<DataSou
     })
 }
 
+/// The password typed into the field, or `None` to keep the saved one (an empty field). A copied
+/// token's trailing newline is dropped, as a single-line password field would.
+pub fn new_password(field: &str) -> Option<&str> {
+    let password = field.trim_end_matches(['\n', '\r']);
+    (!password.is_empty()).then_some(password)
+}
+
 impl DataSourceModal {
     pub fn new(source: Option<DataSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kind = source.as_ref().map_or(DbKind::Postgres, |source| source.kind);
@@ -146,12 +153,15 @@ impl DataSourceModal {
             status: None,
             test_task: None,
         };
-        // Show the saved password (masked), so OK keeps it.
+        // As IntelliJ: a saved password isn't loaded into the field, which shows `<hidden>` and
+        // stays empty, so a pasted password replaces it rather than landing inside the old one.
         if let Some(source) = source {
             let password_editor = this.editor(Field::Password);
             this.test_task = Some(cx.spawn_in(window, async move |_, cx| {
-                if let Some(password) = source::read_password(source.id).await {
-                    password_editor.update_in(cx, |editor, window, cx| editor.set_text(password, window, cx)).ok();
+                if source::read_password(source.id).await.is_some() {
+                    password_editor
+                        .update_in(cx, |editor, window, cx| editor.set_placeholder_text("<hidden>", window, cx))
+                        .ok();
                 }
             }));
         }
@@ -199,8 +209,13 @@ impl DataSourceModal {
             }
         };
         self.status = Some((true, "Connecting…".into()));
-        let password = (!values.password.is_empty()).then_some(values.password);
+        let saved = self.editing.clone();
         self.test_task = Some(cx.spawn(async move |this, cx| {
+            let password = match (new_password(&values.password), saved) {
+                (Some(password), _) => Some(password.to_string()),
+                (None, Some(id)) => source::read_password(id).await,
+                (None, None) => None,
+            };
             let result = driver::run(source.kind, source.params(password), "SELECT 1".to_string()).await;
             this.update(cx, |this, cx| {
                 this.status = Some(match result {
@@ -229,13 +244,15 @@ impl DataSourceModal {
                 return;
             }
         };
-        let (id, password) = (source.id.clone(), values.password);
-        cx.background_spawn(async move {
-            if let Err(error) = source::store_password(id, password).await {
-                log::error!("{error:#}");
-            }
-        })
-        .detach();
+        if let Some(password) = new_password(&values.password) {
+            let (id, password) = (source.id.clone(), password.to_string());
+            cx.background_spawn(async move {
+                if let Err(error) = source::store_password(id, password).await {
+                    log::error!("{error:#}");
+                }
+            })
+            .detach();
+        }
         store.update(cx, |store, cx| store.upsert(source, cx));
         cx.emit(DismissEvent);
     }
@@ -324,6 +341,14 @@ mod tests {
 
     fn values(host: &str, port: &str) -> FormValues {
         FormValues { host: host.into(), port: port.into(), user: " sam ".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn test_new_password() {
+        assert_eq!(new_password(""), None);
+        assert_eq!(new_password("\n"), None);
+        assert_eq!(new_password("ya29.token\n"), Some("ya29.token"));
+        assert_eq!(new_password(" p w "), Some(" p w "));
     }
 
     #[test]

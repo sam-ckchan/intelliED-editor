@@ -28,7 +28,10 @@ missing client is an error naming the `brew install` that provides it.
   config on stdin (`-K -`) that also carries the statement for ClickHouse.
 - Add / Edit Data Source: kind (PostgreSQL / MySQL / ClickHouse), name
   (defaults to `kind host`), host, port (follows the kind's default while
-  untouched), user, password (masked; editing shows the saved one), database
+  untouched), user, password (masked; as IntelliJ, editing leaves the field
+  empty with a `<hidden>` placeholder: empty keeps the saved password, which
+  Test Connection then uses, and anything typed or pasted replaces it whole,
+  minus a trailing newline), database
   (optional for MySQL and ClickHouse). Test Connection runs `SELECT 1`. A
   ClickHouse host may be a full `http(s)://` URL;
   a bare host uses `https` on ports 443 and 8443, `http` otherwise.
