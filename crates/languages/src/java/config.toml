@@ -1,0 +1,15 @@
+name = "Java"
+auto_indent_using_last_non_empty_line = true
+path_suffixes = ["java"]
+line_comments = ["// "]
+autoclose_before = ";:.,=}])>"
+brackets = [
+    { start = "{", end = "}", close = true, newline = true, surround = true },
+    { start = "[", end = "]", close = true, newline = true, surround = true },
+    { start = "(", end = ")", close = true, newline = true, surround = true },
+    { start = "\"", end = "\"", close = true, newline = false, surround = true, not_in = ["comment", "string"] },
+    { start = "'", end = "'", close = true, newline = false, surround = true, not_in = ["comment", "string"] },
+    { start = "/*", end = " */", close = true, newline = false, surround = true, not_in = ["comment", "string"] },
+]
+block_comment = { start = "/*", prefix = "", end = "*/", tab_size = 1 }
+documentation_comment = { start = "/**", prefix = "* ", end = "*/", tab_size = 1 }

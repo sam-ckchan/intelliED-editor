@@ -28,7 +28,7 @@
   - There are no per-language task variables, so the Rust run/target-dir and
     Python test-runner overrides are gone.
 - Tree-sitter grammars are only bundled for languages edited seriously: Bash,
-  CSS, Go, HTML (with injected JS/CSS), JavaScript, JSON/JSONC, Markdown,
+  CSS, Go, HTML (with injected JS/CSS), Java, JavaScript, JSON/JSONC, Markdown,
   Python, Rust, TSX, TypeScript, YAML. They drive highlighting plus
   structure-aware features (auto-indent, brackets, outline, text objects,
   runnables, string/comment scopes). They are always compiled in (no feature gate).
@@ -271,3 +271,21 @@
   - `registry/src/<index>/<name>-<version>/`, named `<name>-<version>`
   - `git/checkouts/<repo>-<hash>/<rev>/`, named `<repo>@<rev>`
   - `lib/rustlib/src/rust/library/<crate>/` (std sources), named `<crate>`
+
+## Java
+
+- No language server: jdtls was measured at ~1.2–2.4 GB with its Gradle daemon,
+  needs JDK 25 and writes Eclipse metadata into every module
+  (`research/java-support.html`). Java gets a tree-sitter grammar and, for
+  navigation, an in-process index instead.
+- Highlighting follows Darcula's roles rather than colouring every identifier:
+  method declarations, fields (declared, `this.x`, `Type.x`) and ALL_CAPS
+  constants, enum constants, annotations, keywords and primitive types are
+  coloured; calls, locals, parameters and type uses stay plain. Javadoc
+  (`/** */`) is `comment.doc`.
+- Structure comes from `outline.scm` (`document_symbols` off): types, fields
+  (one row per declarator), enum constants, and methods / constructors shown
+  with their whole parameter list, `handle(List<String> ids, int retries)`.
+- Saving changes nothing: no format on save, no trailing-whitespace or final
+  newline fixes, so files shared with IntelliJ users don't pick up whitespace
+  diffs.
