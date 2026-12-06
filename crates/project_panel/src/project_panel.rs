@@ -130,8 +130,11 @@ use serde::Deserialize;
 use settings::FolderIndicator;
 use smallvec::SmallVec;
 use svg_preview::svg_preview_view::SvgPreviewView;
+use ui::ButtonCommon as _;
+use ui::Clickable as _;
 use ui::ContextMenu;
 use ui::DecoratedIcon;
+use ui::IconButton;
 use ui::IconDecoration;
 use ui::IconDecorationKind;
 use ui::IndentGuideColors;
@@ -793,9 +796,8 @@ impl ProjectPanel {
                 .detach();
 
                 cx.subscribe_in(&project, window, |this, project, event, window, cx| match event {
-                    project::Event::ActiveEntryChanged(Some(entry_id)) => {
-                        this.reveal_entry(project.clone(), *entry_id, true, window, cx).ok();
-                    }
+                    // The active file isn't revealed on its own (IntelliJ's "Always Select Opened
+                    // File" off); the header's Select Opened File button and `alt-f1` do it.
                     project::Event::ActiveEntryChanged(None) => {
                         let is_active_item_file_diff_view = this
                             .workspace
@@ -808,7 +810,7 @@ impl ProjectPanel {
                         }
                     }
                     project::Event::RevealInProjectPanel(entry_id) => {
-                        if let Some(()) = this.reveal_entry(project.clone(), *entry_id, false, window, cx).log_err() {
+                        if let Some(()) = this.reveal_entry(project.clone(), *entry_id, window, cx).log_err() {
                             cx.emit(PanelEvent::Activate);
                         }
                     }
@@ -5626,11 +5628,19 @@ impl ProjectPanel {
         dispatch_context
     }
 
+    /// Reveals and selects the active editor's file, like `pane::RevealInProjectPanel`; nothing
+    /// when the active item isn't a project file.
+    fn select_opened_file(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(entry_id) = self.project.read(cx).active_entry() else {
+            return;
+        };
+        self.reveal_entry(self.project.clone(), entry_id, window, cx).log_err();
+    }
+
     fn reveal_entry(
         &mut self,
         project: Entity<Project>,
         entry_id: ProjectEntryId,
-        skip_ignored: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -5640,22 +5650,6 @@ impl ProjectPanel {
             .context("can't reveal a non-existent entry in the project panel")?;
         let worktree = worktree.read(cx);
         let worktree_id = worktree.id();
-        let is_ignored =
-            worktree.entry_for_id(entry_id).is_none_or(|entry| entry.is_ignored && !entry.is_always_included);
-        // Library sources are often gitignored (e.g. by an ignore file above the
-        // registry), but opening one should still reveal it.
-        if skip_ignored && is_ignored && worktree.library_name().is_none() {
-            if self.index_for_entry(entry_id, worktree_id).is_none() {
-                anyhow::bail!("can't reveal an ignored entry in the project panel");
-            }
-
-            self.selection = Some(SelectedEntry { worktree_id, entry_id });
-            self.marked_entries.clear();
-            self.marked_entries.push(SelectedEntry { worktree_id, entry_id });
-            self.autoscroll(cx);
-            cx.notify();
-            return Ok(());
-        }
         let is_active_item_file_diff_view = self
             .workspace
             .upgrade()
@@ -6400,6 +6394,17 @@ impl Panel for ProjectPanel {
 
     fn activation_priority(&self) -> u32 {
         1
+    }
+
+    fn render_header_buttons(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(
+            IconButton::new("select-opened-file", IconName::Crosshair)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::text("Select Opened File (⌥F1)"))
+                .on_click(cx.listener(|this, _, window, cx| this.select_opened_file(window, cx)))
+                .into_any_element(),
+        )
     }
 }
 

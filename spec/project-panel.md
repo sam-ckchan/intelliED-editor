@@ -12,7 +12,10 @@
   errors and warnings, no git status letter indicator. The root entry is always
   shown. Directories sort first, then case-insensitive natural name order; the
   open-path prompt also lists directories first.
-- Single-child directories auto-fold. The active entry is always revealed.
+- Single-child directories auto-fold. The active file is not revealed on its
+  own (IntelliJ's "Always Select Opened File" off): the header's Select Opened
+  File button (crosshair, before Hide) and `alt-f1` (`pane::RevealInProjectPanel`,
+  from an editor) expand to it and select it.
   Drag and drop is always on. New, pasted, and dropped files open.
   Drag and drop is internal only: files cannot be dragged out to Finder or
   other apps, nor dropped in from them. Exchange files with Finder through
@@ -87,8 +90,7 @@
   The group row is a one-entry section with ids no worktree uses, so row
   indexing, selection and scrolling treat it like any other row. Revealing a
   library file expands the group, including the first time its library is
-  listed. Auto-reveal skips ignored files, but not library files, which are
-  often gitignored on their host.
+  listed.
 - Outside the panel, a library file is labeled by its full path (multibuffer
   headers), since a library-relative path like `src/lib.rs` reads
   as a project file.

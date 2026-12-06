@@ -135,7 +135,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `ToolWindow.defaultHeaderHeight`): its title (Project,
   Structure: the panel's `icon_tooltip`), or the panel's own tabs
   (`Panel::render_title`; Commit's "Commit" / "Shelf", the selected one
-  underlined in the accent colour), and a Hide button at the end. The bottom dock
+  underlined in the accent colour), and a Hide button at the end, after the
+  panel's own buttons (`Panel::render_header_buttons`; Project's Select
+  Opened File). The bottom dock
   holds panes, which draw their own islands.
 - Tabs are pills inside the editor island's 40px top row: 28px high, 6px
   corners, 8px padding (`EditorTabs.tabInsets`), 4px apart, every label at full contrast (or its git

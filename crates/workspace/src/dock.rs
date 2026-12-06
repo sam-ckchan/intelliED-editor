@@ -103,6 +103,10 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn render_title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
+    /// Buttons at the end of the tool window header, before Hide (IntelliJ's title actions).
+    fn render_header_buttons(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
     }
@@ -139,6 +143,7 @@ pub trait PanelHandle: Send + Sync {
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
     fn render_title(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
+    fn render_header_buttons(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     /// See `Panel::activation_focus_handle`.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -217,6 +222,10 @@ where
 
     fn render_title(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.update(cx, |this, cx| this.render_title(window, cx))
+    }
+
+    fn render_header_buttons(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.update(cx, |this, cx| this.render_header_buttons(window, cx))
     }
 
     fn to_any(&self) -> AnyView {
@@ -810,11 +819,12 @@ impl Render for Dock {
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
             let title = is_tool_window_island(position).then(|| {
-                entry.panel.render_title(window, cx).unwrap_or_else(|| {
+                let title = entry.panel.render_title(window, cx).unwrap_or_else(|| {
                     Label::new(entry.panel.icon_tooltip(window, cx).unwrap_or_default())
                         .weight(gpui::FontWeight::MEDIUM)
                         .into_any_element()
-                })
+                });
+                (title, entry.panel.render_header_buttons(window, cx))
             });
             let create_resize_handle = || {
                 let handle = div()
@@ -887,11 +897,11 @@ impl Render for Dock {
                         .size_full()
                         // A side tool window is an island with a title header; the bottom dock's panes
                         // (the terminal) are islands themselves.
-                        .when_some(title, |this, title| {
+                        .when_some(title, |this, (title, buttons)| {
                             this.rounded(crate::ISLAND_RADIUS)
                                 .bg(cx.theme().colors().panel_background)
                                 .p(crate::ISLAND_INSET)
-                                .child(render_tool_window_header(title, position, self.workspace.clone()))
+                                .child(render_tool_window_header(title, buttons, position, self.workspace.clone()))
                         })
                         .child(
                             div()
@@ -913,9 +923,11 @@ const fn is_tool_window_island(position: DockPosition) -> bool {
     !matches!(position, DockPosition::Bottom)
 }
 
-/// A tool window's header, as in IntelliJ: its title, and a Hide button at the end.
+/// A tool window's header, as in IntelliJ: its title, then the tool window's own buttons and a
+/// Hide button at the end.
 fn render_tool_window_header(
     title: AnyElement,
+    buttons: Option<AnyElement>,
     position: DockPosition,
     workspace: WeakEntity<Workspace>,
 ) -> impl IntoElement {
@@ -928,13 +940,15 @@ fn render_tool_window_header(
         .justify_between()
         .child(title)
         .child(
-            ui::IconButton::new("hide-tool-window", ui::IconName::Dash)
-                .icon_size(IconSize::Small)
-                .icon_color(Color::Muted)
-                .tooltip(Tooltip::text("Hide"))
-                .on_click(move |_, window, cx| {
-                    workspace.update(cx, |workspace, cx| workspace.toggle_dock(position, window, cx)).log_err();
-                }),
+            h_flex().gap_0p5().children(buttons).child(
+                ui::IconButton::new("hide-tool-window", ui::IconName::Dash)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text("Hide"))
+                    .on_click(move |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| workspace.toggle_dock(position, window, cx)).log_err();
+                    }),
+            ),
         )
 }
 
