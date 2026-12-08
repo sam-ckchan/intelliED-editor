@@ -242,6 +242,10 @@ from the installed app only resolve the panic location itself.
 - Glyphs are always rasterized as grayscale coverage masks (monochrome atlas)
   or colour emoji (polychrome atlas). There is no subpixel/LCD text pipeline
   and no text rendering mode setting.
+- Each window caches the raster bounds and atlas tile of the glyphs it has
+  painted (up to 16,384, then it starts over), so a repeated glyph takes no
+  text system or atlas lock. The atlas never removes a glyph tile; a change
+  that evicts glyph tiles must also clear this cache.
 - The window-sized path render targets (about 33 MB at 4K) are allocated by
   the first frame that draws paths. They are released when the drawable size
   changes, 10s after the last frame that drew a path, and at once when the

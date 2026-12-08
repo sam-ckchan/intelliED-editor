@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::Result;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::ContentMask;
@@ -51,6 +52,33 @@ use crate::util::round_half_toward_zero;
 use crate::util::round_half_toward_zero_f64;
 use crate::util::round_stroke_to_device_pixel;
 use crate::util::round_to_device_pixel;
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 1 << 14;
+
+/// A window's painted glyphs, so a repeated glyph skips the text system and atlas locks.
+/// Entries stay valid because the atlas never removes a glyph tile.
+#[derive(Default)]
+pub(super) struct GlyphCache {
+    entries: FxHashMap<RenderGlyphParams, (Bounds<DevicePixels>, Option<AtlasTile>)>,
+}
+
+impl GlyphCache {
+    fn get_or_insert_with(
+        &mut self,
+        params: RenderGlyphParams,
+        resolve: impl FnOnce(&RenderGlyphParams) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)>,
+    ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
+        if let Some(entry) = self.entries.get(&params) {
+            return Ok(*entry);
+        }
+        let entry = resolve(&params)?;
+        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(params, entry);
+        Ok(entry)
+    }
+}
 
 impl Window {
     /// Rounds a logical value to the nearest device pixel.
@@ -434,6 +462,23 @@ impl Window {
         });
     }
 
+    /// The glyph's raster bounds and atlas tile, rasterizing it on first use. No tile means nothing to draw.
+    fn glyph_sprite(&mut self, params: RenderGlyphParams) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
+        let text_system = &self.text_system;
+        let sprite_atlas = &self.sprite_atlas;
+        self.glyph_cache.get_or_insert_with(params, |params| {
+            let raster_bounds = text_system.raster_bounds(params)?;
+            if raster_bounds.is_zero() {
+                return Ok((raster_bounds, None));
+            }
+            let tile = sprite_atlas.get_or_insert_with(params.clone().into(), &mut || {
+                let (size, bytes) = text_system.rasterize_glyph(params)?;
+                Ok(Some((size, Cow::Owned(bytes))))
+            })?;
+            Ok((raster_bounds, tile))
+        })
+    }
+
     /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
     ///
     /// The y component of the origin is the baseline of the glyph.
@@ -474,15 +519,8 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+        let (raster_bounds, tile) = self.glyph_sprite(params)?;
+        if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -530,16 +568,8 @@ impl Window {
             dilation: 0,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
-
+        let (raster_bounds, tile) = self.glyph_sprite(params)?;
+        if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -844,9 +874,55 @@ pub fn outline(
 
 #[cfg(test)]
 mod tests {
-    use smallvec::SmallVec;
+    use super::*;
 
-    use super::take_unpainted_frames;
+    fn glyph_params(glyph_id: u32) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(glyph_id),
+            font_size: px(13.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.,
+            is_emoji: false,
+            dilation: 0,
+        }
+    }
+
+    #[test]
+    fn glyph_cache_resolves_each_glyph_once() {
+        let bounds = Bounds::new(Point::default(), size(DevicePixels(8), DevicePixels(16)));
+        let mut cache = GlyphCache::default();
+        let mut resolved = 0;
+        for _ in 0..3 {
+            let entry = cache
+                .get_or_insert_with(glyph_params(1), |_| {
+                    resolved += 1;
+                    Ok((bounds, None))
+                })
+                .unwrap();
+            assert_eq!(entry, (bounds, None));
+        }
+        assert_eq!(resolved, 1);
+
+        // A failed glyph is not cached, so it is retried.
+        for _ in 0..2 {
+            let result = cache.get_or_insert_with(glyph_params(2), |_| {
+                resolved += 1;
+                Err(anyhow::anyhow!("no glyph"))
+            });
+            result.unwrap_err();
+        }
+        assert_eq!(resolved, 3);
+    }
+
+    #[test]
+    fn glyph_cache_starts_over_when_full() {
+        let mut cache = GlyphCache::default();
+        for glyph_id in 0..=MAX_GLYPH_CACHE_ENTRIES as u32 {
+            cache.get_or_insert_with(glyph_params(glyph_id), |_| Ok((Bounds::default(), None))).unwrap();
+        }
+        assert_eq!(cache.entries.len(), 1);
+    }
 
     #[test]
     fn take_unpainted_frames_keeps_this_and_the_previous_window_frame() {

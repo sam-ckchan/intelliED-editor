@@ -651,6 +651,7 @@ pub struct Window {
     is_resizable: bool,
     is_minimizable: bool,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    glyph_cache: paint::GlyphCache,
     text_system: Rc<WindowTextSystem>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1110,6 +1111,7 @@ impl Window {
             is_resizable,
             is_minimizable,
             sprite_atlas,
+            glyph_cache: paint::GlyphCache::default(),
             text_system,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
