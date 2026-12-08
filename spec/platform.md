@@ -261,6 +261,9 @@ from the installed app only resolve the panic location itself.
   `App::keyboard_layout` use the layout in effect at launch, and there is no
   layout-change notification. Switching layouts needs a restart for shortcuts
   to follow the new layout. Input methods are unaffected.
+- A mouse down the input method doesn't consume ends a pending composition
+  (dead key or IME): the input method discards its marked text and the input
+  handler unmarks, so the next key lands at the clicked position.
 - GPUI's platform traits carry only what macOS implements: no anchored popup
   window kind, jump list, async clipboard read, missing-glyph reporting, font
   prewarming, GPU specs, or timer-resolution hook.
