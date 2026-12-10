@@ -395,6 +395,33 @@ the selected commit, so the shortcuts also work in the log:
   providers); in the branch submenu, In All Repositories, Compare with
   'current' and deleting remote branches.
 
+## Commit range
+
+A combined diff of several commits, picked in the log by its two ends. Only
+ranges: there is no tree for an arbitrary set of commits without replaying
+them.
+
+- Shift-click or cmd-click a second commit, or `shift-up` / `shift-down`, picks
+  the other end; a plain click or arrow goes back to one commit. A reload
+  collapses the range to the commit last picked.
+- The diff is the tree before the older end against the newer end (the empty
+  tree for a root commit), so every file has two real sides and the changed
+  files operations work: "Open Revision" is the file at the newer end.
+- When the older end is not an ancestor of the newer (two branches), the two
+  trees are compared instead, shown as `older ↔ newer`.
+- The log highlights the commits the diff sums up (`older^..newer`), not the
+  rows between the ends: rows of another branch stay unhighlighted, and merged
+  side branches are included. Until the range has loaded only the ends show.
+- The sidebar shows, in place of the message and author, the commit count,
+  `older..newer` and the list of commits; clicking one goes to that commit (in
+  the log: selects it; in a range diff: opens its diff).
+- `enter`, a double click or a changed file opens the range diff in an editor
+  tab titled `older..newer`, reused per pair of ends.
+- Right-clicking a highlighted commit keeps the range and offers Show Diff and
+  Copy Revision Range (`older^..newer`, what `git diff` / `git log` take).
+  Commit actions (cherry-pick, reset, edit message…) act on one commit only, so
+  neither the menu nor their shortcuts do anything on a range.
+
 ## Git graph
 
 - The repository graph (not file history) starts with IntelliJ's branches

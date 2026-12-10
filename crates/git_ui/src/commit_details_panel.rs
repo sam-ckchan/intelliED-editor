@@ -97,6 +97,8 @@ use crate::git_panel::TREE_INDENT;
 use crate::git_status_icon;
 
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
+/// Rows of a range's commit list before it scrolls.
+const MAX_RANGE_COMMIT_ROWS: usize = 10;
 
 pub enum CommitDetailsEvent {
     /// A changed file was clicked.
@@ -107,6 +109,46 @@ pub enum CommitDetailsEvent {
     OpenFileInProject(RepoPath),
     /// A ref chip was right-clicked.
     DeployRefMenu { position: Point<Pixels>, name: SharedString },
+    /// A commit in a range's list was clicked.
+    SelectCommit(Oid),
+}
+
+/// The other end of a range selection: the panel's `sha` is the newer commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommitRange {
+    pub(crate) older: Oid,
+    /// The commits the diff sums up, newest first; empty until loaded.
+    pub(crate) commits: Arc<[Oid]>,
+    /// `older` is not an ancestor: the diff compares the two commits' trees.
+    pub(crate) is_compare: bool,
+}
+
+impl CommitRange {
+    pub(crate) fn unloaded(older: Oid) -> Self {
+        Self { older, commits: Arc::default(), is_compare: false }
+    }
+
+    /// `older..newer`, or `older ↔ newer` when the two are only compared.
+    pub(crate) fn label(&self, newer: &str) -> String {
+        let older = self.older.display_short();
+        let newer = newer.get(0..git::SHORT_SHA_LENGTH).unwrap_or(newer);
+        if self.is_compare { format!("{older} ↔ {newer}") } else { format!("{older}..{newer}") }
+    }
+
+    /// What git takes for this range (`git diff`, `git log`), up to `newer`.
+    pub(crate) fn revision(&self, newer: &str) -> String {
+        let older = self.older;
+        if self.is_compare { format!("{older}..{newer}") } else { format!("{older}^..{newer}") }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        match (self.is_compare, self.commits.len()) {
+            (_, 0) => "Loading…".to_string(),
+            (true, _) => "Comparing 2 commits".to_string(),
+            (false, 1) => "1 commit".to_string(),
+            (false, count) => format!("{count} commits"),
+        }
+    }
 }
 
 /// The commit card: author, refs, SHA, message and changed files of one commit.
@@ -116,6 +158,8 @@ pub struct CommitDetailsPanel {
     repository: WeakEntity<Repository>,
     languages: Option<Arc<LanguageRegistry>>,
     sha: Option<Oid>,
+    /// Set when the panel shows the combined diff of a range ending at `sha`.
+    range: Option<CommitRange>,
     ref_names: Vec<SharedString>,
     ref_color: Hsla,
     files: Option<Vec<ChangedFileEntry>>,
@@ -126,6 +170,7 @@ pub struct CommitDetailsPanel {
     message_scroll_handle: ScrollHandle,
     search_highlight: Option<(String, bool)>,
     files_scroll_handle: UniformListScrollHandle,
+    range_scroll_handle: UniformListScrollHandle,
     view_mode: ChangedFilesViewMode,
     expanded_dirs: FxHashMap<RepoPath, bool>,
     /// The file whose revision is open in the active tab.
@@ -146,6 +191,7 @@ impl CommitDetailsPanel {
             repository: WeakEntity::new_invalid(),
             languages,
             sha: None,
+            range: None,
             ref_names: Vec::new(),
             ref_color: Hsla::default(),
             files: None,
@@ -155,6 +201,7 @@ impl CommitDetailsPanel {
             message_scroll_handle: ScrollHandle::new(),
             search_highlight: None,
             files_scroll_handle: UniformListScrollHandle::new(),
+            range_scroll_handle: UniformListScrollHandle::new(),
             view_mode: ChangedFilesViewMode::default(),
             expanded_dirs: FxHashMap::default(),
             revealed_path: None,
@@ -183,21 +230,11 @@ impl CommitDetailsPanel {
     ) {
         self.ref_names = ref_names;
         self.ref_color = ref_color;
-        if self.sha == Some(sha) && self.repository == repository.downgrade() {
+        if self.sha == Some(sha) && self.range.is_none() && self.repository == repository.downgrade() {
             cx.notify();
             return;
         }
-        self.repository = repository.downgrade();
-        self.sha = Some(sha);
-        self.files = None;
-        self.diff = None;
-        self.diff_stats = (0, 0);
-        self.message = None;
-        self.expanded_dirs.clear();
-        self.revealed_path = None;
-        self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        self._diff_task = None;
-        self._message_task = None;
+        self.reset(repository, sha, None);
 
         match repository.update(cx, |repo, cx| repo.fetch_commit_data(sha, true, cx).clone()) {
             CommitDataState::Loaded(data) => self.set_message(data.message.clone(), cx),
@@ -205,7 +242,7 @@ impl CommitDetailsPanel {
                 self._message_task = Some(cx.spawn(async move |this, cx| {
                     if let Ok(data) = receiver.await {
                         this.update(cx, |this, cx| {
-                            if this.sha == Some(data.sha) {
+                            if this.sha == Some(data.sha) && this.range.is_none() {
                                 this.set_message(data.message.clone(), cx);
                             }
                         })
@@ -218,6 +255,74 @@ impl CommitDetailsPanel {
         cx.notify();
     }
 
+    fn reset(&mut self, repository: &Entity<Repository>, sha: Oid, range: Option<CommitRange>) {
+        self.repository = repository.downgrade();
+        self.sha = Some(sha);
+        self.range = range;
+        self.files = None;
+        self.diff = None;
+        self.diff_stats = (0, 0);
+        self.message = None;
+        self.expanded_dirs.clear();
+        self.revealed_path = None;
+        self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self._diff_task = None;
+        self._message_task = None;
+    }
+
+    /// Shows the combined diff from `older` up to `newer`, loading it from the repository.
+    pub(crate) fn set_range(
+        &mut self,
+        repository: &Entity<Repository>,
+        older: Oid,
+        newer: Oid,
+        cx: &mut Context<Self>,
+    ) {
+        self.ref_names.clear();
+        let shown = self.sha == Some(newer) && self.range.as_ref().is_some_and(|range| range.older == older);
+        if shown && self.repository == repository.downgrade() {
+            return;
+        }
+        self.reset(repository, newer, Some(CommitRange::unloaded(older)));
+        let range_task =
+            repository.update(cx, |repo, cx| repo.load_commit_range(older.to_string(), newer.to_string(), cx));
+        self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let Some(loaded) = range_task.await.log_err() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if this.sha == Some(newer)
+                    && let Some(range) = this.range.as_mut().filter(|range| range.older == older)
+                {
+                    range.commits = loaded.commits.into();
+                    range.is_compare = loaded.is_compare;
+                    this.set_diff(Arc::new(loaded.diff), cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Shows a range that is already loaded, as a commit view does for the graph's.
+    pub(crate) fn set_loaded_range(
+        &mut self,
+        repository: &Entity<Repository>,
+        newer: Oid,
+        range: CommitRange,
+        diff: Arc<CommitDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ref_names.clear();
+        self.reset(repository, newer, Some(range));
+        self.set_diff(diff, cx);
+    }
+
+    /// The range shown, with its commits once `diff` is there.
+    pub(crate) const fn range(&self) -> Option<&CommitRange> {
+        self.range.as_ref()
+    }
+
     /// Loads the changed files of the current commit from the repository.
     pub fn load_diff(&mut self, cx: &mut Context<Self>) {
         let (Some(sha), Some(repository)) = (self.sha, self.repository.upgrade()) else {
@@ -227,7 +332,7 @@ impl CommitDetailsPanel {
         self._diff_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(diff) = diff_task.await {
                 this.update(cx, |this, cx| {
-                    if this.sha == Some(sha) {
+                    if this.sha == Some(sha) && this.range.is_none() {
                         this.set_diff(Arc::new(diff), cx);
                     }
                 })
@@ -435,6 +540,53 @@ impl CommitDetailsPanel {
             })
     }
 
+    fn render_range_header(&self, sha: Oid, range: &CommitRange) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .p_2()
+            .items_center()
+            .child(Label::new(range.summary()))
+            .child(Label::new(range.label(&sha.to_string())).color(Color::Muted).size(LabelSize::Small))
+    }
+
+    /// The commits a range sums up, in place of a message; a click goes to that commit.
+    fn render_range_commits(&self, range: &CommitRange, cx: &Context<Self>) -> impl IntoElement {
+        let commits = range.commits.clone();
+        let repository = self.repository.clone();
+        let panel = cx.weak_entity();
+        uniform_list("range-commits", commits.len(), move |visible, _window, cx| {
+            visible
+                .map(|ix| {
+                    let sha = commits[ix];
+                    let data = repository
+                        .update(cx, |repository, cx| repository.fetch_commit_data(sha, false, cx).clone())
+                        .ok();
+                    let subject = match data {
+                        Some(CommitDataState::Loaded(data)) => data.subject.clone(),
+                        _ => "Loading…".into(),
+                    };
+                    let panel = panel.clone();
+                    h_flex()
+                        .id(ix)
+                        .w_full()
+                        .h(LIST_ITEM_HEIGHT)
+                        .px_2()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .child(Label::new(sha.display_short()).size(LabelSize::Small).color(Color::Muted))
+                        .child(div().flex_1().min_w_0().child(Label::new(subject).size(LabelSize::Small).truncate()))
+                        .on_click(move |_, _, cx| {
+                            panel.update(cx, |_, cx| cx.emit(CommitDetailsEvent::SelectCommit(sha))).ok();
+                        })
+                })
+                .collect()
+        })
+        .w_full()
+        .h(gpui::rems(LIST_ITEM_HEIGHT.0 * range.commits.len().min(MAX_RANGE_COMMIT_ROWS) as f32))
+        .track_scroll(&self.range_scroll_handle)
+    }
+
     fn render_message(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(message) = self.message.as_ref() else {
             return gpui::Empty.into_any_element();
@@ -634,17 +786,20 @@ impl Render for CommitDetailsPanel {
             .child(self.render_changed_files(window, cx))
             .child(Divider::horizontal())
             // At most half the height, scrolling, so a short tool window still lists the files.
-            .child(
-                v_flex()
-                    .id("commit-details")
-                    .flex_none()
-                    .w_full()
-                    .max_h(relative(0.5))
-                    .overflow_y_scroll()
-                    .child(self.render_message(window, cx))
-                    .child(Divider::horizontal())
-                    .child(self.render_header(sha, window, cx)),
-            )
+            .child(v_flex().id("commit-details").flex_none().w_full().max_h(relative(0.5)).overflow_y_scroll().map(
+                |this| {
+                    match self.range.clone() {
+                        Some(range) => this
+                            .child(self.render_range_header(sha, &range))
+                            .child(Divider::horizontal())
+                            .child(self.render_range_commits(&range, cx)),
+                        None => this
+                            .child(self.render_message(window, cx))
+                            .child(Divider::horizontal())
+                            .child(self.render_header(sha, window, cx)),
+                    }
+                },
+            ))
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).anchor(Anchor::TopLeft).child(menu.clone())).with_priority(1)
             }))
@@ -1092,6 +1247,26 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn test_commit_range_label_and_summary() {
+        let older: git::Oid = "1111111111111111111111111111111111111111".parse().unwrap();
+        let newer = "2222222222222222222222222222222222222222";
+        let mut range = super::CommitRange::unloaded(older);
+        assert_eq!(range.label(newer), "1111111..2222222");
+        assert_eq!(range.revision(newer), format!("{older}^..{newer}"));
+        assert_eq!(range.summary(), "Loading…");
+
+        range.commits = vec![older].into();
+        assert_eq!(range.summary(), "1 commit");
+        range.commits = vec![older; 3].into();
+        assert_eq!(range.summary(), "3 commits");
+
+        range.is_compare = true;
+        assert_eq!(range.label(newer), "1111111 ↔ 2222222");
+        assert_eq!(range.revision(newer), format!("{older}..{newer}"));
+        assert_eq!(range.summary(), "Comparing 2 commits");
     }
 
     #[test]

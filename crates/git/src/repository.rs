@@ -466,6 +466,16 @@ pub struct CommitDiff {
     pub is_shallow_boundary: bool,
 }
 
+/// The combined diff of the commits between two picked in the history.
+#[derive(Debug)]
+pub struct CommitRangeDiff {
+    /// The commits the diff sums up, newest first: only the two picked for `is_compare`.
+    pub commits: Vec<Oid>,
+    /// The older commit is not an ancestor of the newer: the diff compares their trees.
+    pub is_compare: bool,
+    pub diff: CommitDiff,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileHistoryChangedFileSets {
     pub file_sets: Vec<Vec<RepoPath>>,
@@ -547,6 +557,107 @@ async fn load_commit_object<R: AsyncBufRead + Unpin>(
         Some(_) => Ok(Some(read_commit_blob(stdout, info_line, newline).await?)),
         None => Ok(None),
     }
+}
+
+/// Reads both sides of every change in `raw_diff` (`--raw --no-abbrev -z`) through one `cat-file`.
+async fn load_changed_files(git: &GitBinary, raw_diff: &str) -> Result<Vec<CommitFile>> {
+    let changes = parse_git_diff_raw(raw_diff);
+
+    let mut cat_file_process = git
+        .build_command(&["cat-file", "--batch=%(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git cat-file process")?;
+
+    let mut files = Vec::<CommitFile>::new();
+    let stdin = cat_file_process.stdin.take().context("git cat-file process has no stdin")?;
+    let stdout = cat_file_process.stdout.take().context("git cat-file process has no stdout")?;
+    let mut stdin = BufWriter::with_capacity(512, stdin);
+    let mut stdout = BufReader::new(stdout);
+    let mut info_line = String::new();
+    let mut newline = *b"\0";
+    for change in changes {
+        let change = change?;
+        let path = change.path;
+        // git-show outputs `/`-delimited paths even on Windows.
+        let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+            continue;
+        };
+
+        let objects = [change.new_object, change.old_object];
+        let mut has_blobs = false;
+        for object in objects.iter().flatten() {
+            if object.kind == CommitDiffObjectKind::Blob {
+                stdin.write_all(object.oid.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+                has_blobs = true;
+            }
+        }
+        if has_blobs {
+            stdin.flush().await?;
+        }
+
+        let [new_object, old_object] = objects;
+        let new_object = load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let old_object = load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
+            || old_object.as_ref().is_some_and(|object| object.is_binary);
+        let new_content = new_object.map(|object| object.content);
+        let old_content = old_object.map(|object| object.content);
+
+        files.push(CommitFile { path: RepoPath(Arc::from(rel_path)), old_content, new_content, is_binary })
+    }
+
+    Ok(files)
+}
+
+/// The tree diff a range shows, in the format `load_changed_files` reads.
+const fn commit_range_diff_args<'a>(base: &'a str, newer: &'a str) -> [&'a str; 8] {
+    ["diff-tree", "-r", "-z", "--no-renames", "--raw", "--no-abbrev", base, newer]
+}
+
+async fn load_range_diff(git: &GitBinary, older: &str, newer: &str) -> Result<CommitRangeDiff> {
+    let ancestry = git
+        .build_command(&["merge-base", "--is-ancestor", older, newer])
+        .output()
+        .await
+        .context("starting git merge-base process")?;
+    // Exit code 1 is "not an ancestor"; anything else is a failure.
+    let is_compare = match ancestry.status.code() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => anyhow::bail!("git merge-base failed: {}", String::from_utf8_lossy(&ancestry.stderr)),
+    };
+    let (base, commits) = if is_compare {
+        (older.to_owned(), [newer, older].into_iter().filter_map(|sha| sha.parse().ok()).collect())
+    } else {
+        // A root commit has no parent: its range starts from the empty tree.
+        let (base, rev_list_range) = match git.run(&["rev-parse", "--verify", "--quiet", &format!("{older}^")]).await {
+            Ok(parent) => (parent.clone(), format!("{parent}..{newer}")),
+            Err(_) => (git.run(&["hash-object", "-t", "tree", "/dev/null"]).await?, newer.to_owned()),
+        };
+        (base, parse_rev_list(&git.run(&["rev-list", &rev_list_range]).await?))
+    };
+    let diff_output = git
+        .build_command(&commit_range_diff_args(&base, newer))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("starting git diff-tree process")?;
+    anyhow::ensure!(
+        diff_output.status.success(),
+        "git diff-tree failed: {}",
+        String::from_utf8_lossy(&diff_output.stderr)
+    );
+    let files = load_changed_files(git, &String::from_utf8_lossy(&diff_output.stdout)).await?;
+    Ok(CommitRangeDiff { commits, is_compare, diff: CommitDiff { files, is_shallow_boundary: false } })
+}
+
+/// The commits `git rev-list` printed, in its order; lines that are no SHA are skipped.
+fn parse_rev_list(output: &str) -> Vec<Oid> {
+    output.lines().filter_map(|line| line.trim().parse().ok()).collect()
 }
 
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
@@ -827,6 +938,10 @@ pub trait GitRepository: Send + Sync {
         ignore_shallow_boundary: bool,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>>;
+
+    /// The changes from before `older` up to `newer`, or between the two when
+    /// `older` is not an ancestor of `newer`.
+    fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>>;
     fn blame(&self, path: RepoPath, content: Rope, line_ending: LineEnding) -> BoxFuture<'_, Result<Blame>>;
 
     fn blame_at_revision(&self, path: RepoPath, revision: Oid) -> BoxFuture<'_, Result<Blame>>;
@@ -1203,59 +1318,15 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&show_output.stderr)
             );
 
-            let show_stdout = String::from_utf8_lossy(&show_output.stdout);
-            let changes = parse_git_diff_raw(&show_stdout);
-
-            let mut cat_file_process = git
-                .build_command(&["cat-file", "--batch=%(objectsize)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("starting git cat-file process")?;
-
-            let mut files = Vec::<CommitFile>::new();
-            let stdin = cat_file_process.stdin.take().context("git cat-file process has no stdin")?;
-            let stdout = cat_file_process.stdout.take().context("git cat-file process has no stdout")?;
-            let mut stdin = BufWriter::with_capacity(512, stdin);
-            let mut stdout = BufReader::new(stdout);
-            let mut info_line = String::new();
-            let mut newline = *b"\0";
-            for change in changes {
-                let change = change?;
-                let path = change.path;
-                // git-show outputs `/`-delimited paths even on Windows.
-                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
-                    continue;
-                };
-
-                let objects = [change.new_object, change.old_object];
-                let mut has_blobs = false;
-                for object in objects.iter().flatten() {
-                    if object.kind == CommitDiffObjectKind::Blob {
-                        stdin.write_all(object.oid.as_bytes()).await?;
-                        stdin.write_all(b"\n").await?;
-                        has_blobs = true;
-                    }
-                }
-                if has_blobs {
-                    stdin.flush().await?;
-                }
-
-                let [new_object, old_object] = objects;
-                let new_object = load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline).await?;
-                let old_object = load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline).await?;
-                let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
-                    || old_object.as_ref().is_some_and(|object| object.is_binary);
-                let new_content = new_object.map(|object| object.content);
-                let old_content = old_object.map(|object| object.content);
-
-                files.push(CommitFile { path: RepoPath(Arc::from(rel_path)), old_content, new_content, is_binary })
-            }
-
+            let files = load_changed_files(&git, &String::from_utf8_lossy(&show_output.stdout)).await?;
             Ok(CommitDiff { files, is_shallow_boundary: false })
         })
         .boxed()
+    }
+
+    fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>> {
+        let git = self.git_binary();
+        cx.background_spawn(async move { load_range_diff(&git, &older, &newer).await }).boxed()
     }
 
     fn reset(&self, commit: String, mode: ResetMode, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
@@ -3308,6 +3379,8 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
+    use futures::executor::block_on;
+
     use super::GitBinary;
     use super::PULL_ARGS;
     use super::RebaseAction;
@@ -3316,6 +3389,100 @@ mod tests {
         let git = GitBinary::new(PathBuf::from("git"), PathBuf::from("/repo"));
         let command = git.build_command(args);
         command.get_args().map(OsStr::to_string_lossy).map(String::from).collect()
+    }
+
+    #[test]
+    fn commit_range_diff_args_compare_two_trees() {
+        assert_eq!(
+            super::commit_range_diff_args("base", "head"),
+            ["diff-tree", "-r", "-z", "--no-renames", "--raw", "--no-abbrev", "base", "head"]
+        );
+    }
+
+    #[test]
+    fn parse_rev_list_keeps_order_and_skips_other_lines() {
+        let newer = "1111111111111111111111111111111111111111";
+        let older = "2222222222222222222222222222222222222222";
+        let commits = super::parse_rev_list(&format!("{newer}\nnot a sha\n{older}\n"));
+        assert_eq!(commits, [newer.parse().unwrap(), older.parse().unwrap()]);
+        assert!(super::parse_rev_list("").is_empty());
+    }
+
+    /// A repository with commits `one`, `two`, `three` on `main` and `other` branched off `one`.
+    struct TestRepo {
+        dir: tempfile::TempDir,
+    }
+
+    impl TestRepo {
+        fn new() -> Self {
+            let repo = Self { dir: tempfile::tempdir().unwrap() };
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.commit("one", "a.txt", "1\n");
+            repo.git(&["branch", "other"]);
+            repo.commit("two", "a.txt", "2\n");
+            repo.commit("three", "b.txt", "3\n");
+            repo.git(&["switch", "-q", "other"]);
+            repo.commit("other", "c.txt", "4\n");
+            repo
+        }
+
+        fn binary(&self) -> GitBinary {
+            GitBinary::new(PathBuf::from("git"), self.dir.path().to_owned())
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let config = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            block_on(self.binary().run(&[&config[..], args].concat())).unwrap()
+        }
+
+        fn commit(&self, message: &str, file: &str, content: &str) {
+            std::fs::write(self.dir.path().join(file), content).unwrap();
+            self.git(&["add", "."]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+    }
+
+    #[test]
+    fn load_range_diff_sums_up_the_commits_between_two() {
+        let repo = TestRepo::new();
+        let sha = |revision: &str| repo.git(&["rev-parse", revision]);
+        let load = |older: &str, newer: &str| {
+            let range = block_on(super::load_range_diff(&repo.binary(), &sha(older), &sha(newer))).unwrap();
+            let text = |content: Option<Vec<u8>>| content.map(|content| String::from_utf8(content).unwrap());
+            let files: Vec<_> = range
+                .diff
+                .files
+                .into_iter()
+                .map(|file| (file.path.as_unix_str().to_owned(), text(file.old_content), text(file.new_content)))
+                .collect();
+            (range.commits, range.is_compare, files)
+        };
+        let oid = |revision: &str| sha(revision).parse::<crate::Oid>().unwrap();
+        let file = |path: &str, old: Option<&str>, new: Option<&str>| {
+            (path.to_owned(), old.map(str::to_owned), new.map(str::to_owned))
+        };
+
+        // From before the older commit, so its own change is included.
+        let (commits, is_compare, files) = load("main~1", "main");
+        assert_eq!((commits, is_compare), (vec![oid("main"), oid("main~1")], false));
+        assert_eq!(files, [file("a.txt", Some("1\n"), Some("2\n")), file("b.txt", None, Some("3\n"))]);
+
+        // The root commit has no parent: everything is added.
+        let (commits, _, files) = load("main~2", "main");
+        assert_eq!(commits.len(), 3);
+        assert_eq!(files, [file("a.txt", None, Some("2\n")), file("b.txt", None, Some("3\n"))]);
+
+        // Commits of two branches are compared tree to tree.
+        let (commits, is_compare, files) = load("other", "main");
+        assert_eq!((commits, is_compare), (vec![oid("main"), oid("other")], true));
+        assert_eq!(
+            files,
+            [
+                file("a.txt", Some("1\n"), Some("2\n")),
+                file("b.txt", None, Some("3\n")),
+                file("c.txt", Some("4\n"), None)
+            ]
+        );
     }
 
     #[test]

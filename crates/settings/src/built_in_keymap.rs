@@ -935,6 +935,8 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("cmd-alt-n", "git_graph::NewBranch"),
             KeyBindingSpec::new("left", "git_graph::GoToChildCommit"),
             KeyBindingSpec::new("right", "git_graph::GoToParentCommit"),
+            KeyBindingSpec::new("shift-up", "git_graph::ExtendSelectionUp"),
+            KeyBindingSpec::new("shift-down", "git_graph::ExtendSelectionDown"),
         ],
     );
     add_bindings(

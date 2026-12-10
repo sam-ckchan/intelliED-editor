@@ -112,6 +112,7 @@ use workspace::searchable::SearchableItemHandle;
 
 use crate::commit_details_panel::CommitDetailsEvent;
 use crate::commit_details_panel::CommitDetailsPanel;
+use crate::commit_details_panel::CommitRange;
 use crate::commit_tooltip;
 use crate::git_graph::OpenAtCommit;
 use crate::git_panel::GitPanel;
@@ -139,6 +140,8 @@ pub struct CommitView {
     editor: Entity<SplittableEditor>,
     details: Entity<CommitDetailsPanel>,
     stash: Option<usize>,
+    /// Set when this shows the combined diff of a range ending at `commit`.
+    range: Option<CommitRange>,
     multibuffer: Entity<MultiBuffer>,
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
@@ -219,7 +222,7 @@ fn project_file_not_found_message(repo_path: &RepoPath) -> String {
 
 /// The changed file a commit view shows once its diff loads.
 #[derive(Debug, PartialEq)]
-enum InitialFile {
+pub(crate) enum InitialFile {
     Scroll(RepoPath),
     Revision(RepoPath),
 }
@@ -326,7 +329,7 @@ impl CommitView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        Self::open_with_options(commit_sha, repo, workspace, stash, file_filter, false, None, None, window, cx)
+        Self::open_with_options(commit_sha, repo, workspace, stash, file_filter, false, None, None, None, window, cx)
     }
 
     /// Opens the commit view scrolled to `reveal_file` when given, at the top otherwise.
@@ -365,6 +368,7 @@ impl CommitView {
             false,
             initial_file,
             commit_diff,
+            None,
             window,
             cx,
         )
@@ -391,6 +395,34 @@ impl CommitView {
             false,
             initial_file,
             commit_diff,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// Opens the combined diff of `range` up to `newer_sha`, showing `initial_file` first.
+    /// `loaded_diff` is the range's, with its commits in `range`.
+    pub(crate) fn open_range(
+        newer_sha: String,
+        range: CommitRange,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        initial_file: Option<InitialFile>,
+        loaded_diff: Option<Arc<CommitDiff>>,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        Self::open_with_options(
+            newer_sha,
+            repo,
+            workspace,
+            None,
+            None,
+            false,
+            initial_file,
+            loaded_diff,
+            Some(range),
             window,
             cx,
         )
@@ -405,15 +437,28 @@ impl CommitView {
         ignore_shallow_boundary: bool,
         initial_file: Option<InitialFile>,
         loaded_diff: Option<Arc<CommitDiff>>,
+        range: Option<CommitRange>,
         window: &Window,
         cx: &mut App,
     ) {
-        let commit_diff = match loaded_diff {
-            Some(diff) => Some(Task::ready(Ok(diff))),
-            None => repo
+        let older = range.as_ref().map(|range| range.older);
+        let commit_diff = match (loaded_diff, range) {
+            (Some(diff), range) => Some(Task::ready(anyhow::Ok((diff, range)))),
+            (None, None) => repo
                 .update(cx, |repo, cx| {
                     let diff = repo.load_commit_diff(commit_sha.clone(), ignore_shallow_boundary, cx);
-                    cx.background_spawn(async move { diff.await.map(Arc::new) })
+                    cx.background_spawn(async move { Ok((Arc::new(diff.await?), None)) })
+                })
+                .ok(),
+            (None, Some(range)) => repo
+                .update(cx, |repo, cx| {
+                    let loaded = repo.load_commit_range(range.older.to_string(), commit_sha.clone(), cx);
+                    cx.background_spawn(async move {
+                        let loaded = loaded.await?;
+                        let range =
+                            CommitRange { commits: loaded.commits.into(), is_compare: loaded.is_compare, ..range };
+                        Ok((Arc::new(loaded.diff), Some(range)))
+                    })
                 })
                 .ok(),
         };
@@ -424,7 +469,7 @@ impl CommitView {
                 let commit_diff = commit_diff?;
                 let commit_details = commit_details?;
                 let (commit_diff, commit_details) = futures::join!(commit_diff, commit_details);
-                let commit_diff = commit_diff.log_err()?;
+                let (commit_diff, range) = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
 
                 let repo = repo.upgrade()?;
@@ -443,6 +488,7 @@ impl CommitView {
                                 workspace_entity,
                                 workspace_handle,
                                 stash,
+                                range,
                                 file_filter,
                                 initial_file,
                                 window,
@@ -472,7 +518,7 @@ impl CommitView {
                             .find(|pane| {
                                 pane.read(cx)
                                     .items_of_type::<CommitView>()
-                                    .any(|view| view.read(cx).commit.sha == commit_sha)
+                                    .any(|view| view.read(cx).shows(&commit_sha, older))
                             })
                             .unwrap_or_else(|| workspace.active_pane())
                             .clone();
@@ -480,13 +526,13 @@ impl CommitView {
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
-                                commit_view.is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                                commit_view.is_some_and(|view| view.read(cx).shows(&commit_sha, older))
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
+                                    .find(|view| view.read(cx).shows(&commit_sha, older))
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -509,6 +555,7 @@ impl CommitView {
         workspace_entity: Entity<Workspace>,
         workspace: WeakEntity<Workspace>,
         stash: Option<usize>,
+        range: Option<CommitRange>,
         file_filter: Option<RepoPath>,
         initial_file: Option<InitialFile>,
         window: &mut Window,
@@ -524,9 +571,13 @@ impl CommitView {
 
         let details = cx.new(|cx| {
             let mut details = CommitDetailsPanel::new(Some(language_registry.clone()));
-            if let Ok(sha) = commit.sha.parse::<Oid>() {
-                details.set_commit(&repository, sha, Vec::new(), gpui::Hsla::default(), cx);
-                details.set_diff(commit_diff.clone(), cx);
+            match (commit.sha.parse::<Oid>(), range.clone()) {
+                (Ok(sha), Some(range)) => details.set_loaded_range(&repository, sha, range, commit_diff.clone(), cx),
+                (Ok(sha), None) => {
+                    details.set_commit(&repository, sha, Vec::new(), gpui::Hsla::default(), cx);
+                    details.set_diff(commit_diff.clone(), cx);
+                }
+                (Err(_), _) => {}
             }
             details
         });
@@ -547,6 +598,10 @@ impl CommitView {
                 open_file_in_project(&this.workspace, &this.repository, repo_path, window, cx);
             }
             CommitDetailsEvent::DeployRefMenu { .. } => {}
+            CommitDetailsEvent::SelectCommit(sha) => {
+                let (repository, workspace) = (this.repository.downgrade(), this.workspace.clone());
+                Self::open(sha.to_string(), repository, workspace, None, None, window, cx);
+            }
         })
         .detach();
 
@@ -668,6 +723,7 @@ impl CommitView {
             details,
             multibuffer,
             stash,
+            range,
             repository,
             workspace,
             is_shallow_boundary,
@@ -676,6 +732,11 @@ impl CommitView {
             _load_diff_task: load_diff_task,
             _revision_subscriptions: Vec::new(),
         }
+    }
+
+    /// Whether this shows commit `sha`, or the range from `older` up to it.
+    fn shows(&self, sha: &str, older: Option<Oid>) -> bool {
+        self.commit.sha.as_ref() == sha && self.range.as_ref().map(|range| range.older) == older
     }
 
     fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
@@ -748,6 +809,7 @@ impl CommitView {
                                                     false,
                                                     None,
                                                     None,
+                                                    None,
                                                     window,
                                                     cx,
                                                 )
@@ -780,6 +842,7 @@ impl CommitView {
                                     stash,
                                     file_filter.clone(),
                                     true,
+                                    None,
                                     None,
                                     None,
                                     window,
@@ -1271,6 +1334,9 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        if let Some(range) = &self.range {
+            return range.label(&self.commit.sha).into();
+        }
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
@@ -1279,11 +1345,13 @@ impl Item for CommitView {
     fn tab_tooltip_content(&self, _: &App) -> Option<TabTooltipContent> {
         let short_sha = self.commit.sha.get(0..16).unwrap_or(&*self.commit.sha);
         let subject = self.commit.message.split('\n').next().unwrap();
+        // A range is named by its ends, with how many commits it sums up.
+        let (subject, short_sha) = match &self.range {
+            Some(range) => (range.summary(), range.label(&self.commit.sha)),
+            None => (subject.to_string(), short_sha.to_string()),
+        };
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
-            let subject = subject.to_string();
-            let short_sha = short_sha.to_string();
-
             move |_, _| {
                 v_flex()
                     .child(Label::new(subject.clone()))
