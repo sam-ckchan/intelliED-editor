@@ -655,6 +655,37 @@ async fn load_range_diff(git: &GitBinary, older: &str, newer: &str) -> Result<Co
     Ok(CommitRangeDiff { commits, is_compare, diff: CommitDiff { files, is_shallow_boundary: false } })
 }
 
+/// Names `commit` after a local or remote branch, never a tag or a remote's `HEAD` alias.
+const fn nearest_branch_args(commit: &str) -> [&str; 7] {
+    [
+        "name-rev",
+        "--name-only",
+        "--no-undefined",
+        "--refs=refs/heads/*",
+        "--refs=refs/remotes/*",
+        "--exclude=refs/remotes/*/HEAD",
+        commit,
+    ]
+}
+
+/// `gpui/main~3` from name-rev's `remotes/gpui/main~3`; `None` for no name.
+fn parse_name_rev(output: &str) -> Option<String> {
+    let name = output.trim();
+    let name = name.strip_prefix("remotes/").unwrap_or(name);
+    (!name.is_empty() && name != "undefined").then(|| name.to_string())
+}
+
+async fn load_nearest_branch(git: &GitBinary, commit: &str) -> Result<Option<String>> {
+    let output = git
+        .build_command(&nearest_branch_args(commit))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("starting git name-rev process")?;
+    // A commit on no branch is a failure to git, not to the caller.
+    Ok(output.status.success().then(|| parse_name_rev(&String::from_utf8_lossy(&output.stdout))).flatten())
+}
+
 /// The commits `git rev-list` printed, in its order; lines that are no SHA are skipped.
 fn parse_rev_list(output: &str) -> Vec<Oid> {
     output.lines().filter_map(|line| line.trim().parse().ok()).collect()
@@ -938,6 +969,9 @@ pub trait GitRepository: Send + Sync {
         ignore_shallow_boundary: bool,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>>;
+
+    /// The branch `commit` is closest to, as `branch~N` (`git name-rev`); `None` when on no branch.
+    fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>>;
 
     /// The changes from before `older` up to `newer`, or between the two when
     /// `older` is not an ancestor of `newer`.
@@ -1322,6 +1356,11 @@ impl GitRepository for RealGitRepository {
             Ok(CommitDiff { files, is_shallow_boundary: false })
         })
         .boxed()
+    }
+
+    fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>> {
+        let git = self.git_binary();
+        self.executor.spawn(async move { load_nearest_branch(&git, &commit).await }).boxed()
     }
 
     fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>> {
@@ -3440,6 +3479,37 @@ mod tests {
             self.git(&["add", "."]);
             self.git(&["commit", "-q", "-m", message]);
         }
+    }
+
+    #[test]
+    fn nearest_branch_args_name_branches_only() {
+        let args = super::nearest_branch_args("abc");
+        assert_eq!(args[0], "name-rev");
+        assert_eq!(args[6], "abc");
+        assert!(args.contains(&"--refs=refs/heads/*") && args.contains(&"--refs=refs/remotes/*"));
+        assert!(args.contains(&"--exclude=refs/remotes/*/HEAD"));
+    }
+
+    #[test]
+    fn parse_name_rev_drops_the_remotes_prefix() {
+        assert_eq!(super::parse_name_rev("remotes/gpui/main~3\n").as_deref(), Some("gpui/main~3"));
+        assert_eq!(super::parse_name_rev("main\n").as_deref(), Some("main"));
+        assert_eq!(super::parse_name_rev("undefined\n"), None);
+        assert_eq!(super::parse_name_rev(""), None);
+    }
+
+    #[test]
+    fn load_nearest_branch_counts_from_the_closest_branch() {
+        let repo = TestRepo::new();
+        let nearest =
+            |commit: &str| block_on(super::load_nearest_branch(&repo.binary(), &repo.git(&["rev-parse", commit])));
+        assert_eq!(nearest("main").unwrap().as_deref(), Some("main"));
+        assert_eq!(nearest("main~1").unwrap().as_deref(), Some("main~1"));
+
+        // A commit no branch reaches has no name.
+        repo.git(&["switch", "-q", "--detach"]);
+        repo.commit("detached", "d.txt", "5\n");
+        assert_eq!(nearest("HEAD").unwrap(), None);
     }
 
     #[test]

@@ -113,10 +113,21 @@ pub enum CommitDetailsEvent {
     SelectCommit(Oid),
 }
 
+/// The branches and tags at one end of a range, in its graph lane's color.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RangeEndRefs {
+    pub(crate) names: Vec<SharedString>,
+    pub(crate) color: Hsla,
+    /// For an end no ref points at: the branch it is closest to, as `branch~N`.
+    pub(crate) nearest: Option<SharedString>,
+}
+
 /// The other end of a range selection: the panel's `sha` is the newer commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CommitRange {
     pub(crate) older: Oid,
+    pub(crate) older_refs: RangeEndRefs,
+    pub(crate) newer_refs: RangeEndRefs,
     /// The commits the diff sums up, newest first; empty until loaded.
     pub(crate) commits: Arc<[Oid]>,
     /// `older` is not an ancestor: the diff compares the two commits' trees.
@@ -125,7 +136,13 @@ pub(crate) struct CommitRange {
 
 impl CommitRange {
     pub(crate) fn unloaded(older: Oid) -> Self {
-        Self { older, commits: Arc::default(), is_compare: false }
+        Self {
+            older,
+            older_refs: RangeEndRefs::default(),
+            newer_refs: RangeEndRefs::default(),
+            commits: Arc::default(),
+            is_compare: false,
+        }
     }
 
     /// `older..newer`, or `older ↔ newer` when the two are only compared.
@@ -181,6 +198,7 @@ pub struct CommitDetailsPanel {
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     _message_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
+    _nearest_branch_task: Option<Task<()>>,
 }
 
 impl EventEmitter<CommitDetailsEvent> for CommitDetailsPanel {}
@@ -211,6 +229,7 @@ impl CommitDetailsPanel {
             context_menu: None,
             _message_task: None,
             _diff_task: None,
+            _nearest_branch_task: None,
         }
     }
 
@@ -268,22 +287,25 @@ impl CommitDetailsPanel {
         self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self._diff_task = None;
         self._message_task = None;
+        self._nearest_branch_task = None;
     }
 
-    /// Shows the combined diff from `older` up to `newer`, loading it from the repository.
+    /// Shows the combined diff of `range` up to `newer`, loading it from the repository.
     pub(crate) fn set_range(
         &mut self,
         repository: &Entity<Repository>,
-        older: Oid,
         newer: Oid,
+        range: CommitRange,
         cx: &mut Context<Self>,
     ) {
         self.ref_names.clear();
+        let older = range.older;
         let shown = self.sha == Some(newer) && self.range.as_ref().is_some_and(|range| range.older == older);
         if shown && self.repository == repository.downgrade() {
             return;
         }
-        self.reset(repository, newer, Some(CommitRange::unloaded(older)));
+        self.reset(repository, newer, Some(range));
+        self.load_nearest_branches(cx);
         let range_task =
             repository.update(cx, |repo, cx| repo.load_commit_range(older.to_string(), newer.to_string(), cx));
         self._diff_task = Some(cx.spawn(async move |this, cx| {
@@ -315,7 +337,38 @@ impl CommitDetailsPanel {
     ) {
         self.ref_names.clear();
         self.reset(repository, newer, Some(range));
+        self.load_nearest_branches(cx);
         self.set_diff(diff, cx);
+    }
+
+    /// Names the ends no ref points at after their closest branch, so both lines show.
+    fn load_nearest_branches(&mut self, cx: &Context<Self>) {
+        let (Some(newer), Some(range), Some(repository)) = (self.sha, &self.range, self.repository.upgrade()) else {
+            return;
+        };
+        let older = range.older;
+        let ends = [(older, &range.older_refs), (newer, &range.newer_refs)];
+        let lookups: Vec<_> = ends
+            .into_iter()
+            .filter(|(_, refs)| refs.names.is_empty() && refs.nearest.is_none())
+            .map(|(sha, _)| (sha, repository.read(cx).nearest_branch(sha.to_string(), cx)))
+            .collect();
+        // Replaced with every range, so a result always belongs to the range shown.
+        self._nearest_branch_task = Some(cx.spawn(async move |this, cx| {
+            for (sha, lookup) in lookups {
+                let Some(nearest) = lookup.await.log_err().flatten() else {
+                    continue;
+                };
+                this.update(cx, |this, cx| {
+                    if let Some(range) = this.range.as_mut() {
+                        let refs = if sha == older { &mut range.older_refs } else { &mut range.newer_refs };
+                        refs.nearest = Some(nearest.into());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        }));
     }
 
     /// The range shown, with its commits once `diff` is there.
@@ -540,13 +593,40 @@ impl CommitDetailsPanel {
             })
     }
 
-    fn render_range_header(&self, sha: Oid, range: &CommitRange) -> impl IntoElement {
+    /// The number of commits, then both ends with their branches and tags, newer first as in the log.
+    fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &App) -> impl IntoElement {
+        let head_branch_name: Option<SharedString> = self.repository.upgrade().and_then(|repository| {
+            repository.read(cx).branch.as_ref().map(|branch| SharedString::from(branch.name().to_string()))
+        });
+        let background = cx.theme().colors().editor_background;
+        let end = |title: &'static str, sha: Oid, refs: &RangeEndRefs| {
+            h_flex()
+                .w_full()
+                .gap_1p5()
+                .flex_wrap()
+                .child(div().w(gpui::rems(2.)).child(Label::new(title).size(LabelSize::Small).color(Color::Muted)))
+                .child(Label::new(sha.display_short()).size(LabelSize::Small))
+                .children(refs.names.iter().map(|name| {
+                    let is_head = GitGraph::is_head_ref(name, &head_branch_name);
+                    ref_chip(name.clone(), refs.color, is_head, background)
+                }))
+                // No ref of its own: the closest branch, muted as it only locates the commit.
+                .children(refs.names.is_empty().then(|| refs.nearest.clone()).flatten().map(|nearest| {
+                    Chip::new(nearest)
+                        .label_size(LabelSize::Small)
+                        .label_color(Color::Muted)
+                        .truncate()
+                        .icon(IconName::GitBranch)
+                        .icon_color(Color::Muted)
+                }))
+        };
         v_flex()
             .w_full()
             .p_2()
-            .items_center()
-            .child(Label::new(range.summary()))
-            .child(Label::new(range.label(&sha.to_string())).color(Color::Muted).size(LabelSize::Small))
+            .gap_1()
+            .child(h_flex().w_full().justify_center().child(Label::new(range.summary())))
+            .child(end("to", sha, &range.newer_refs))
+            .child(end("from", range.older, &range.older_refs))
     }
 
     /// The commits a range sums up, in place of a message; a click goes to that commit.
@@ -790,7 +870,7 @@ impl Render for CommitDetailsPanel {
                 |this| {
                     match self.range.clone() {
                         Some(range) => this
-                            .child(self.render_range_header(sha, &range))
+                            .child(self.render_range_header(sha, &range, cx))
                             .child(Divider::horizontal())
                             .child(self.render_range_commits(&range, cx)),
                         None => this
@@ -860,6 +940,21 @@ fn render_copy_button(
         })
 }
 
+fn ref_chip(name: SharedString, accent_color: Hsla, is_head: bool, background: Hsla) -> Chip {
+    Chip::new(name).label_size(LabelSize::Small).truncate().map(|chip| {
+        if is_head {
+            chip.icon(IconName::Check)
+                .bg_color(background.blend(accent_color.opacity(0.25)))
+                .border_color(accent_color.opacity(0.5))
+        } else {
+            chip.icon(IconName::GitBranch)
+                .icon_color(Color::Custom(accent_color))
+                .bg_color(background.blend(accent_color.opacity(0.08)))
+                .border_color(accent_color.opacity(0.25))
+        }
+    })
+}
+
 pub(crate) fn render_ref_chip(
     name: SharedString,
     id: SharedString,
@@ -874,18 +969,7 @@ pub(crate) fn render_ref_chip(
         .id(id)
         .min_w_0()
         .overflow_hidden()
-        .child(Chip::new(name).label_size(LabelSize::Small).truncate().map(|chip| {
-            if is_head {
-                chip.icon(IconName::Check)
-                    .bg_color(background.blend(accent_color.opacity(0.25)))
-                    .border_color(accent_color.opacity(0.5))
-            } else {
-                chip.icon(IconName::GitBranch)
-                    .icon_color(Color::Custom(accent_color))
-                    .bg_color(background.blend(accent_color.opacity(0.08)))
-                    .border_color(accent_color.opacity(0.25))
-            }
-        }))
+        .child(ref_chip(name, accent_color, is_head, background))
         .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             on_secondary_click(event.position, window, cx);
@@ -1257,6 +1341,7 @@ mod tests {
         assert_eq!(range.label(newer), "1111111..2222222");
         assert_eq!(range.revision(newer), format!("{older}^..{newer}"));
         assert_eq!(range.summary(), "Loading…");
+        assert_eq!((range.older_refs.names.len(), range.newer_refs.names.len()), (0, 0));
 
         range.commits = vec![older].into();
         assert_eq!(range.summary(), "1 commit");

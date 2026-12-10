@@ -412,9 +412,13 @@ them.
 - The log highlights the commits the diff sums up (`older^..newer`), not the
   rows between the ends: rows of another branch stay unhighlighted, and merged
   side branches are included. Until the range has loaded only the ends show.
-- The sidebar shows, in place of the message and author, the commit count,
-  `older..newer` and the list of commits; clicking one goes to that commit (in
-  the log: selects it; in a range diff: opens its diff).
+- The sidebar shows, in place of the message and author, the commit count, both
+  ends ("to" the newer, "from" the older) with their short SHA and ref chips,
+  and the list of commits; clicking one goes to that commit (in the log:
+  selects it; in a range diff: opens its diff). An end no ref points at shows a
+  muted chip of its closest branch (`main~3`, from `git name-rev` over local
+  and remote branches): a commit has no branch of its own, so exact refs stay
+  the primary label.
 - `enter`, a double click or a changed file opens the range diff in an editor
   tab titled `older..newer`, reused per pair of ends.
 - Right-clicking a highlighted commit keeps the range and offers Show Diff and
