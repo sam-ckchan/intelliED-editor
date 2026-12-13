@@ -2927,6 +2927,14 @@ impl Pane {
             .update(cx, |_, cx| {
                 cx.defer_in(window, move |workspace, window, cx| {
                     if let Some(project_path) = workspace.project().read(cx).path_for_entry(project_entry_id, cx) {
+                        let is_directory = workspace
+                            .project()
+                            .read(cx)
+                            .entry_for_path(&project_path, cx)
+                            .is_some_and(|entry| entry.is_dir());
+                        if is_directory {
+                            return;
+                        }
                         let load_path_task = workspace.load_path(project_path.clone(), window, cx);
                         cx.spawn_in(window, async move |workspace, cx| {
                             if let Some((project_entry_id, build_item)) =
