@@ -701,6 +701,11 @@ pub fn commit_hash_search_query(query: &str) -> Option<&str> {
         .filter(|query| query.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+/// One argument, so git never reads a query like `-q` or `--` as an option of `log`.
+fn commit_grep_arg(query: &str) -> String {
+    format!("--grep={query}")
+}
+
 pub const fn delete_branch_flag(is_remote_tracking_ref: bool, force: bool) -> &'static str {
     match (is_remote_tracking_ref, force) {
         (true, true) => "-Dr",
@@ -2742,6 +2747,7 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args();
+            let grep_arg = commit_grep_arg(search_args.query.as_str());
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query =
                 commit_hash_search_query(search_args.query.as_str()).map(|query| query.to_ascii_lowercase());
@@ -2753,8 +2759,7 @@ impl GitRepository for RealGitRepository {
                     args.push("--regexp-ignore-case");
                 }
 
-                args.push("--grep");
-                args.push(search_args.query.as_str());
+                args.push(&grep_arg);
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -3311,6 +3316,13 @@ mod tests {
         let git = GitBinary::new(PathBuf::from("git"), PathBuf::from("/repo"));
         let command = git.build_command(args);
         command.get_args().map(OsStr::to_string_lossy).map(String::from).collect()
+    }
+
+    #[test]
+    fn commit_grep_arg_keeps_option_like_queries_in_one_argument() {
+        assert_eq!(super::commit_grep_arg("fix"), "--grep=fix");
+        assert_eq!(super::commit_grep_arg("-q"), "--grep=-q");
+        assert_eq!(super::commit_grep_arg("--"), "--grep=--");
     }
 
     #[test]
