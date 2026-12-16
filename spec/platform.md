@@ -257,6 +257,10 @@ from the installed app only resolve the panic location itself.
 - Glyphs are always rasterized as grayscale coverage masks (monochrome atlas)
   or colour emoji (polychrome atlas). There is no subpixel/LCD text pipeline
   and no text rendering mode setting.
+- A glyph's raster bounds are measured on the font at the size it is drawn
+  with, never scaled from another size: optically sized fonts (the system UI
+  font) change their outlines with size. Layout, measurement and drawing
+  share one cache of sized fonts.
 - Each window caches the raster bounds and atlas tile of the glyphs it has
   painted (up to 16,384, then it starts over), so a repeated glyph takes no
   text system or atlas lock. The atlas never removes a glyph tile; a change
