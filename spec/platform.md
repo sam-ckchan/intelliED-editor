@@ -280,6 +280,10 @@ from the installed app only resolve the panic location itself.
   `App::keyboard_layout` use the layout in effect at launch, and there is no
   layout-change notification. Switching layouts needs a restart for shortcuts
   to follow the new layout. Input methods are unaffected.
+- Under a composition IME with no composition in progress, a printable Option
+  key that completes a binding in the focused context runs the binding
+  (`alt-shift-o` with Pinyin); unbound ones and binding prefixes still go to
+  the IME, and plain letters always do.
 - A mouse down the input method doesn't consume ends a pending composition
   (dead key or IME): the input method discards its marked text and the input
   handler unmarks, so the next key lands at the clicked position.

@@ -51,6 +51,7 @@ use crate::Bounds;
 use crate::DEFAULT_WINDOW_SIZE;
 use crate::DevicePixels;
 use crate::DispatchEventResult;
+use crate::FocusId;
 use crate::Font;
 use crate::FontId;
 use crate::FontMetrics;
@@ -738,6 +739,7 @@ impl From<TileId> for etagere::AllocId {
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
+    focus_id: FocusId,
 }
 
 /// Text from an input method arrives without a key down that carries a character, so the pointer is
@@ -754,8 +756,8 @@ const fn text_input_hides_pointer(text: &str) -> bool {
 
 #[expect(missing_docs)]
 impl PlatformInputHandler {
-    pub fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>) -> Self {
-        Self { cx, handler }
+    pub(crate) fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>, focus_id: FocusId) -> Self {
+        Self { cx, handler, focus_id }
     }
 
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
@@ -865,10 +867,31 @@ impl PlatformInputHandler {
     /// returns `false` regardless of the handler's preference, because the next printable key may
     /// complete a binding whose prefix already bypassed the IME.
     pub fn query_prefers_ime_for_printable_keys(&mut self) -> bool {
+        self.prefers_ime(None)
+    }
+
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but a complete binding for `keystroke`
+    /// in the focused context goes before the IME.
+    pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
+        self.prefers_ime(Some(keystroke))
+    }
+
+    fn prefers_ime(&mut self, keystroke: Option<&Keystroke>) -> bool {
         self.cx
             .update(|window, cx| {
                 // The next printable key may complete a chord whose prefix bypassed the IME.
-                !window.has_pending_keystrokes() && self.handler.prefers_ime_for_printable_keys(window, cx)
+                if window.has_pending_keystrokes() || !self.handler.prefers_ime_for_printable_keys(window, cx) {
+                    return false;
+                }
+                let Some(keystroke) = keystroke else {
+                    return true;
+                };
+                // Focus may have moved since the paint that installed this handler; don't let the
+                // IME commit the character into the field that lost focus.
+                if !self.focus_id.is_focused(window) {
+                    return false;
+                }
+                !window.has_binding_for_keystroke(keystroke, cx)
             })
             .unwrap_or(false)
     }
