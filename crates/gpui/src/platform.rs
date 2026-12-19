@@ -740,6 +740,18 @@ pub struct PlatformInputHandler {
     handler: Box<dyn InputHandler>,
 }
 
+/// Text from an input method arrives without a key down that carries a character, so the pointer is
+/// hidden here. Empty text is a cancelled or cleared composition.
+fn hide_pointer_for_text_input(text: &str, cx: &App) {
+    if text_input_hides_pointer(text) {
+        cx.platform.hide_cursor_until_mouse_moves();
+    }
+}
+
+const fn text_input_hides_pointer(text: &str) -> bool {
+    !text.is_empty()
+}
+
 #[expect(missing_docs)]
 impl PlatformInputHandler {
     pub fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>) -> Self {
@@ -761,6 +773,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                hide_pointer_for_text_input(text, cx);
                 self.handler.replace_text_in_range(replacement_range, text, window, cx);
             })
             .ok();
@@ -774,6 +787,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                hide_pointer_for_text_input(new_text, cx);
                 self.handler.replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range, window, cx);
             })
             .ok();
@@ -1741,6 +1755,13 @@ mod image_tests {
         56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0, 0, 52, 37, 160, 2, 116, 186, 0, 3, 152, 0, 254, 249,
         147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255, 32, 63, 226, 23, 123, 32, 48, 0,
     ];
+
+    #[test]
+    fn text_input_hides_pointer_unless_empty() {
+        assert!(super::text_input_hides_pointer("a"));
+        assert!(super::text_input_hides_pointer("你"));
+        assert!(!super::text_input_hides_pointer(""));
+    }
 
     #[test]
     fn glyph_atlas_keys_pick_texture_kind_by_emoji() {
