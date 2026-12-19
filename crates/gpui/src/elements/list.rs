@@ -38,7 +38,6 @@ use crate::IntoElement;
 use crate::Overflow;
 use crate::Pixels;
 use crate::Point;
-use crate::ScrollDelta;
 use crate::ScrollWheelEvent;
 use crate::Size;
 use crate::Style;
@@ -804,40 +803,49 @@ impl StateInner {
         scroll_top.item_ix..cursor.start().count + 1
     }
 
-    fn scroll(
-        &mut self,
-        scroll_top: &ListOffset,
-        height: Pixels,
-        delta: Point<Pixels>,
-        current_view: EntityId,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    /// Applies one scroll event to `scroll_top`, the position after the previous event (or the last paint),
+    /// so events between paints add up. Returns whether the list needs repainting.
+    fn scroll_by_event(&mut self, scroll_top: &mut ListOffset, height: Pixels, delta: Pixels) -> bool {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
-        if self.reset {
-            return;
+        if self.reset || delta == px(0.) {
+            return false;
         }
 
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max = (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y).max(px(0.)).min(scroll_max);
+        let new_scroll_top = (self.scroll_top(scroll_top) - delta).max(px(0.)).min(scroll_max);
+        let (start, ..) = self.items.find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
+        *scroll_top = ListOffset { item_ix: start.count, offset_in_item: new_scroll_top - start.height };
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.pending_scroll = None;
             self.logical_scroll_top = None;
         } else {
-            let (start, ..) = self.items.find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
-            let scroll_top = ListOffset { item_ix: start.count, offset_in_item: new_scroll_top - start.height };
             // The user's scroll supersedes the position stashed by a
             // remeasure; re-anchor the pending adjustment so it doesn't revert
             // this scroll on the next layout.
-            self.rebase_pending_scroll(scroll_top);
-            self.logical_scroll_top = Some(scroll_top);
+            self.rebase_pending_scroll(*scroll_top);
+            self.logical_scroll_top = Some(*scroll_top);
         }
 
-        if delta.y > px(0.) {
+        if delta > px(0.) {
             self.follow_state.stop_following();
+        }
+        true
+    }
+
+    fn scroll(
+        &mut self,
+        scroll_top: &mut ListOffset,
+        height: Pixels,
+        delta: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !self.scroll_by_event(scroll_top, height, delta) {
+            return;
         }
 
         if let Some(handler) = self.scroll_handler.as_mut() {
@@ -1379,14 +1387,12 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
-        let scroll_top = prepaint.layout.scroll_top;
+        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(&scroll_top, height, pixel_delta, current_view, window, cx);
+                let delta = event.delta.pixel_delta(px(20.)).y;
+                list_state.0.borrow_mut().scroll(&mut scroll_top, height, delta, current_view, window, cx);
             }
         });
 
@@ -1502,6 +1508,10 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
 
 #[cfg(test)]
 mod tests {
+    use super::ListAlignment;
+    use super::ListItem;
+    use super::ListOffset;
+    use super::ListState;
     use super::content_insets;
     use super::item_width;
     use crate::Edges;
@@ -1531,5 +1541,32 @@ mod tests {
     fn item_width_excludes_horizontal_insets() {
         let insets = Edges { top: px(5.), right: px(30.), bottom: px(5.), left: px(10.) };
         assert_eq!(item_width(px(100.), &insets), px(60.));
+    }
+
+    #[test]
+    fn scroll_applies_events_in_order_between_paints() {
+        let list = ListState::new(0, ListAlignment::Top, px(0.));
+        let state = &mut *list.0.borrow_mut();
+        let row = ListItem::Measured { size: size(px(100.), px(20.)), focus_handle: None };
+        state.items.extend(vec![row; 10], ());
+        state.reset = false;
+        let mut scroll_top = ListOffset { item_ix: 0, offset_in_item: px(0.) };
+        // A zero-distance event (gesture end) keeps the movement before it, and a reversal subtracts from it.
+        for (delta, expected, repaints) in
+            [(-30., 30., true), (-20., 50., true), (0., 50., false), (-10., 60., true), (20., 40., true)]
+        {
+            assert_eq!(state.scroll_by_event(&mut scroll_top, px(100.), px(delta)), repaints);
+            assert_eq!(state.scroll_top(&scroll_top), px(expected));
+            assert_eq!(state.scroll_top(&state.logical_scroll_top()), px(expected));
+        }
+        // Movement past an edge is discarded, so a reversal there moves the list at once.
+        state.scroll_by_event(&mut scroll_top, px(100.), px(-500.));
+        assert_eq!(state.scroll_top(&scroll_top), px(100.));
+        state.scroll_by_event(&mut scroll_top, px(100.), px(10.));
+        assert_eq!(state.scroll_top(&scroll_top), px(90.));
+
+        state.reset = true;
+        assert!(!state.scroll_by_event(&mut scroll_top, px(100.), px(10.)));
+        assert_eq!(state.scroll_top(&scroll_top), px(90.));
     }
 }
