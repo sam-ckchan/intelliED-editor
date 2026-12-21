@@ -90,6 +90,8 @@ struct AppleTextSystemState {
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     postscript_names_by_font_id: FxHashMap<FontId, String>,
+    /// Indexed by font id. Measured once: layout reads them for every font run it shapes.
+    metrics: Vec<FontMetrics>,
     /// Core Text rebuilds its glyph advance cache for every new `CTFont`, so layout, glyph
     /// measurement and drawing share sized fonts instead of making one per run or glyph.
     sized_fonts: Mutex<FxHashMap<(FontId, u32), SyncFont>>,
@@ -127,6 +129,7 @@ impl AppleTextSystem {
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
             postscript_names_by_font_id: FxHashMap::default(),
+            metrics: Vec::new(),
             sized_fonts: Mutex::default(),
         }))
     }
@@ -189,7 +192,7 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        font::metrics(&self.0.read().fonts[font_id.0])
+        self.0.read().metrics[font_id.0]
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -312,7 +315,7 @@ impl AppleTextSystemState {
             font_ids.push(font_id);
             self.font_ids_by_postscript_name.insert(postscript_name.clone(), font_id);
             self.postscript_names_by_font_id.insert(font_id, postscript_name);
-            self.fonts.push(SyncFont(font));
+            self.push_font(font);
         }
         Ok(font_ids)
     }
@@ -334,9 +337,16 @@ impl AppleTextSystemState {
             self.font_ids_by_postscript_name.insert(postscript_name.clone(), font_id);
             self.postscript_names_by_font_id.insert(font_id, postscript_name);
             let graphics_font = unsafe { requested_font.graphics_font(ptr::null_mut()) };
-            self.fonts.push(SyncFont(font::from_core_graphics_font(&graphics_font)));
+            let font = font::from_core_graphics_font(&graphics_font);
+            self.push_font(font);
             font_id
         }
+    }
+
+    /// Stores `font` under the next font id, with what is measured once per font.
+    fn push_font(&mut self, font: CFRetained<CTFont>) {
+        self.metrics.push(font::metrics(&font));
+        self.fonts.push(SyncFont(font));
     }
 
     fn is_emoji(&self, font_id: FontId) -> bool {
@@ -348,6 +358,10 @@ impl AppleTextSystemState {
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Bounds<DevicePixels> {
         let font = self.sized_font(params.font_id, params.font_size);
         let bounds = raster_bounds(&font, params.glyph_id.0, params.scale_factor);
+        // A glyph without ink (a space) keeps empty bounds, so no sprite is painted for it.
+        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+            return Bounds::default();
+        }
 
         // Expand the bounds by 1 pixel on each side to give CG room for anti-aliasing.
         bounds.dilate(DevicePixels(1))
@@ -484,9 +498,7 @@ impl AppleTextSystemState {
 
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::new(utf16_start, length);
-                let font = &self.fonts[run.font_id.0];
-
-                let font_metrics = font::metrics(font);
+                let font_metrics = &self.metrics[run.font_id.0];
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
                 max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
                 max_descent = max_descent.max(-font_metrics.descent * font_scale);
@@ -623,6 +635,7 @@ fn family_name(descriptor: &CTFontDescriptor) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use gpui::Bounds;
     use gpui::FontRun;
     use gpui::PlatformTextSystem as _;
     use gpui::Point;
@@ -659,6 +672,50 @@ mod tests {
             let cut = pixels.iter().enumerate().filter(|&(ix, &alpha)| alpha >= 128 && on_edge(ix)).count();
             assert_eq!(cut, 0, "{ch:?} at {font_size}px: {cut} inked edge pixels in {bounds:?}");
         }
+    }
+
+    #[test]
+    fn raster_bounds_are_empty_for_a_glyph_without_ink() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Menlo")).unwrap();
+        let bounds = |ch, subpixel_x| {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: fonts.glyph_for_char(font_id, ch).unwrap(),
+                font_size: px(14.),
+                subpixel_variant: Point { x: subpixel_x, y: 0 },
+                scale_factor: 2.,
+                is_emoji: false,
+                dilation: 0,
+            };
+            fonts.glyph_raster_bounds(&params).unwrap()
+        };
+        assert_eq!(bounds(' ', 0), Bounds::default());
+        assert_eq!(bounds(' ', 2), Bounds::default());
+        assert_eq!(bounds('\u{a0}', 0), Bounds::default());
+        let period = bounds('.', 0);
+        assert!(period.size.width.0 > 2 && period.size.height.0 > 2, "{period:?}");
+    }
+
+    #[test]
+    fn metrics_are_stored_for_loaded_and_fallback_fonts() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Menlo")).unwrap();
+        let loaded = fonts.0.read().fonts.len();
+        // Menlo has neither glyph, so Core Text brings in fallback fonts.
+        let text = "a漢😀";
+        let layout = fonts.layout_line(text, px(16.), &[FontRun { font_id, len: text.len() }]);
+
+        let state = fonts.0.read();
+        assert!(state.fonts.len() > loaded);
+        assert_eq!(state.metrics.len(), state.fonts.len());
+        for (font, metrics) in state.fonts.iter().zip(&state.metrics) {
+            assert_eq!(format!("{metrics:?}"), format!("{:?}", crate::font::metrics(font)));
+        }
+        let menlo = fonts.font_metrics(font_id);
+        assert_eq!(format!("{menlo:?}"), format!("{:?}", state.metrics[font_id.0]));
+        assert_eq!(f32::from(layout.ascent), menlo.ascent * 16. / menlo.units_per_em as f32);
+        assert_eq!(f32::from(layout.descent), -menlo.descent * 16. / menlo.units_per_em as f32);
     }
 
     #[test]

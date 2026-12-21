@@ -261,6 +261,11 @@ from the installed app only resolve the panic location itself.
   with, never scaled from another size: optically sized fonts (the system UI
   font) change their outlines with size. Layout, measurement and drawing
   share one cache of sized fonts.
+- A glyph without ink (a space) has empty raster bounds: no antialiasing
+  pixel is added, so it gets no atlas tile and no sprite. It stays in the
+  shaped line, so positions and decorations are unchanged.
+- A font's metrics are measured once, when the font is loaded or first seen
+  as a Core Text fallback. Line layout reads the stored values.
 - Each window caches the raster bounds and atlas tile of the glyphs it has
   painted (up to 16,384, then it starts over), so a repeated glyph takes no
   text system or atlas lock. The atlas never removes a glyph tile; a change
