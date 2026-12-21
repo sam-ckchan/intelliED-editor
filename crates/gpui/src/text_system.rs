@@ -583,8 +583,8 @@ impl WindowTextSystem {
 }
 
 /// Merges adjacent runs that paint the same way.
-fn decoration_runs(runs: &[TextRun]) -> SmallVec<[DecorationRun; 32]> {
-    let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
+fn decoration_runs(runs: &[TextRun]) -> SmallVec<[DecorationRun; 1]> {
+    let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
     for run in runs {
         if let Some(last_run) = decoration_runs.last_mut()
             && last_run.color == run.color
@@ -928,5 +928,25 @@ pub fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
     match name {
         ".SystemUIFont" => system,
         _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn decoration_runs_merge_neighbours_that_paint_alike() {
+        use crate::TextRun;
+        use crate::hsla;
+
+        let red = hsla(0., 1., 0.5, 1.);
+        let run = |len, color, background_color| TextRun { len, color, background_color, ..TextRun::default() };
+        let runs = [run(2, red, None), run(3, red, None), run(1, red, Some(red)), run(4, crate::black(), None)];
+        let merged = super::decoration_runs(&runs);
+        let spans: Vec<_> = merged.iter().map(|run| (run.len, run.color, run.background_color)).collect();
+        assert_eq!(spans, [(5, red, None), (1, red, Some(red)), (4, crate::black(), None)]);
+
+        // One run, the terminal's case, stays inline, and the line stays cheap to move.
+        assert!(!super::decoration_runs(&runs[..2]).spilled());
+        assert!(size_of::<crate::ShapedLine>() <= 192);
     }
 }
