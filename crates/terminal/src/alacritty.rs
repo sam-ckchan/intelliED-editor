@@ -52,6 +52,7 @@ use alacritty_terminal::vte::ansi::NamedPrivateMode;
 use alacritty_terminal::vte::ansi::PrivateMode;
 use anyhow::Context as _;
 use anyhow::Result;
+use async_macos::command::spawn_lock;
 use futures::channel::mpsc::UnboundedSender;
 pub(super) use hyperlinks::HyperlinkMatch;
 pub(super) use hyperlinks::RegexSearches;
@@ -213,7 +214,10 @@ pub(super) fn open_pty(
     child_signal_mask: Option<SignalMask>,
 ) -> io::Result<AlacrittyPty> {
     let previous_mask = child_signal_mask.as_ref().map(swap_thread_signal_mask).transpose()?;
-    let pty = tty::new(options, window_size_from_terminal_bounds(bounds), window_id);
+    let pty = {
+        let _guard = spawn_lock();
+        tty::new(options, window_size_from_terminal_bounds(bounds), window_id)
+    };
     if let Some(previous_mask) = previous_mask {
         swap_thread_signal_mask(&previous_mask)?;
     }

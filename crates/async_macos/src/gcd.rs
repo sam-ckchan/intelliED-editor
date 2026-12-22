@@ -327,6 +327,17 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+    use crate::command::spawn_lock;
+
+    fn pipe() -> (io::PipeReader, io::PipeWriter) {
+        let _guard = spawn_lock();
+        io::pipe().unwrap()
+    }
+
+    fn spawn(program: &str, args: &[&str]) -> std::process::Child {
+        let _guard = spawn_lock();
+        std::process::Command::new(program).args(args).spawn().unwrap()
+    }
 
     #[test]
     fn unblock_returns_the_result() {
@@ -335,7 +346,7 @@ mod tests {
 
     #[test]
     fn pipe_blocks_in_both_directions() {
-        let (reader, writer) = io::pipe().unwrap();
+        let (reader, writer) = pipe();
         let mut reader = AsyncFd::new(reader.into()).unwrap();
         let mut writer = AsyncFd::new(writer.into()).unwrap();
         // Larger than the pipe buffer, so the writer must wait for the reader.
@@ -354,7 +365,7 @@ mod tests {
 
     #[test]
     fn dropping_an_armed_fd_closes_it() {
-        let (reader, writer) = io::pipe().unwrap();
+        let (reader, writer) = pipe();
         let reader = AsyncFd::new(reader.into()).unwrap();
         let mut writer = AsyncFd::new(writer.into()).unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -374,7 +385,7 @@ mod tests {
     fn process_exit_reports_status() {
         // Repeated to cover children that exit before the watcher is installed.
         for code in [0, 3].into_iter().cycle().take(40) {
-            let child = std::process::Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
+            let child = spawn("/bin/sh", &["-c", &format!("exit {code}")]);
             let exit = ProcessExit::watch(child.id());
             let status = block_on(poll_fn(|cx| exit.poll_status(cx)));
             assert_eq!(status.code(), Some(code));
@@ -384,7 +395,7 @@ mod tests {
 
     #[test]
     fn signal_kills_a_running_process() {
-        let child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let child = spawn("/bin/sleep", &["30"]);
         let exit = ProcessExit::watch(child.id());
         assert_eq!(exit.try_status(), None);
         exit.signal(libc::SIGKILL, false);

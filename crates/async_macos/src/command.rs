@@ -16,6 +16,9 @@ use std::pin::Pin;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::task::Context;
 use std::task::Poll;
 
@@ -25,6 +28,13 @@ use futures::AsyncWrite;
 
 use crate::gcd::AsyncFd;
 use crate::gcd::ProcessExit;
+
+/// Hold this while creating a pipe, socket pair or PTY and while starting a process. macOS sets close-on-exec in
+/// a second step, and a child started in between keeps the descriptor open, so its reader never sees EOF.
+pub fn spawn_lock() -> MutexGuard<'static, ()> {
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
@@ -224,7 +234,10 @@ impl Command {
                 });
             }
         }
-        let mut child = self.inner.spawn()?;
+        let mut child = {
+            let _guard = spawn_lock();
+            self.inner.spawn()?
+        };
         Ok(Child {
             stdin: child.stdin.take().map(|pipe| pipe_fd(pipe.into()).map(ChildStdin)).transpose()?,
             stdout: child.stdout.take().map(|pipe| pipe_fd(pipe.into()).map(ChildStdout)).transpose()?,
@@ -371,6 +384,11 @@ impl AsyncRead for ChildStderr {
 #[cfg(test)]
 #[allow(clippy::zombie_processes, reason = "children are reaped by ProcessExit")]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Waker;
+    use std::thread;
+
     use futures::AsyncWriteExt as _;
     use futures::executor::block_on;
 
@@ -478,6 +496,42 @@ mod tests {
         while unsafe { libc::kill(pid, 0) } == 0 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn spawned_children_do_not_inherit_unrelated_pipes() {
+        let at_eof = |reader: &AsyncFd| {
+            reader.poll_read(&mut Context::from_waker(Waker::noop()), &mut [0; 1]).map(Result::unwrap) == Poll::Ready(0)
+        };
+        let spawning = AtomicBool::new(true);
+        // The children outlive the check, so a write end they inherited is still open then.
+        let (children, unfinished) = thread::scope(|scope| {
+            let pipes = [(); 4].map(|()| {
+                scope.spawn(|| {
+                    let mut unfinished = Vec::new();
+                    while spawning.load(Ordering::Relaxed) && unfinished.len() < 10 {
+                        unfinished.retain(|reader| !at_eof(reader));
+                        let (reader, writer) = {
+                            let _guard = spawn_lock();
+                            io::pipe().unwrap()
+                        };
+                        drop(writer);
+                        let reader = AsyncFd::new(reader.into()).unwrap();
+                        if !at_eof(&reader) {
+                            unfinished.push(reader);
+                        }
+                    }
+                    unfinished
+                })
+            });
+            let children = [(); 100].map(|()| new_command("/bin/sleep").arg("30").kill_on_drop(true).spawn().unwrap());
+            spawning.store(false, Ordering::Relaxed);
+            (children, pipes.map(|pipes| pipes.join().unwrap()))
+        });
+        // A child being started briefly shares every descriptor, so only pipes still open now have leaked.
+        let leaked = unfinished.iter().flatten().filter(|reader| !at_eof(reader)).count();
+        drop(children);
+        assert_eq!(leaked, 0);
     }
 
     #[test]

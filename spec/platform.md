@@ -73,6 +73,12 @@ or UNC prefixes. There is no path-style abstraction; code uses
   semantics (unset stdio is inherited). There is no custom `posix_spawn` path:
   it existed upstream only to reset Mach exception ports inherited from Zed's
   crash handler, and there is no crash handler.
+- Pipes, socket pairs and PTYs are created, and processes started, under one
+  process-wide lock (`async_macos::command::spawn_lock`). macOS can't create
+  them close-on-exec in one step, so a child started in between (a language
+  server) would keep another command's pipe open and that command (a git scan)
+  would never finish. Anything new that creates one or starts a long-lived
+  process outside `Command` takes the lock. Trade-off: process starts are serial.
 - Git operations (including clones and commit signing) require
   authentication that works without user input, such as an SSH agent or cached
   credentials. Password/passphrase requests fail instead of opening a prompt.
