@@ -32,7 +32,6 @@ use gpui::Focusable;
 use gpui::SharedString;
 use gpui::Subscription;
 use gpui::Task;
-use gpui::TaskExt;
 use gpui::WeakEntity;
 use gpui::Window;
 use menu::Cancel;
@@ -78,7 +77,6 @@ use ui::prelude::rems_from_px;
 use ui::prelude::v_flex;
 use util::ResultExt as _;
 use workspace::ModalView;
-use workspace::OpenMode;
 use workspace::Workspace;
 use workspace::notifications::DetachAndPromptErr;
 use workspace::notifications::NotifyTaskExt;
@@ -93,6 +91,7 @@ use crate::text_diff_view::TextDiffView;
 pub mod branch_diff;
 pub mod branch_picker;
 mod branch_tree;
+mod branch_worktree;
 mod changelists;
 mod commit_actions;
 mod commit_context_menu;
@@ -185,8 +184,7 @@ pub fn init(cx: &mut App) {
         });
 
         workspace.register_action(|workspace, action: &ed_actions::OpenWorktreeInNewWindow, window, cx| {
-            let path = action.path.clone();
-            workspace.open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx).detach_and_log_err(cx);
+            branch_worktree::open_worktree_window(workspace, action.path.clone(), window, cx);
         });
 
         workspace.register_action(|workspace, _: &git::Fetch, window, cx| {

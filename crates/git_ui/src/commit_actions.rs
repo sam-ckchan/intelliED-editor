@@ -22,6 +22,7 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::branch_diff::BranchDiff;
+use crate::branch_worktree::offer_worktree_on_branch;
 use crate::conflicts_modal::show_conflicts;
 use crate::git_panel::show_error_toast;
 use crate::text_prompt;
@@ -154,13 +155,40 @@ fn run_with_env(
     window: &Window,
     cx: &App,
 ) {
+    window.spawn(cx, async move |cx| run_reporting(action, args, env, &repo, &workspace, cx).await).detach();
+}
+
+async fn run_reporting(
+    action: &'static str,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    repo: &Entity<Repository>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) {
+    if let Err(error) = run_git(repo, action, args, env, cx).await
+        && !show_conflicts(repo, workspace, cx).await
+        && let Some(workspace) = workspace.upgrade()
+    {
+        cx.update(|_, cx| show_error_toast(workspace, action, error, cx)).ok();
+    }
+}
+
+/// Runs a git command that checks `branch` out, unless another worktree has it open.
+fn run_checkout(
+    action: &'static str,
+    branch: &BranchRef,
+    args: Vec<String>,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    let local_name = branch.local_name().to_string();
     window
         .spawn(cx, async move |cx| {
-            if let Err(error) = run_git(&repo, action, args, env, cx).await
-                && !show_conflicts(&repo, &workspace, cx).await
-                && let Some(workspace) = workspace.upgrade()
-            {
-                cx.update(|_, cx| show_error_toast(workspace, action, error, cx)).ok();
+            if !offer_worktree_on_branch(&local_name, &repo, &workspace, cx).await {
+                run_reporting(action, args, Vec::new(), &repo, &workspace, cx).await;
             }
         })
         .detach();
@@ -347,6 +375,11 @@ impl BranchRef {
         self.remote.is_some()
     }
 
+    /// The local branch that checking this one out ends up on.
+    pub fn local_name(&self) -> &str {
+        self.remote.as_ref().map_or(&self.name, |(_, branch)| branch)
+    }
+
     /// Checkout: a local branch is switched to; a remote one through `git switch`, which
     /// switches to the local branch of that name or creates one tracking the remote.
     fn checkout_args(&self) -> Vec<String> {
@@ -389,7 +422,7 @@ pub(crate) fn checkout_branch(
     window: &Window,
     cx: &App,
 ) {
-    run("checkout", branch.checkout_args(), repo, workspace, window, cx);
+    run_checkout("checkout", branch, branch.checkout_args(), repo, workspace, window, cx);
 }
 
 pub(crate) fn checkout_and_rebase(
@@ -400,7 +433,7 @@ pub(crate) fn checkout_and_rebase(
     window: &Window,
     cx: &App,
 ) {
-    run("rebase", branch.checkout_and_rebase_args(current), repo, workspace, window, cx);
+    run_checkout("rebase", branch, branch.checkout_and_rebase_args(current), repo, workspace, window, cx);
 }
 
 pub(crate) fn rebase_current_onto(
@@ -879,6 +912,7 @@ mod tests {
         let remote = branch_ref("origin/main", Some(("origin", "main")));
         assert_eq!(local.checkout_args(), ["checkout", "feature/a"]);
         assert_eq!(remote.checkout_args(), ["switch", "main"]);
+        assert_eq!((local.local_name(), remote.local_name()), ("feature/a", "main"));
         assert_eq!(local.checkout_and_rebase_args("main"), ["rebase", "--autostash", "main", "feature/a"]);
         assert_eq!(remote.rebase_current_args(), ["rebase", "--autostash", "origin/main"]);
         assert_eq!(remote.merge_args(), ["merge", "--no-edit", "--autostash", "origin/main"]);

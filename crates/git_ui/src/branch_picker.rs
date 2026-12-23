@@ -88,6 +88,8 @@ use workspace::Workspace;
 use workspace::notifications::DetachAndPromptErr;
 
 use crate::branch_picker;
+use crate::branch_worktree::offer_worktree_on_branch;
+use crate::commit_actions::BranchRef;
 
 actions!(
     branch_picker,
@@ -1295,7 +1297,12 @@ impl PickerDelegate for BranchListDelegate {
                 };
 
                 let branch = branch.clone();
-                cx.spawn(async move |_, cx| {
+                let workspace = self.workspace.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let local_name = BranchRef::from_branch(&branch).local_name().to_string();
+                    if offer_worktree_on_branch(&local_name, &repo, &workspace, cx).await {
+                        return Ok(());
+                    }
                     repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string())).await??;
 
                     anyhow::Ok(())

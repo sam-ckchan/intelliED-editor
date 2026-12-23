@@ -54,6 +54,20 @@ repository's `$PATH`; if none is found, the repository is not opened.
   commit authors; file diffs open showing the full file; linked worktrees are
   created under `<repo parent>/worktrees/<repo name>/`.
 
+## Worktrees
+
+- The branch popup's Worktrees tab and `git::Worktree` list the repository's
+  worktrees, whoever made them.
+- Git checks a branch out in one worktree at a time. Choosing one that another
+  worktree has open (branch popup, Checkout, Checkout and Rebase; for a remote
+  branch, its local branch) asks to open that worktree in a new window (first,
+  as it is often an agent's and only to be looked at) or to switch this window
+  to it. A second checkout is never forced (`branch_worktree`). When that
+  worktree's folder is gone, git's error shows, naming what to prune.
+- Opening a worktree in a new window brings forward the window that already
+  shows it, if any: two windows on one worktree would overwrite each other's
+  changelists.
+
 ## Active folder and repository
 
 - The project has one active folder (a visible worktree) and an optional
