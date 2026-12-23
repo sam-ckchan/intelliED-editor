@@ -339,10 +339,12 @@ points below say Git History "is shown", read: has focus.
   left (inside the repository graph, below), the log in the middle, and the
   commit details on the right.
 - The commit details panel is a flat, resizable sidebar on the right of the
-  history tabs. Top to bottom, as in IntelliJ: the changed files, the message,
-  then author, date, refs, email and SHA. Above the message, to be seen without scrolling in a short
-  tool window, "In 3 branches: …" names every local and remote branch the commit is on, not only those
-  that point at it: the checked-out one first, four at most before "Show N more". It loads in the background. Its width is shared by every history tab. It
+  history tabs. Top to bottom: the changed files, author,
+  date, branches and tags, email and SHA, then the message: IntelliJ has the message first, but a long
+  one would hide the rest in a short tool window. Another commit starts scrolled to the top.
+  The branches are all those the commit is on, local and remote, not only those that point at it, as the
+  same labels: first the refs at the commit, then the other branches, the checked-out one leading; four
+  at most before "Show N more". They load in the background. The panel's width is shared by every history tab. It
   shows the active tab's commit: the graph's selected commit or the commit
   view's commit. It has no close button; the graph selects the newest commit
   whenever it has commits and nothing selected, whether they were already

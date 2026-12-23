@@ -117,6 +117,16 @@ fn row_label(labels: Vec<RefLabel>, remote_names: &[&str]) -> Option<(RefLabel, 
     Some((shown, hidden))
 }
 
+/// Adds the branches that aren't among `labels` yet.
+fn add_branch_labels(labels: &mut Vec<RefLabel>, branches: Vec<RefLabel>) {
+    for branch in branches {
+        let is_listed = |label: &RefLabel| label.kinds[0] != RefKind::Tag && label.name() == branch.name();
+        if !labels.iter().any(is_listed) {
+            labels.push(branch);
+        }
+    }
+}
+
 /// What tells the kinds of a repository's refs apart.
 pub(crate) struct RefContext {
     head_branch: Option<String>,
@@ -141,6 +151,13 @@ impl RefContext {
 
     pub(crate) fn labels(&self, decorations: &[SharedString]) -> Vec<RefLabel> {
         ref_labels(decorations, self.head_branch.as_deref(), &self.remote_names())
+    }
+
+    /// The labels of the refs at a commit, then of the other `branches` it is on.
+    pub(crate) fn commit_labels(&self, decorations: &[SharedString], branches: &[SharedString]) -> Vec<RefLabel> {
+        let mut labels = self.labels(decorations);
+        add_branch_labels(&mut labels, self.labels(branches));
+        labels
     }
 
     pub(crate) fn row_label(&self, decorations: &[SharedString]) -> Option<(RefLabel, Vec<SharedString>)> {
@@ -194,6 +211,39 @@ mod tests {
         // Remote branches alone don't take each other in.
         assert_eq!(row(&["origin/a", "fork/a"], None), Some((label(&[Remote], &["origin/a"]), vec!["fork/a".into()])));
         assert_eq!(row(&["origin/HEAD"], None), None);
+    }
+
+    #[test]
+    fn test_commit_labels() {
+        let context =
+            RefContext { head_branch: Some("main".into()), remote_names: vec!["origin".into(), "fork".into()] };
+        let names =
+            |names: &[&str]| -> Vec<SharedString> { names.iter().map(|name| name.to_string().into()).collect() };
+        let branches = names(&["hotfix", "main", "origin/hotfix", "origin/main"]);
+
+        // Below the tips: every branch, the checked-out one first.
+        let all = [
+            label(&[Head, Local], &["main"]),
+            label(&[Local], &["hotfix"]),
+            label(&[Remote], &["origin/hotfix"]),
+            label(&[Remote], &["origin/main"]),
+        ];
+        assert_eq!(context.commit_labels(&[], &branches), all);
+
+        // At a tip: its own refs first, none of them twice; a tag doesn't hide a branch of its name.
+        let labels = context.commit_labels(&names(&["origin/hotfix", "tag: hotfix"]), &branches);
+        assert_eq!(
+            labels,
+            [
+                label(&[Remote], &["origin/hotfix"]),
+                label(&[Tag], &["hotfix"]),
+                label(&[Head, Local], &["main"]),
+                label(&[Local], &["hotfix"]),
+                label(&[Remote], &["origin/main"]),
+            ]
+        );
+        assert_eq!(context.commit_labels(&names(&["HEAD -> main"]), &names(&["main"])), all[..1]);
+        assert_eq!(context.commit_labels(&[], &[]), []);
     }
 
     #[test]
