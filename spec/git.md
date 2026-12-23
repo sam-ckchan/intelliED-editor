@@ -188,7 +188,7 @@ repository's `$PATH`; if none is found, the repository is not opened.
   status bar button, shows status icons (labels keep the default colour),
   folder icons, per-file and total diff stats, and no commit
   title length warning. Clicking an entry opens the project diff;
-  secondary-click opens the single-file diff. The commit editor starts
+  a double click opens the full file diff (see there). The commit editor starts
   expanded. `git init` falls back to `main` when git has no
   `init.defaultBranch`. Untracked files are not folded in the project diff.
 - Everything under a changelist (or another group's header) is one step in from it, in the tree and in the
@@ -415,11 +415,45 @@ points below say Git History "is shown", read: has focus.
   always acts on the visible tab's mode: diff stays diff, revision stays
   revision.
 
+## Full file diff
+
+One changed file, complete, its two revisions side by side: every unchanged line shows, both sides scroll
+together, and it opens at the first change.
+
+- From a double click or Enter on a file, in the changed files of a commit or range and in the Commit window; from
+  "Open Full File Diff" in their menus and in a file header's menu in a commit's, a range's or an uncommitted
+  changes tab; and from the button "Full File Diff" that such a header shows on hover. A single click still goes to
+  the file in the diff of all of them, so a double click leaves that tab open too. Not in the branch diff.
+- A commit's or range's is a commit view limited to the file (`InitialFile::FullDiff`), a tab of its own per file,
+  with Previous / Next Change in its toolbar. A local change's is `SoloDiffView`, the last commit against the file
+  on disk, whichever of the staged and unstaged tabs it was opened from; it can also be reduced to the changes.
+- An added or deleted file has one empty side, as has every file of a first commit. Git is asked for no renames, so
+  a renamed file is listed as a deleted and an added one; the full file diff of either pairs the two when they share
+  half their text, as git does. A renamed local file isn't paired. A binary file says that it isn't shown; a local
+  one can't be opened, and a message says so.
+- The changed files take the keyboard with Tab from the log or a click on a folder: arrows move and expand or
+  collapse, Enter opens. In the Commit window Enter opens the full file diff and `ctrl-enter` the diff of all.
+
+## What a diff compares
+
+- Every git diff tab says in its toolbar what it compares, `old → new`, then the branch and the worktree's folder,
+  with the same in words and in full in the tooltip (`diff_comparison`). It gives way to the search field.
+- A commit is compared with its parent (`4f93ff2 → ce89bc3`), a first commit with `nothing`. A range starts before
+  its older commit, so that is `ce89bc3^ → b1a8513`, with the number of commits. Two commits that don't follow from
+  each other are compared as they are. Local changes are `HEAD ce89bc3`, `Staged` or `Working tree`.
+- The branch is one the commit is on, the checked-out one if it is among them, `+2` standing for two others that
+  the tooltip lists; for two diverged commits, that of each. A linked worktree has the worktree icon, and its main
+  one in the tooltip.
+- Tab titles: `ce89bc3 — <start of the subject>`, `ce89bc3..b1a8513 — 3 commits`, `pin.rs — ce89bc3` or
+  `pin.rs — ce89bc3..b1a8513` for a full file, `pin.rs — Working tree` for a local one. A tab keeps showing what it was
+  opened for: selecting other commits in the log changes the changed files there, not the tab.
+
 ## Changed files context menu
 
 Right-clicking a changed file in the commit details sidebar (graph or commit
 view) offers:
 
+- "Open Full File Diff": see above.
 - "Open Revision": opens the file's revision tab at that commit. From the
   graph this opens the commit view, then its revision.
 - "Open File in Project": opens the file from the project in Editor mode. If
@@ -507,10 +541,10 @@ them.
   and remote branches): a commit has no branch of its own, so exact refs stay
   the primary label.
 - `enter`, a double click or a changed file opens the range diff in an editor
-  tab titled `older..newer`, reused per pair of ends.
+  tab titled `older..newer` and the number of commits, reused per pair of ends.
 - Right-clicking a highlighted commit keeps the range and offers Show Diff and
   Copy Revision Range (`older^..newer`, what `git diff` / `git log` take).
-  Commit actions (cherry-pick, reset, edit message…) act on one commit only, so
+  Commit actions (cherry-pick, reset…) act on one commit only, so
   neither the menu nor their shortcuts do anything on a range.
 
 ## Blame

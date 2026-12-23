@@ -14,10 +14,13 @@ use editor::DiffViewStyle;
 use editor::EXCERPT_CONTEXT_LINES;
 use editor::Editor;
 use editor::EditorEvent;
+use editor::FullFileDiffOpener;
 use editor::HiddenDiffHunkRenderer;
 use editor::MultiBuffer;
 use editor::SelectionEffects;
 use editor::SplittableEditor;
+use editor::actions::GoToHunk;
+use editor::actions::GoToPreviousHunk;
 use editor::scroll::Autoscroll;
 use editor::scroll::ScrollAnchor;
 use editor::scroll::ScrollOffset;
@@ -29,6 +32,7 @@ use git::repository::RepoPath;
 use git::status::FileStatus;
 use git::status::StatusCode;
 use git::status::TrackedStatus;
+use gpui::Action;
 use gpui::AnyView;
 use gpui::App;
 use gpui::AppContext as _;
@@ -114,6 +118,7 @@ use crate::commit_details_panel::CommitDetailsEvent;
 use crate::commit_details_panel::CommitDetailsPanel;
 use crate::commit_details_panel::CommitRange;
 use crate::commit_tooltip;
+use crate::diff_comparison::short_revision;
 use crate::git_graph::OpenAtCommit;
 use crate::git_panel::GitPanel;
 use crate::revision_semantics::RevisionSemanticsProvider;
@@ -147,6 +152,10 @@ pub struct CommitView {
     workspace: WeakEntity<Workspace>,
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
+    /// Set when this shows one file alone, complete, rather than the changes of all.
+    full_file: Option<RepoPath>,
+    /// The old and the new path of a renamed `full_file`.
+    renamed: Option<(RepoPath, RepoPath)>,
     /// Go to definition and find references for the diff and its revision tabs.
     semantics_provider: Rc<RevisionSemanticsProvider>,
     _load_diff_task: Task<Result<()>>,
@@ -225,12 +234,23 @@ fn project_file_not_found_message(repo_path: &RepoPath) -> String {
 pub(crate) enum InitialFile {
     Scroll(RepoPath),
     Revision(RepoPath),
+    /// Nothing but this file, complete.
+    FullDiff(RepoPath),
 }
 
 impl InitialFile {
     const fn path(&self) -> &RepoPath {
         match self {
-            InitialFile::Scroll(repo_path) | InitialFile::Revision(repo_path) => repo_path,
+            InitialFile::Scroll(repo_path) | InitialFile::Revision(repo_path) | InitialFile::FullDiff(repo_path) => {
+                repo_path
+            }
+        }
+    }
+
+    const fn full_file(&self) -> Option<&RepoPath> {
+        match self {
+            InitialFile::FullDiff(repo_path) => Some(repo_path),
+            InitialFile::Scroll(_) | InitialFile::Revision(_) => None,
         }
     }
 }
@@ -250,6 +270,60 @@ fn file_load_order(files: &[CommitFile], filter: Option<&RepoPath>, first: Optio
         order.insert(0, ix);
     }
     order
+}
+
+/// How much of a file's text a renamed one keeps at least, as in git.
+const RENAME_SIMILARITY: f32 = 0.5;
+
+/// Git is asked for no renames, so a commit lists one as a deleted and an added file. For the full
+/// diff of either, this puts the two back together, with the old path beside it.
+fn join_renamed(files: &[CommitFile], path: &RepoPath) -> Option<(RepoPath, CommitFile)> {
+    let file = files.iter().find(|file| &file.path == path)?;
+    let text = match (&file.old_text, &file.new_text) {
+        (Some(text), None) | (None, Some(text)) if !file.is_binary => text,
+        _ => return None,
+    };
+    let is_added = file.new_text.is_some();
+    let (other, other_text, _) = files
+        .iter()
+        .filter(|other| !other.is_binary)
+        .filter_map(|other| match (&other.old_text, &other.new_text) {
+            (Some(text), None) if is_added => Some((other, text)),
+            (None, Some(text)) if !is_added => Some((other, text)),
+            _ => None,
+        })
+        .map(|(other, other_text)| (other, other_text, text_similarity(text, other_text)))
+        .filter(|(_, _, similarity)| *similarity >= RENAME_SIMILARITY)
+        .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))?;
+    let (old, new, old_text, new_text) =
+        if is_added { (other, file, other_text, text) } else { (file, other, text, other_text) };
+    let joined = CommitFile {
+        path: new.path.clone(),
+        old_text: Some(old_text.clone()),
+        new_text: Some(new_text.clone()),
+        is_binary: false,
+    };
+    Some((old.path.clone(), joined))
+}
+
+/// The share of the longer text's bytes that is in lines of both.
+fn text_similarity(a: &str, b: &str) -> f32 {
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 0.;
+    }
+    let mut lines: FxHashMap<&str, usize> = FxHashMap::default();
+    for line in a.split_inclusive('\n') {
+        *lines.entry(line).or_default() += 1;
+    }
+    let mut shared = 0;
+    for line in b.split_inclusive('\n') {
+        if let Some(count) = lines.get_mut(line).filter(|count| **count > 0) {
+            *count -= 1;
+            shared += line.len();
+        }
+    }
+    shared as f32 / longest as f32
 }
 
 /// One changed file of a commit, built and ready to insert into the diff.
@@ -279,6 +353,16 @@ impl Addon for CommitDiffAddon {
 
     fn open_file_label(&self) -> Option<&'static str> {
         Some("Open Revision")
+    }
+
+    fn full_file_diff_opener(&self, buffer: &language::BufferSnapshot, _: &App) -> Option<FullFileDiffOpener> {
+        let repo_path = RepoPath::from_rel_path(buffer.file()?.path());
+        let commit_view = self.commit_view.clone();
+        Some(Rc::new(move |window, cx| {
+            commit_view
+                .update(cx, |view, cx| view.open_at(InitialFile::FullDiff(repo_path.clone()), window, cx))
+                .log_err();
+        }))
     }
 
     fn shows_project_file_actions(&self) -> bool {
@@ -401,6 +485,49 @@ impl CommitView {
         )
     }
 
+    /// Opens `repo_path` alone, complete, as the commit found it and left it.
+    pub fn open_full_file(
+        commit_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        repo_path: RepoPath,
+        commit_diff: Option<Arc<CommitDiff>>,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let initial_file = Some(InitialFile::FullDiff(repo_path));
+        CommitView::open_with_options(
+            commit_sha,
+            repo,
+            workspace,
+            None,
+            None,
+            false,
+            initial_file,
+            commit_diff,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// Opens another tab of what this one compares, showing `file` first.
+    fn open_at(&self, file: InitialFile, window: &Window, cx: &mut App) {
+        Self::open_with_options(
+            self.commit.sha.to_string(),
+            self.repository.downgrade(),
+            self.workspace.clone(),
+            self.stash,
+            None,
+            false,
+            Some(file),
+            self.details.read(cx).diff(),
+            self.range.clone(),
+            window,
+            cx,
+        )
+    }
+
     /// Opens the combined diff of `range` up to `newer_sha`, showing `initial_file` first.
     /// `loaded_diff` is the range's, with its commits in `range`.
     pub(crate) fn open_range(
@@ -442,6 +569,7 @@ impl CommitView {
         cx: &mut App,
     ) {
         let older = range.as_ref().map(|range| range.older);
+        let full_file = initial_file.as_ref().and_then(InitialFile::full_file).cloned();
         let commit_diff = match (loaded_diff, range) {
             (Some(diff), range) => Some(Task::ready(anyhow::Ok((diff, range)))),
             (None, None) => repo
@@ -518,7 +646,7 @@ impl CommitView {
                             .find(|pane| {
                                 pane.read(cx)
                                     .items_of_type::<CommitView>()
-                                    .any(|view| view.read(cx).shows(&commit_sha, older))
+                                    .any(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
                             })
                             .unwrap_or_else(|| workspace.active_pane())
                             .clone();
@@ -526,13 +654,14 @@ impl CommitView {
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
-                                commit_view.is_some_and(|view| view.read(cx).shows(&commit_sha, older))
+                                commit_view
+                                    .is_some_and(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).shows(&commit_sha, older))
+                                    .find(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -563,14 +692,20 @@ impl CommitView {
     ) -> Self {
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
+        let full_file = initial_file.as_ref().and_then(InitialFile::full_file).cloned();
+        let file_filter = full_file.clone().or(file_filter);
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            let mut multibuffer = if full_file.is_some() {
+                MultiBuffer::without_headers(Capability::ReadOnly)
+            } else {
+                MultiBuffer::new(Capability::ReadOnly)
+            };
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
 
         let details = cx.new(|cx| {
-            let mut details = CommitDetailsPanel::new(Some(language_registry.clone()));
+            let mut details = CommitDetailsPanel::new(Some(language_registry.clone()), cx);
             match (commit.sha.parse::<Oid>(), range.clone()) {
                 (Ok(sha), Some(range)) => details.set_loaded_range(&repository, sha, range, commit_diff.clone(), cx),
                 (Ok(sha), None) => {
@@ -583,6 +718,10 @@ impl CommitView {
         });
         cx.subscribe_in(&details, window, |this: &mut Self, _, event, window, cx| match event {
             CommitDetailsEvent::OpenFile(repo_path) => {
+                if this.full_file.is_some() {
+                    this.open_at(InitialFile::Scroll(repo_path.clone()), window, cx);
+                    return;
+                }
                 this.details.update(cx, |details, cx| details.reveal_file(repo_path, cx));
                 if this.is_sidebar_beside_other_tab(cx) {
                     this.open_file_revision(repo_path, window, cx);
@@ -590,7 +729,14 @@ impl CommitView {
                     this.scroll_to_file(repo_path, window, cx);
                 }
             }
+            CommitDetailsEvent::OpenFullFile(repo_path) => {
+                this.open_at(InitialFile::FullDiff(repo_path.clone()), window, cx);
+            }
             CommitDetailsEvent::OpenRevision(repo_path) => {
+                if this.full_file.is_some() {
+                    this.open_at(InitialFile::Revision(repo_path.clone()), window, cx);
+                    return;
+                }
                 this.details.update(cx, |details, cx| details.reveal_file(repo_path, cx));
                 this.open_file_revision(repo_path, window, cx);
             }
@@ -629,22 +775,41 @@ impl CommitView {
         let repository_clone = repository.clone();
         let project_clone = project.clone();
         let file_filter_clone = file_filter.clone();
+        let full_file_clone = full_file.clone();
 
         // Files are built concurrently, the initial file first, and each is
         // shown as soon as it is ready so the initial file does not wait for
         // the rest of the commit.
         let load_diff_task = cx.spawn_in(window, async move |this, cx| {
             let short_sha = commit_sha.get(0..git::SHORT_SHA_LENGTH).unwrap_or(&commit_sha);
-            let order = file_load_order(
-                &commit_diff.files,
-                file_filter_clone.as_ref(),
-                initial_file.as_ref().map(InitialFile::path),
-            );
+            let is_full_file = full_file_clone.is_some();
+            let joined = match full_file_clone {
+                Some(path) => {
+                    let commit_diff = commit_diff.clone();
+                    cx.background_spawn(async move { join_renamed(&commit_diff.files, &path) }).await
+                }
+                None => None,
+            };
+            let (files, order) = match &joined {
+                Some((old_path, file)) => {
+                    this.update(cx, |this, cx| {
+                        this.renamed = Some((old_path.clone(), file.path.clone()));
+                        cx.notify();
+                    })?;
+                    (std::slice::from_ref(file), vec![0])
+                }
+                None => {
+                    let first = initial_file.as_ref().map(InitialFile::path);
+                    let order = file_load_order(&commit_diff.files, file_filter_clone.as_ref(), first);
+                    (commit_diff.files.as_slice(), order)
+                }
+            };
             let file_cx = cx.clone();
             let mut loaded_files = stream::iter(order)
                 .map(|ix| {
                     load_commit_file(
-                        &commit_diff.files[ix],
+                        &files[ix],
+                        is_full_file,
                         short_sha,
                         &repository_clone,
                         &project_clone,
@@ -696,7 +861,7 @@ impl CommitView {
                     }
                 }
 
-                if file.is_binary {
+                if file.is_binary && !is_full_file {
                     this.update(cx, |this, cx| {
                         this.editor.update(cx, |editor, cx| {
                             editor.rhs_editor().update(cx, |editor, cx| editor.fold_buffers([buffer_id], cx));
@@ -728,15 +893,39 @@ impl CommitView {
             workspace,
             is_shallow_boundary,
             file_filter,
+            full_file,
+            renamed: None,
             semantics_provider,
             _load_diff_task: load_diff_task,
             _revision_subscriptions: Vec::new(),
         }
     }
 
-    /// Whether this shows commit `sha`, or the range from `older` up to it.
-    fn shows(&self, sha: &str, older: Option<Oid>) -> bool {
-        self.commit.sha.as_ref() == sha && self.range.as_ref().map(|range| range.older) == older
+    pub(crate) const fn sha(&self) -> &SharedString {
+        &self.commit.sha
+    }
+
+    pub(crate) const fn range(&self) -> Option<&CommitRange> {
+        self.range.as_ref()
+    }
+
+    pub(crate) const fn renamed(&self) -> Option<&(RepoPath, RepoPath)> {
+        self.renamed.as_ref()
+    }
+
+    pub(crate) const fn details(&self) -> &Entity<CommitDetailsPanel> {
+        &self.details
+    }
+
+    pub(crate) const fn repository(&self) -> &Entity<Repository> {
+        &self.repository
+    }
+
+    /// Whether this shows commit `sha`, or the range from `older` up to it: all of it, or `full_file` alone.
+    fn shows(&self, sha: &str, older: Option<Oid>, full_file: Option<&RepoPath>) -> bool {
+        self.commit.sha.as_ref() == sha
+            && self.range.as_ref().map(|range| range.older) == older
+            && self.full_file.as_ref() == full_file
     }
 
     fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
@@ -925,6 +1114,12 @@ impl CommitView {
             InitialFile::Revision(repo_path) => {
                 self.details.update(cx, |details, cx| details.reveal_file(repo_path, cx));
                 self.open_file_revision(repo_path, window, cx);
+            }
+            InitialFile::FullDiff(repo_path) => {
+                self.details.update(cx, |details, cx| details.reveal_file(repo_path, cx));
+                self.editor.update(cx, |editor, cx| {
+                    editor.rhs_editor().update(cx, |editor, cx| editor.go_to_first_hunk(window, cx));
+                });
             }
         }
     }
@@ -1195,9 +1390,10 @@ impl language::File for GitBlob {
 }
 
 /// Builds `file`'s buffer, its diff against the parent commit and the ranges
-/// of its hunks.
+/// of its hunks, or of everything for a `full_file`.
 async fn load_commit_file(
     file: &CommitFile,
+    full_file: bool,
     short_sha: &str,
     repository: &Entity<Repository>,
     project: &Entity<Project>,
@@ -1237,7 +1433,7 @@ async fn load_commit_file(
         let snapshot = buffer.read(cx).snapshot();
         let path_key = PathKey::with_sort_prefix(FILE_NAMESPACE_SORT_PREFIX, file.path.as_ref().clone());
         let full_range = vec![Point::zero()..snapshot.max_point()];
-        let excerpt_ranges = if is_binary {
+        let excerpt_ranges = if is_binary || full_file {
             full_range
         } else {
             let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
@@ -1334,12 +1530,7 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        if let Some(range) = &self.range {
-            return range.label(&self.commit.sha).into();
-        }
-        let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
-        let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
-        format!("{short_sha} — {subject}").into()
+        tab_title(&self.commit, self.range.as_ref(), self.full_file.as_ref()).into()
     }
 
     fn tab_tooltip_content(&self, _: &App) -> Option<TabTooltipContent> {
@@ -1351,9 +1542,12 @@ impl Item for CommitView {
             None => (subject.to_string(), short_sha.to_string()),
         };
 
+        let path = self.full_file.as_ref().map(|path| SharedString::from(path.as_unix_str().to_string()));
+
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             move |_, _| {
                 v_flex()
+                    .children(path.clone().map(Label::new))
                     .child(Label::new(subject.clone()))
                     .child(Label::new(short_sha.clone()).color(Color::Muted).size(LabelSize::Small))
                     .into_any_element()
@@ -1428,7 +1622,8 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .when(!self.editor.read(cx).rhs_editor().read(cx).is_empty(cx), |this| {
+            // By its files, not its text: a deleted file has none on the new side.
+            .when(!self.multibuffer.read(cx).is_empty(), |this| {
                 this.child(div().flex_grow(1.).child(self.editor.clone()))
             })
             .when(self.is_shallow_boundary, |this| this.child(self.render_shallow_boundary_notice(cx)))
@@ -1468,6 +1663,23 @@ impl Render for CommitViewToolbar {
         let multibuffer = commit_view_ref.multibuffer.read(cx);
         let (additions, deletions) = multibuffer.snapshot(cx).total_changed_lines();
         let is_multibuffer_empty = multibuffer.is_empty();
+        let hunk_buttons = commit_view_ref.full_file.is_some().then(|| {
+            let focus_handle = commit_view_ref.focus_handle(cx);
+            let button = |id, icon, tooltip, action: Box<dyn Action>| {
+                let focus_handle = focus_handle.clone();
+                IconButton::new(id, icon)
+                    .shape(ui::IconButtonShape::Square)
+                    .tooltip(Tooltip::for_action_title_in(tooltip, action.as_ref(), &focus_handle))
+                    .on_click(move |_, window, cx| {
+                        focus_handle.focus(window, cx);
+                        focus_handle.dispatch_action(action.as_ref(), window, cx);
+                    })
+            };
+            [
+                button("previous-hunk", IconName::ArrowUp, "Go to Previous Change", Box::new(GoToPreviousHunk)),
+                button("next-hunk", IconName::ArrowDown, "Go to Next Change", Box::new(GoToHunk)),
+            ]
+        });
 
         h_flex()
             .gap_1()
@@ -1475,6 +1687,7 @@ impl Render for CommitViewToolbar {
                 this.child(DiffStat::new("commit-view-diff-stat", additions as usize, deletions as usize))
                     .child(Divider::vertical().mx_1())
             })
+            .children(hunk_buttons.into_iter().flatten())
             .when(!is_stash, |this| {
                 this.child(
                     IconButton::new("show-in-git-history", IconName::GitGraph)
@@ -1510,6 +1723,23 @@ impl ToolbarItemView for CommitViewToolbar {
     }
 }
 
+/// The file for a diff of one alone, then the commit, by its subject too where there is room, or the range
+/// and how many commits it has.
+fn tab_title(commit: &CommitDetails, range: Option<&CommitRange>, full_file: Option<&RepoPath>) -> String {
+    let revision = range.map_or_else(|| short_revision(&commit.sha).to_string(), |range| range.label(&commit.sha));
+    if let Some(path) = full_file {
+        return format!("{} — {revision}", path.file_name().unwrap_or_default());
+    }
+    match range {
+        Some(range) if range.is_compare || range.commits.is_empty() => revision,
+        Some(range) => format!("{revision} — {}", range.summary()),
+        None => {
+            let subject = commit.message.lines().next().unwrap_or_default();
+            format!("{revision} — {}", truncate_and_trailoff(subject, 20))
+        }
+    }
+}
+
 fn stash_matches_index(sha: &str, stash_index: usize, repo: &Repository) -> bool {
     repo.stash_entries.entries.get(stash_index).map(|entry| entry.oid.to_string() == sha).unwrap_or(false)
 }
@@ -1536,11 +1766,16 @@ mod tests {
     use project::git_store::CommitFile;
     use rustc_hash::FxHashMap;
 
+    use super::CommitDetails;
     use super::CommitDiffAddon;
+    use super::CommitRange;
     use super::InitialFile;
     use super::file_load_order;
+    use super::join_renamed;
     use super::project_file_not_found_message;
     use super::shows_sidebar_beside_other_tab;
+    use super::tab_title;
+    use super::text_similarity;
 
     fn commit_file(path: &str) -> CommitFile {
         CommitFile {
@@ -1594,6 +1829,66 @@ mod tests {
         let path = RepoPath::new("src/lib.rs").unwrap();
         assert_eq!(InitialFile::Scroll(path.clone()).path(), &path);
         assert_eq!(InitialFile::Revision(path.clone()).path(), &path);
+        assert_eq!(InitialFile::FullDiff(path.clone()).path(), &path);
+        assert_eq!(InitialFile::FullDiff(path.clone()).full_file(), Some(&path));
+        assert_eq!(InitialFile::Scroll(path).full_file(), None);
+    }
+
+    #[test]
+    fn test_tab_title() {
+        let commit = CommitDetails {
+            sha: "2222222222222222222222222222222222222222".into(),
+            message: "sync_job: refactor, first row changes\n\nMore".into(),
+            ..CommitDetails::default()
+        };
+        let older: git::Oid = "1111111111111111111111111111111111111111".parse().unwrap();
+        let range = CommitRange { commits: vec![older; 3].into(), ..CommitRange::unloaded(older) };
+        let path = RepoPath::new("src/core/pin.rs").unwrap();
+
+        assert_eq!(tab_title(&commit, None, None), "2222222 — sync_job: refactor, …");
+        assert_eq!(tab_title(&commit, Some(&range), None), "1111111..2222222 — 3 commits");
+        assert_eq!(tab_title(&commit, None, Some(&path)), "pin.rs — 2222222");
+        assert_eq!(tab_title(&commit, Some(&range), Some(&path)), "pin.rs — 1111111..2222222");
+        let compared = CommitRange { is_compare: true, ..range };
+        assert_eq!(tab_title(&commit, Some(&compared), None), "1111111 ↔ 2222222");
+    }
+
+    #[test]
+    fn test_text_similarity() {
+        assert_eq!(text_similarity("a\nb\n", "a\nb\n"), 1.);
+        assert_eq!(text_similarity("a\nb\n", "b\nc\n"), 0.5);
+        // A line counts as often as both have it.
+        assert_eq!(text_similarity("a\na\na\na\n", "a\nb\nc\nd\n"), 0.25);
+        assert_eq!(text_similarity("", ""), 0.);
+    }
+
+    #[test]
+    fn test_join_renamed() {
+        let file = |path: &str, old: Option<&str>, new: Option<&str>| CommitFile {
+            path: RepoPath::new(path).unwrap(),
+            old_text: old.map(str::to_string),
+            new_text: new.map(str::to_string),
+            is_binary: false,
+        };
+        let files = [
+            file("old.rs", Some("a\nb\nc\n"), None),
+            file("gone.rs", Some("x\ny\nz\n"), None),
+            file("new.rs", None, Some("a\nb\nd\n")),
+            file("added.rs", None, Some("1\n2\n3\n")),
+            file("changed.rs", Some("a\nb\nc\n"), Some("a\nb\n")),
+        ];
+        let joined = |path: &str| join_renamed(&files, &RepoPath::new(path).unwrap());
+        // The same pair from either half.
+        for path in ["old.rs", "new.rs"] {
+            let (old_path, file) = joined(path).unwrap();
+            assert_eq!(old_path.as_unix_str(), "old.rs");
+            assert_eq!(file.path.as_unix_str(), "new.rs");
+            assert_eq!(file.old_text.as_deref(), Some("a\nb\nc\n"));
+            assert_eq!(file.new_text.as_deref(), Some("a\nb\nd\n"));
+        }
+        for path in ["gone.rs", "added.rs", "changed.rs", "missing.rs"] {
+            assert!(joined(path).is_none(), "{path}");
+        }
     }
 
     #[test]

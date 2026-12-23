@@ -106,6 +106,10 @@ pub struct ProjectDiff {
 }
 
 impl ProjectDiff {
+    pub(crate) const fn diff_multibuffer(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace) {
         workspace.register_action(Self::deploy);
         workspace.register_action(|workspace, _: &git_actions::ViewUncommittedChanges, window, cx| {

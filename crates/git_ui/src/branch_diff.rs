@@ -59,6 +59,7 @@ use workspace::notifications::NotifyTaskExt;
 use workspace::searchable::SearchableItemHandle;
 
 use crate::branch_picker;
+use crate::diff_comparison::short_revision;
 use crate::diff_multibuffer::DiffMultibuffer;
 use crate::project_diff::CompareWithBranch;
 use crate::project_diff::DeployBranchDiff;
@@ -90,6 +91,10 @@ impl Addon for BranchDiffAddon {
 }
 
 impl BranchDiff {
+    pub(crate) const fn diff_multibuffer(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace) {
         workspace.register_action(|workspace, _: &DeployBranchDiff, window, cx| {
             Self::deploy_branch_diff(workspace, window, cx)
@@ -320,7 +325,7 @@ impl Item for BranchDiff {
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         match self.diff_base(cx) {
-            DiffBase::Merge { base_ref } => format!("Changes since {}", base_ref).into(),
+            DiffBase::Merge { base_ref } => format!("Changes since {}", short_revision(base_ref)).into(),
             DiffBase::Head | DiffBase::Index | DiffBase::Staged => "Changes".into(),
         }
     }

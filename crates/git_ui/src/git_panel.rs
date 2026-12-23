@@ -23,6 +23,7 @@ use editor::Editor;
 use editor::EditorElement;
 use editor::EditorMode;
 use editor::EditorStyle;
+use editor::FullFileDiffOpener;
 use editor::MultiBuffer;
 use editor::MultiBufferOffset;
 use editor::RewrapOptions;
@@ -2119,7 +2120,7 @@ impl GitPanel {
         entries.into_iter().filter(|entry| Self::is_staged_tracked(entry)).cloned().collect()
     }
 
-    fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection_target_kind() == Some(SelectionTargetKind::Directory)
             && let Some(GitListEntry::Directory(dir_entry)) =
                 self.selected_entry.and_then(|i| self.entries.get(i)).cloned()
@@ -2127,6 +2128,10 @@ impl GitPanel {
             self.toggle_directory(&dir_entry.key, window, cx);
             return;
         }
+        self.open_full_file_diffs(window, cx);
+    }
+
+    fn open_diff(&mut self, _: &menu::SecondaryConfirm, window: &mut Window, cx: &mut Context<Self>) {
         (|| {
             let selected_index = self.selected_entry?;
             let entry = self.entries.get(selected_index)?.status_entry()?;
@@ -2163,12 +2168,12 @@ impl GitPanel {
         })();
     }
 
-    fn open_solo_diff(&mut self, _: &menu::SecondaryConfirm, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_full_file_diffs(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
         for entry in self.effective_status_entries() {
-            SoloDiffView::open_or_focus(entry, repository.clone(), self.workspace.clone(), window, cx)
+            SoloDiffView::open_or_focus(entry.repo_path, repository.clone(), self.workspace.clone(), window, cx)
                 .detach_and_notify_err(self.workspace.clone(), window, cx);
         }
     }
@@ -2252,11 +2257,11 @@ impl GitPanel {
         ));
     }
 
-    fn open_selected_entry_on_click(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if secondary {
-            self.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+    fn open_selected_entry_on_click(&mut self, is_double_click: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if is_double_click {
+            self.open_full_file_diffs(window, cx);
         } else {
-            self.open_diff(&menu::Confirm, window, cx);
+            self.open_diff(&menu::SecondaryConfirm, window, cx);
             self.focus_handle.focus(window, cx);
         }
     }
@@ -5795,7 +5800,7 @@ impl GitPanel {
         let plural = file_count > 1;
         let copy_path_title = if plural { "Copy Paths" } else { "Copy Path" };
         let copy_relative_path_title = if plural { "Copy Relative Paths" } else { "Copy Relative Path" };
-        let open_file_diff_title = if plural { "Open File Diffs" } else { "Open File Diff" };
+        let open_file_diff_title = if plural { "Open Full File Diffs" } else { "Open Full File Diff" };
         let view_file_title = if plural { "View Files" } else { "View File" };
         let open_diff_title = if plural { "Open Diffs" } else { "Open Diff" };
         let view_file_history_title = if plural { "View File Histories" } else { "View File History" };
@@ -5828,8 +5833,8 @@ impl GitPanel {
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
                         .separator()
-                        .action(open_diff_title, menu::Confirm.boxed_clone())
-                        .action(open_file_diff_title, menu::SecondaryConfirm.boxed_clone())
+                        .action(open_diff_title, menu::SecondaryConfirm.boxed_clone())
+                        .action(open_file_diff_title, menu::Confirm.boxed_clone())
                         .action(view_file_title, ViewFile.boxed_clone())
                 })
                 .when(is_file_or_bulk && has_tracked, |context_menu| {
@@ -7154,8 +7159,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::previous_entry))
             .on_action(cx.listener(Self::last_entry))
             .on_action(cx.listener(Self::close_panel))
+            .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::open_diff))
-            .on_action(cx.listener(Self::open_solo_diff))
             .on_action(cx.listener(Self::view_file))
             .on_action(cx.listener(Self::view_file_history))
             .on_action(cx.listener(Self::copy_path))
@@ -7240,6 +7245,19 @@ impl editor::Addon for GitPanelAddon {
         let git_panel = self.workspace.upgrade()?.read(cx).panel::<GitPanel>(cx)?;
 
         git_panel.read(cx).render_buffer_header_controls(&git_panel, file, window, cx)
+    }
+
+    fn full_file_diff_opener(&self, buffer: &language::BufferSnapshot, cx: &App) -> Option<FullFileDiffOpener> {
+        let file = buffer.file()?;
+        let repository =
+            self.workspace.upgrade()?.read(cx).panel::<GitPanel>(cx)?.read(cx).active_repository.clone()?;
+        let project_path = (file.worktree_id(cx), file.path().clone()).into();
+        let repo_path = repository.read(cx).project_path_to_repo_path(&project_path, cx)?;
+        let workspace = self.workspace.clone();
+        Some(Rc::new(move |window, cx| {
+            SoloDiffView::open_or_focus(repo_path.clone(), repository.clone(), workspace.clone(), window, cx)
+                .detach_and_notify_err(workspace.clone(), window, cx);
+        }))
     }
 }
 

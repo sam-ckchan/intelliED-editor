@@ -129,6 +129,10 @@ pub struct StagedDiff {
 }
 
 impl StagedDiff {
+    pub(crate) const fn diff_multibuffer(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub fn deploy_at(
         workspace: &mut Workspace,
         entry: Option<GitStatusEntry>,

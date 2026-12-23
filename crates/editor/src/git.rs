@@ -372,6 +372,22 @@ impl Editor {
         }
     }
 
+    /// Puts the cursor on the first change, and the start of the change in view.
+    pub fn go_to_first_hunk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let Some(row) = snapshot.diff_hunks().next().map(|hunk| row_showing_hunk(&hunk.row_range)) else {
+            return;
+        };
+        let position = Point::new(row, 0);
+        // Nothing is above the first row but, beside a split diff, lines deleted there.
+        let effects =
+            if row == 0 { SelectionEffects::no_scroll() } else { SelectionEffects::scroll(Autoscroll::center()) };
+        self.change_selections(effects, window, cx, |s| s.select_ranges([position..position]));
+        if row == 0 {
+            self.set_scroll_position(gpui::Point::default(), window, cx);
+        }
+    }
+
     pub fn set_expand_all_diff_hunks(&mut self, cx: &mut App) {
         self.buffer.update(cx, |buffer, cx| {
             buffer.set_all_diff_hunks_expanded(cx);
@@ -1220,6 +1236,12 @@ impl Editor {
     }
 }
 
+/// Lines deleted on the other side of a split diff show above the row after them, out of view when that one is
+/// scrolled to. So for a hunk without rows of its own it is the row before.
+fn row_showing_hunk(rows: &Range<MultiBufferRow>) -> u32 {
+    if rows.is_empty() { rows.start.0.saturating_sub(1) } else { rows.start.0 }
+}
+
 /// IntelliJ's names. What is shown can always be closed.
 const fn annotations_menu_item(shown: bool, can_annotate: bool) -> (&'static str, bool) {
     if shown { ("Close Annotations", true) } else { ("Annotate with Git Blame", can_annotate) }
@@ -1228,6 +1250,14 @@ const fn annotations_menu_item(shown: bool, can_annotate: bool) -> (&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_row_showing_hunk() {
+        let row = |start, end| row_showing_hunk(&(MultiBufferRow(start)..MultiBufferRow(end)));
+        assert_eq!(row(4, 6), 4);
+        assert_eq!(row(4, 4), 3);
+        assert_eq!(row(0, 0), 0);
+    }
 
     #[test]
     fn test_annotations_menu_item() {

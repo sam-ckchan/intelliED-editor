@@ -8,7 +8,6 @@ use anyhow::Result;
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::DiffStyleControls;
 use editor::DiffViewStyle;
-use editor::Direction;
 use editor::Editor;
 use editor::EditorEvent;
 use editor::GlobalDiffViewStyle;
@@ -84,7 +83,7 @@ use workspace::item::SaveOptions;
 use workspace::notifications::NotifyTaskExt;
 use workspace::searchable::SearchableItemHandle;
 
-use crate::git_panel::GitStatusEntry;
+use crate::diff_comparison::WORKING_TREE;
 use crate::git_status_icon;
 
 pub struct SoloDiffView {
@@ -101,7 +100,7 @@ pub struct SoloDiffView {
 
 impl SoloDiffView {
     pub fn open_or_focus(
-        entry: GitStatusEntry,
+        repo_path: RepoPath,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
@@ -114,7 +113,7 @@ impl SoloDiffView {
         let existing = workspace_entity
             .read(cx)
             .items_of_type::<SoloDiffView>(cx)
-            .find(|item| item.read(cx).matches(&repository, &entry.repo_path, cx));
+            .find(|item| item.read(cx).matches(&repository, &repo_path, cx));
         if let Some(existing) = existing {
             workspace_entity.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
@@ -123,24 +122,25 @@ impl SoloDiffView {
             return Task::ready(Ok(existing));
         }
 
-        let Some(project_path) = repository.read(cx).repo_path_to_project_path(&entry.repo_path, cx) else {
-            return Task::ready(Err(anyhow::anyhow!("could not resolve repository path {:?}", entry.repo_path)));
+        let Some(project_path) = repository.read(cx).repo_path_to_project_path(&repo_path, cx) else {
+            return Task::ready(Err(anyhow::anyhow!("could not resolve repository path {repo_path:?}")));
         };
 
         let project = workspace_entity.read(cx).project().clone();
-        let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
             let buffer = project.update(cx, |project, cx| project.open_buffer(project_path.clone(), cx)).await?;
             let diff = project.update(cx, |project, cx| project.open_uncommitted_diff(buffer.clone(), cx)).await?;
 
-            workspace_entity.update_in(cx, |workspace, window, cx| {
+            let view = workspace_entity.update_in(cx, |workspace, window, cx| {
                 let workspace_handle = cx.entity();
                 let view =
                     cx.new(|cx| Self::new(project, repository, repo_path, buffer, diff, workspace_handle, window, cx));
 
                 workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
                 view
-            })
+            })?;
+            view.update_in(cx, |view, window, cx| view.show_first_change(window, cx))?;
+            Ok(view)
         })
     }
 
@@ -166,18 +166,7 @@ impl SoloDiffView {
                 window,
                 cx,
             );
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_allow_git_diff_scrollbar_markers(true, cx);
-                let snapshot = editor.snapshot(window, cx);
-                editor.go_to_hunk_before_or_after_position(
-                    &snapshot,
-                    language::Point::new(0, 0),
-                    Direction::Next,
-                    true,
-                    window,
-                    cx,
-                );
-            });
+            editor.rhs_editor().update(cx, |editor, cx| editor.set_allow_git_diff_scrollbar_markers(true, cx));
             editor
         });
 
@@ -206,6 +195,17 @@ impl SoloDiffView {
             showing_full_file: true,
             _settings_subscription: settings_subscription,
         }
+    }
+
+    /// Split first rather than with the first layout, which would move the rows it goes to. The split reads the
+    /// workspace, so not from within its update.
+    fn show_first_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            if editor.diff_view_style() == DiffViewStyle::Split {
+                editor.split(window, cx);
+            }
+            editor.rhs_editor().update(cx, |editor, cx| editor.go_to_first_hunk(window, cx));
+        });
     }
 
     fn build_multibuffer(
@@ -272,6 +272,10 @@ impl SoloDiffView {
 
         self.showing_full_file = showing_full_file;
         cx.notify();
+    }
+
+    pub(crate) const fn repository(&self) -> &Entity<Repository> {
+        &self.repository
     }
 
     fn matches(&self, repository: &Entity<Repository>, repo_path: &RepoPath, cx: &App) -> bool {
@@ -379,13 +383,8 @@ impl Item for SoloDiffView {
         Some(Icon::new(IconName::Diff).color(Color::Muted))
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.buffer
-            .read(cx)
-            .file()
-            .and_then(|file| Some(file.full_path(cx).file_name()?.to_string_lossy().to_string()))
-            .unwrap_or_else(|| self.repo_path.as_ref().display().to_string())
-            .into()
+    fn tab_content_text(&self, _detail: usize, _: &App) -> SharedString {
+        format!("{} — {WORKING_TREE}", self.repo_path.file_name().unwrap_or_default()).into()
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {

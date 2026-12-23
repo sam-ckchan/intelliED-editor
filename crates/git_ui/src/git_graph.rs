@@ -1590,7 +1590,7 @@ impl GitGraph {
             .with_min_widths(min_widths)
         });
         let column_visibility = TableRow::from_element(false, column_count);
-        let commit_details = cx.new(|_| CommitDetailsPanel::new(Some(languages)));
+        let commit_details = cx.new(|cx| CommitDetailsPanel::new(Some(languages), cx));
         cx.subscribe_in(&commit_details, window, Self::handle_commit_details_event).detach();
         // A range's commits arrive with its diff: highlight them once they do.
         cx.observe(&commit_details, |this, _, cx| {
@@ -1948,6 +1948,24 @@ impl GitGraph {
                     cx,
                 );
             }
+            CommitDetailsEvent::OpenFullFile(repo_path) => {
+                let (Some(sha), Some(repository)) = (self.commit_details.read(cx).sha(), self.get_repository(cx))
+                else {
+                    return;
+                };
+                if self.open_range_view(Some(InitialFile::FullDiff(repo_path.clone())), window, cx) {
+                    return;
+                }
+                CommitView::open_full_file(
+                    sha.to_string(),
+                    repository.downgrade(),
+                    self.workspace.clone(),
+                    repo_path.clone(),
+                    self.commit_details.read(cx).diff(),
+                    window,
+                    cx,
+                );
+            }
             CommitDetailsEvent::OpenRevision(repo_path) => {
                 let (Some(sha), Some(repository)) = (self.commit_details.read(cx).sha(), self.get_repository(cx))
                 else {
@@ -2144,8 +2162,14 @@ impl GitGraph {
     }
 
     fn focus_next_tab_stop(&mut self, _: &FocusNextTabStop, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
-        self.activate_search_editor_if_focused(window, cx);
+        let table_focus_handle = &self.table_interaction_state.read(cx).focus_handle;
+        if self.focus_handle.is_focused(window) || table_focus_handle.is_focused(window) {
+            // From the log to the changed files beside it.
+            self.commit_details.update(cx, |details, cx| details.focus_files(window, cx));
+        } else {
+            window.focus_next(cx);
+            self.activate_search_editor_if_focused(window, cx);
+        }
         cx.stop_propagation();
         cx.notify();
     }

@@ -16,6 +16,7 @@ use git::Oid;
 use git::repository::Branch;
 use git::repository::CommitDetails;
 use git::repository::RebaseAction;
+use git::repository::RepoPath;
 use git::repository::Upstream;
 use git::repository::UpstreamTracking;
 use git::repository::UpstreamTrackingStatus;
@@ -83,7 +84,6 @@ use workspace::notifications::NotifyTaskExt;
 
 use crate::commit_view::CommitView;
 use crate::git_panel::GitPanel;
-use crate::git_panel::GitStatusEntry;
 use crate::git_panel::RemoteOperationKind;
 use crate::solo_diff_view::SoloDiffView;
 use crate::text_diff_view::TextDiffView;
@@ -100,6 +100,7 @@ pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_view;
 pub(crate) mod conflicts_modal;
+pub mod diff_comparison;
 mod diff_multibuffer;
 mod file_grouping;
 pub mod git_graph;
@@ -339,10 +340,10 @@ pub fn init(cx: &mut App) {
             open_modified_files(workspace, window, cx);
         });
         workspace.register_action_renderer(|div, workspace, _window, cx| {
-            div.when_some(file_diff_entry(workspace, cx), |div, (entry, repository)| {
+            div.when_some(changed_active_file(workspace, cx), |div, (repo_path, repository)| {
                 let workspace = workspace.weak_handle();
                 div.on_action(move |_: &git::OpenFileDiff, window, cx| {
-                    open_file_diff(entry.clone(), repository.clone(), workspace.clone(), window, cx);
+                    open_file_diff(repo_path.clone(), repository.clone(), workspace.clone(), window, cx);
                 })
             })
         });
@@ -366,33 +367,25 @@ pub fn init(cx: &mut App) {
 }
 
 fn open_file_diff(
-    entry: GitStatusEntry,
+    repo_path: RepoPath,
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
     window: &Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        SoloDiffView::open_or_focus(repo_path, repository, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
 
-fn file_diff_entry(workspace: &Workspace, cx: &App) -> Option<(GitStatusEntry, Entity<Repository>)> {
+fn changed_active_file(workspace: &Workspace, cx: &App) -> Option<(RepoPath, Entity<Repository>)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
 
     workspace.project().read(cx).repositories(cx).values().find_map(|repository| {
         let repo_path = repository.read(cx).project_path_to_repo_path(&project_path, cx)?;
-        let status_entry = repository.read(cx).status_for_path(&repo_path)?;
-        Some((
-            GitStatusEntry {
-                repo_path,
-                status: status_entry.status,
-                staging: status_entry.status.staging(),
-                diff_stat: status_entry.diff_stat,
-            },
-            repository.clone(),
-        ))
+        repository.read(cx).status_for_path(&repo_path)?;
+        Some((repo_path, repository.clone()))
     })
 }
 

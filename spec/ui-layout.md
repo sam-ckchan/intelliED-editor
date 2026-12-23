@@ -380,7 +380,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   change updates its tab, so the button appears once a new file's language is
   detected. Following previews (`markdown::OpenFollowingPreview`,
   `svg::OpenFollowingPreview`) stay type-specific.
-  Zoom stays rightmost. Multibuffers have no collapse/expand all files button:
+  Zoom stays rightmost. Multibuffers other than diffs have no collapse/expand all files button:
   that is `editor::ToggleFoldAll` (cmd-shift-enter in search bars) or View >
   Fold All / Unfold All, so a multibuffer with nothing else to show (e.g. find
   references) gets no toolbar row. While a buffer or project search input has

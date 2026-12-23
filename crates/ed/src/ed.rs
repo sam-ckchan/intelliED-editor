@@ -26,6 +26,7 @@ use editor::Editor;
 use editor::MultiBuffer;
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
+use git_ui::diff_comparison::DiffComparisonToolbar;
 use git_ui::git_panel::GitPanel;
 use git_ui::project_diff::ProjectDiffToolbar;
 use git_ui::solo_diff_view::SoloDiffGitToolbar;
@@ -457,6 +458,8 @@ fn initialize_pane(workspace: &Workspace, pane: &Entity<Pane>, window: &mut Wind
             toolbar.add_item(file_diff_style_toolbar, window, cx);
             let buffer_search_bar = cx.new(|cx| search::BufferSearchBar::new(window, cx));
             toolbar.add_item(buffer_search_bar, window, cx);
+            let diff_comparison_toolbar = cx.new(|_| DiffComparisonToolbar::default());
+            toolbar.add_item(diff_comparison_toolbar, window, cx);
             let project_search_bar = cx.new(|_| ProjectSearchBar::new());
             toolbar.add_item(project_search_bar, window, cx);
             let lsp_log_item = cx.new(|_| LspLogToolbarItemView::new());

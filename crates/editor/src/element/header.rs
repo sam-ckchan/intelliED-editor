@@ -272,6 +272,9 @@ pub(crate) fn render_buffer_header(
     let show_open_file_button = can_open_excerpts && relative_path.is_some() && header_hovered;
     let open_file_label = editor_read.addons.values().find_map(|addon| addon.open_file_label()).unwrap_or("Open File");
 
+    let full_file_diff_opener = editor_read.addons.values().find_map(|addon| addon.full_file_diff_opener(buffer, cx));
+    let header_diff_opener = full_file_diff_opener.clone().filter(|_| header_hovered);
+
     let header = div()
         .id(("buffer-header", buffer_id.as_u64()))
         .on_hover(move |hovered, _window, cx| {
@@ -450,6 +453,15 @@ pub(crate) fn render_buffer_header(
                                         removed as usize,
                                     )))
                                 })
+                                .when_some(header_diff_opener, |this, open_diff| {
+                                    this.child(
+                                        Button::new("full-file-diff-button", "Full File Diff")
+                                            .style(ButtonStyle::OutlinedCustom(cx.theme().colors().border.opacity(0.6)))
+                                            .layer(ui::ElevationIndex::ElevatedSurface)
+                                            .tooltip(Tooltip::text("Compare the complete file"))
+                                            .on_click(move |_, window, cx| open_diff(window, cx)),
+                                    )
+                                })
                                 .when(show_open_file_button, |this| {
                                     this.child(
                                         Button::new("open-file-button", open_file_label)
@@ -503,6 +515,7 @@ pub(crate) fn render_buffer_header(
             let editor = editor.clone();
             let file = file.clone();
             let buffer_snapshot = buffer_snapshot.clone();
+            let full_file_diff_opener = full_file_diff_opener.clone();
             ContextMenu::build(window, cx, move |mut menu, window, cx| {
                 let shows_project_file_actions =
                     editor.read(cx).addons.values().all(|addon| addon.shows_project_file_actions());
@@ -579,6 +592,12 @@ pub(crate) fn render_buffer_header(
                                 }),
                             )
                         });
+                }
+
+                if let Some(open_diff) = full_file_diff_opener {
+                    menu = menu
+                        .entry("Open Full File Diff", None, move |window, cx| open_diff(window, cx))
+                        .when(has_file_entries, |menu| menu.separator());
                 }
 
                 menu = editor.update(cx, |editor, cx| {

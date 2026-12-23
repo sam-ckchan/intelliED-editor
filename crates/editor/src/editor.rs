@@ -1000,6 +1000,8 @@ fn minimap_shown(cx: &App) -> bool {
     cx.try_global::<GlobalMinimapShown>().is_none_or(|shown| shown.0)
 }
 
+pub type FullFileDiffOpener = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
 pub trait Addon: 'static {
     fn render_buffer_header_controls(
@@ -1029,6 +1031,11 @@ pub trait Addon: 'static {
     /// Replaces "Open File" on buffer headers, e.g. when the excerpt opens
     /// something other than the project file.
     fn open_file_label(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Opens a diff of the whole file the excerpt is from, offered on its buffer header.
+    fn full_file_diff_opener(&self, _: &language::BufferSnapshot, _: &App) -> Option<FullFileDiffOpener> {
         None
     }
 
