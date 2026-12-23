@@ -439,13 +439,12 @@ the selected commit, so the shortcuts also work in the log:
 - Reset Current Branch to Here… (asks Soft / Mixed / Hard / Keep), Revert
   Commit (`--no-edit`, `-m 1` for merges), Undo Commit (HEAD only:
   `reset --soft HEAD~1`, the changes come back staged).
-- Edit Commit Message… (`f2`; prefilled, `cmd-enter` or OK confirms) and
-  Drop Commit (asks first). HEAD is amended (`commit --amend --only`, so
-  staged changes stay out); older commits go through a non-interactive
-  `rebase -i --autostash` whose todo's first line becomes `reword` / `drop`
-  (`GIT_SEQUENCE_EDITOR` / `GIT_EDITOR`). Refused for merge commits, commits
-  not on the current branch, or with merges after them (a plain rebase would
-  flatten those); asks first when the commit is already on a remote branch.
+- Drop Commit (asks first), through a non-interactive `rebase -i --autostash`
+  whose todo's first line becomes `drop` (`GIT_SEQUENCE_EDITOR`). Refused for
+  merge commits, commits not on the current branch, or with merges after them
+  (a plain rebase would flatten those); asks first when the commit is already
+  on a remote branch. IntelliJ's Edit Commit Message is left out: amending is
+  in the Commit window.
 - New Branch… (`cmd-alt-n`: created at the commit and checked out), New
   Tag….
 - Every branch pointing at the commit (local or remote; not tags,

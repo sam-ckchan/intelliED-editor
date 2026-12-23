@@ -161,7 +161,6 @@ pub use crate::commit_context_menu::CopyCommitSha;
 pub use crate::commit_context_menu::CopyCommitTag;
 use crate::commit_context_menu::CreatePatch;
 use crate::commit_context_menu::DropCommit;
-use crate::commit_context_menu::EditCommitMessage;
 use crate::commit_context_menu::GoToChildCommit;
 use crate::commit_context_menu::GoToParentCommit;
 use crate::commit_context_menu::NewBranch;
@@ -3733,9 +3732,6 @@ impl Render for GitGraph {
                         commit_actions::undo_commit(repository, workspace, window, cx);
                     }
                 })
-            }))
-            .on_action(cx.listener(|this, _: &EditCommitMessage, window, cx| {
-                this.with_selected_commit(window, cx, commit_actions::edit_message)
             }))
             .on_action(cx.listener(|this, _: &DropCommit, window, cx| {
                 this.with_selected_commit(window, cx, commit_actions::drop_commit)

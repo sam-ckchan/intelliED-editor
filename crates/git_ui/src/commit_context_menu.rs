@@ -42,8 +42,6 @@ actions!(
         RevertCommit,
         /// Undoes the last commit, keeping its changes staged.
         UndoCommit,
-        /// Edits the selected commit's message.
-        EditCommitMessage,
         /// Removes the selected commit from the current branch.
         DropCommit,
         /// Creates a branch at the selected commit and checks it out.
@@ -118,7 +116,6 @@ pub(crate) fn commit_context_menu(
                 UndoCommit.boxed_clone(),
             )
             .separator()
-            .action_disabled_when(busy, "Edit Commit Message…", EditCommitMessage.boxed_clone())
             .action_disabled_when(busy, "Drop Commit", DropCommit.boxed_clone())
             .separator()
             .map(|mut menu| {

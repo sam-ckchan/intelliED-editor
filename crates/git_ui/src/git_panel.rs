@@ -6507,7 +6507,7 @@ impl GitPanel {
                     let on_confirm = move |text: String, window: &mut Window, cx: &mut App| {
                         panel.update(cx, |panel, cx| on_confirm(panel, text, window, cx)).ok();
                     };
-                    text_prompt::prompt_for_text(workspace, title, initial_text, false, on_confirm, window, cx);
+                    text_prompt::prompt_for_text(workspace, title, initial_text, on_confirm, window, cx);
                 })
                 .ok();
         });

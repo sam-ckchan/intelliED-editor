@@ -1,9 +1,7 @@
 //! What IntelliJ's Git log context menu does to a commit: cherry-pick,
-//! revert, reset, reword, drop, branch, ... Each runs git once through the
+//! revert, reset, drop, branch, ... Each runs git once through the
 //! repository's job queue (so it never races other git work) and reports
 //! failures with git's own output.
-
-use std::path::PathBuf;
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -18,7 +16,6 @@ use gpui::WeakEntity;
 use gpui::Window;
 use project::git_store::Repository;
 use ui::prelude::*;
-use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::branch_diff::BranchDiff;
@@ -91,9 +88,9 @@ fn revert_args(target: &CommitTarget) -> Vec<String> {
 }
 
 /// A non-interactive `git rebase -i` that turns the first todo line (the
-/// commit itself, when it has no merges after it) from `pick` into `command`.
+/// commit itself, when it has no merges after it) from `pick` into `drop`.
 /// Uncommitted changes are stashed around it.
-fn rewrite_args(target: &CommitTarget, command: &str) -> (Vec<String>, Vec<(String, String)>) {
+fn drop_args(target: &CommitTarget) -> (Vec<String>, Vec<(String, String)>) {
     let sha = target.sha.to_string();
     let base = if target.parent_count == 0 { "--root".to_string() } else { format!("{sha}^") };
     let rebase = args(&[
@@ -108,13 +105,8 @@ fn rewrite_args(target: &CommitTarget, command: &str) -> (Vec<String>, Vec<(Stri
         &base,
     ]);
     let short = &sha[..7];
-    let editor = format!("sed -i.intellied -e '1s/^pick \\({short}[0-9a-f]*\\) /{command} \\1 /'");
+    let editor = format!("sed -i.intellied -e '1s/^pick \\({short}[0-9a-f]*\\) /drop \\1 /'");
     (rebase, vec![("GIT_SEQUENCE_EDITOR".to_string(), editor)])
-}
-
-/// Where a reworded message waits for git to pick it up.
-fn message_file(repo: &Repository) -> PathBuf {
-    repo.repository_dir_abs_path.join("intellied").join("COMMIT_MESSAGE")
 }
 
 /// Runs git in `repo` and returns its stdout.
@@ -310,7 +302,6 @@ pub(crate) fn new_branch_from(
         workspace,
         format!("New Branch from {start_label}"),
         String::new(),
-        false,
         move |name, window, cx| {
             if !name.is_empty() {
                 run("create branch", args(&["checkout", "-b", &name, &start]), repo, workspace_handle, window, cx);
@@ -504,7 +495,6 @@ pub(crate) fn rename_branch(
         workspace,
         format!("Rename Branch '{old_name}'"),
         old_name.clone(),
-        false,
         move |new_name, window, cx| {
             if !new_name.is_empty() && new_name != old_name {
                 run("rename branch", args(&["branch", "-m", &old_name, &new_name]), repo, workspace_handle, window, cx);
@@ -661,7 +651,7 @@ pub(crate) fn drop_commit(
                 if !confirm_rewrite_pushed(&pushed_to, cx).await {
                     return Ok(());
                 }
-                let (args, env) = rewrite_args(&target, "drop");
+                let (args, env) = drop_args(&target);
                 run_git(&repo, "drop commit", args, env, cx).await.map(|_| ())
             }
             .await;
@@ -669,97 +659,6 @@ pub(crate) fn drop_commit(
                 && let Some(workspace) = workspace.upgrade()
             {
                 cx.update(|_, cx| show_error_toast(workspace, "drop commit", error, cx)).ok();
-            }
-        })
-        .detach();
-}
-
-/// Edit Commit Message: asks for the new message (prefilled), then amends the last
-/// commit or rewords an older one.
-pub(crate) fn edit_message(
-    target: &CommitTarget,
-    repo: Entity<Repository>,
-    workspace: WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let target = target.clone();
-    let details = repo.read(cx).show_commit(target.sha.to_string(), cx);
-    window
-        .spawn(cx, async move |cx| {
-            let result = async {
-                let details = details.await?;
-                let pushed_to = check_rewrite(&target, &repo, cx).await?;
-                if !confirm_rewrite_pushed(&pushed_to, cx).await {
-                    return Ok(());
-                }
-                let workspace_entity = workspace.upgrade().context("workspace closed")?;
-                let (repo, target, workspace) = (repo.clone(), target.clone(), workspace.clone());
-                cx.update(|window, cx| {
-                    workspace_entity.update(cx, |workspace_ref, cx| {
-                        text_prompt::prompt_for_text(
-                            workspace_ref,
-                            format!("Edit Commit Message: {}", target.sha.display_short()),
-                            details.message.trim_end().to_string(),
-                            true,
-                            move |message, window, cx| reword(target, message, repo, workspace, window, cx),
-                            window,
-                            cx,
-                        );
-                    });
-                })?;
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(error) = result
-                && let Some(workspace) = workspace.upgrade()
-            {
-                cx.update(|_, cx| show_error_toast(workspace, "edit commit message", error, cx)).ok();
-            }
-        })
-        .detach();
-}
-
-fn reword(
-    target: CommitTarget,
-    message: String,
-    repo: Entity<Repository>,
-    workspace: WeakEntity<Workspace>,
-    window: &Window,
-    cx: &App,
-) {
-    if message.is_empty() {
-        return;
-    }
-    let file = message_file(repo.read(cx));
-    window
-        .spawn(cx, async move |cx| {
-            let result = async {
-                let path = file.clone();
-                cx.background_spawn(async move {
-                    if let Some(dir) = path.parent() {
-                        std::fs::create_dir_all(dir)?;
-                    }
-                    std::fs::write(&path, message)
-                })
-                .await?;
-                let file_arg = file.to_string_lossy().into_owned();
-                let (args, env) = if target.is_head {
-                    (args(&["commit", "--amend", "--only", "--allow-empty", "--file", &file_arg]), Vec::new())
-                } else {
-                    let (args, mut env) = rewrite_args(&target, "reword");
-                    env.push(("GIT_EDITOR".to_string(), format!("cp '{file_arg}'")));
-                    (args, env)
-                };
-                let result = run_git(&repo, "edit commit message", args, env, cx).await;
-                std::fs::remove_file(&file).log_err();
-                result.map(|_| ())
-            }
-            .await;
-            if let Err(error) = result
-                && let Some(workspace) = workspace.upgrade()
-            {
-                cx.update(|_, cx| show_error_toast(workspace, "edit commit message", error, cx)).ok();
             }
         })
         .detach();
@@ -788,13 +687,13 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_args() {
-        let (args, env) = rewrite_args(&target(1), "drop");
+    fn test_drop_args() {
+        let (args, env) = drop_args(&target(1));
         assert_eq!(args.last().unwrap(), &format!("{SHA}^"));
         assert!(args.contains(&"--autostash".to_string()));
         assert_eq!(env[0].0, "GIT_SEQUENCE_EDITOR");
         assert_eq!(env[0].1, "sed -i.intellied -e '1s/^pick \\(0123456[0-9a-f]*\\) /drop \\1 /'");
-        let (args, _) = rewrite_args(&target(0), "reword");
+        let (args, _) = drop_args(&target(0));
         assert_eq!(args.last().unwrap(), "--root");
     }
 
@@ -825,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_drops_and_rewords_an_older_commit() {
+    fn test_drop_removes_an_older_commit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &args(&["init", "-q"]), &[]);
@@ -837,20 +736,11 @@ mod tests {
         // Uncommitted changes survive the rebase (autostash).
         std::fs::write(root.join("c"), "dirty").unwrap();
 
-        let message = root.join(".git/msg");
-        std::fs::write(&message, "second, reworded\n\nbody").unwrap();
-        let (rebase, mut env) = rewrite_args(&second, "reword");
-        env.push(("GIT_EDITOR".to_string(), format!("cp '{}'", message.display())));
-        git(root, &rebase, &env);
-        assert_eq!(subjects(root), "third,second, reworded,base");
-        assert_eq!(std::fs::read_to_string(root.join("c")).unwrap(), "dirty");
-
-        let reworded = git(root, &args(&["rev-parse", "HEAD~1"]), &[]);
-        let target = CommitTarget { sha: Oid::from_str(reworded.trim()).unwrap(), parent_count: 1, is_head: false };
-        let (rebase, env) = rewrite_args(&target, "drop");
+        let (rebase, env) = drop_args(&second);
         git(root, &rebase, &env);
         assert_eq!(subjects(root), "third,base");
         assert!(!root.join("b").exists());
+        assert_eq!(std::fs::read_to_string(root.join("c")).unwrap(), "dirty");
     }
 
     fn branch_ref(name: &str, remote: Option<(&str, &str)>) -> BranchRef {
