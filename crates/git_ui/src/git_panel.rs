@@ -209,6 +209,7 @@ use crate::commit_view::CommitView;
 use crate::conflicts_modal::show_conflicts;
 use crate::conflicts_modal::show_remaining;
 use crate::git_graph;
+use crate::git_graph::open_update_graph;
 use crate::git_panel_view_options::GitPanelGroupBy;
 use crate::git_panel_view_options::GitPanelSortBy;
 use crate::git_panel_view_options::GitPanelViewOptions;
@@ -233,6 +234,7 @@ const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 const DEFAULT_WIDTH: Pixels = px(360.0);
 /// Initial branch for `git init` when git has no `init.defaultBranch`.
 const FALLBACK_BRANCH_NAME: &str = "main";
+const NOTHING_NEW_TOAST_DURATION: Duration = Duration::from_secs(5);
 // TODO: We should revise this part. It seems the indentation width is not aligned with the one in project panel
 pub(crate) const TREE_INDENT: f32 = 16.0;
 // Horizontal offset that aligns the tree indent guides with the row icon column.
@@ -3565,6 +3567,12 @@ impl GitPanel {
 
             let branch_name = branch.upstream.is_none().then(|| branch.name().to_owned().into());
 
+            let upstream = remote_output::upstream_name(&branch, &remote);
+            let before = repo
+                .read_with(cx, |repo, cx| repo.branch_before_pull(branch.name().to_owned(), upstream.clone(), cx))
+                .await
+                .log_err();
+
             let pull = repo.update(cx, |repo, cx| repo.pull(branch_name, remote.name.clone(), cx));
 
             let remote_message = pull.await?;
@@ -3572,8 +3580,28 @@ impl GitPanel {
             // Conflicts stop the rebase, or are left by the autostash of a pull that succeeded.
             let workspace = this.read_with(cx, |this, _| this.workspace.clone())?;
             let in_conflict = show_conflicts(&repo, &workspace, cx).await;
+            let mut nothing_new = false;
+            if let Some(before) = before.filter(|_| remote_message.is_ok() || in_conflict) {
+                let commits = repo.read_with(cx, |repo, cx| repo.commits_between(before.head, upstream.clone(), cx));
+                if let Some(commits) = commits.await.log_err() {
+                    nothing_new = commits.is_empty();
+                    if let Some(newer) = commits.first() {
+                        let commits = LogSource::Range { older: before.head, newer: *newer };
+                        let title = remote_output::update_title(&upstream, before.updated_at);
+                        let repo_id = repo.read_with(cx, |repo, _| repo.id);
+                        workspace
+                            .update_in(cx, |workspace, window, cx| {
+                                open_update_graph(workspace, repo_id, commits, title.into(), window, cx);
+                            })
+                            .ok();
+                    }
+                }
+            }
             let action = RemoteAction::Pull(remote);
             this.update(cx, |this, cx| match remote_message {
+                Ok(output) if nothing_new && !remote_output::autostash_conflicted(&output) => {
+                    this.show_nothing_new_toast(&upstream, cx)
+                }
                 Ok(remote_message) => this.show_remote_output(action, remote_message, cx),
                 Err(e) => {
                     log::error!("Error while pulling {:?}", e);
@@ -4536,6 +4564,20 @@ impl GitPanel {
             return;
         };
         show_error_toast(workspace, action, e, cx)
+    }
+
+    fn show_nothing_new_toast(&self, upstream: &str, cx: &mut App) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let toast = StatusToast::new(format!("Nothing new from {upstream}"), cx, |toast, _| {
+                toast
+                    .icon(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Muted))
+                    .duration(NOTHING_NEW_TOAST_DURATION)
+            });
+            workspace.toggle_status_toast(toast, cx);
+        });
     }
 
     fn show_remote_output(&self, action: RemoteAction, info: RemoteCommandOutput, cx: &mut Context<Self>) {

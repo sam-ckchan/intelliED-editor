@@ -111,6 +111,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Shows the Git tool window and leaves the focus where it is.
+    pub fn show_git_tool_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_tool_window_open = true;
+        self.close_bottom_dock_for_git(window, cx);
+        cx.notify();
+    }
+
     /// Hides the Git tool window; focus returns to the editors if it was inside.
     pub fn hide_git_tool_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_tool_window_open = false;

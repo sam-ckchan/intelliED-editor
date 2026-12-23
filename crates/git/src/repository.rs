@@ -691,6 +691,43 @@ fn parse_rev_list(output: &str) -> Vec<Oid> {
     output.lines().filter_map(|line| line.trim().parse().ok()).collect()
 }
 
+/// A branch before a pull, to tell afterwards what the pull brought in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BranchBeforePull {
+    pub head: Oid,
+    /// Unix time the branch last took in its upstream, or was created here.
+    pub updated_at: Option<i64>,
+}
+
+/// The time of the newest pull or merge of `upstream` in a branch's reflog, newest entry first,
+/// or else of its oldest entry. Lines are `branch@{<unix time>}`, NUL, subject.
+fn parse_last_update(reflog: &str, upstream: &str) -> Option<i64> {
+    let merge = format!("merge {upstream}:");
+    let entries = || {
+        reflog.lines().filter_map(|line| {
+            let (selector, subject) = line.split_once('\0')?;
+            let time = selector.rsplit_once("@{")?.1.strip_suffix('}')?;
+            Some((time.parse::<i64>().ok()?, subject))
+        })
+    };
+    let is_update = |subject: &str| subject.starts_with("pull") || subject.starts_with(&merge);
+    entries().find(|(_, subject)| is_update(subject)).or_else(|| entries().next_back()).map(|(time, _)| time)
+}
+
+async fn load_branch_before_pull(git: &GitBinary, branch: &str, upstream: &str) -> Result<BranchBeforePull> {
+    let branch = format!("refs/heads/{branch}");
+    let head = git.run(&["rev-parse", "--verify", &branch]).await?.parse()?;
+    // A repository can have reflogs turned off.
+    let reflog = git.run(&["reflog", "show", "--date=unix", "--format=%gd%x00%gs", &branch, "--"]).await;
+    Ok(BranchBeforePull { head, updated_at: reflog.ok().and_then(|reflog| parse_last_update(&reflog, upstream)) })
+}
+
+/// The commits `newer` has and `older` doesn't, `newer` itself first.
+async fn load_commits_between(git: &GitBinary, older: Oid, newer: &str) -> Result<Vec<Oid>> {
+    let range = format!("{older}..{newer}");
+    Ok(parse_rev_list(&git.run(&["rev-list", &range, "--"]).await?))
+}
+
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     match async_macos::fs::read_to_string(shallow_file_path).await {
         Ok(contents) => Ok(Some(contents)),
@@ -801,6 +838,11 @@ pub enum LogSource {
     All,
     Branch(SharedString),
     Sha(Oid),
+    /// The commits `newer` has and `older` doesn't.
+    Range {
+        older: Oid,
+        newer: Oid,
+    },
     Path(RepoPath),
 }
 
@@ -816,6 +858,7 @@ impl LogSource {
             ],
             LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
+            LogSource::Range { older, newer } => vec![Cow::Owned(format!("{older}..{newer}"))],
             LogSource::Path(path) => {
                 vec![Cow::Borrowed("--follow"), Cow::Borrowed("--"), Cow::Borrowed(path.as_unix_str())]
             }
@@ -972,6 +1015,12 @@ pub trait GitRepository: Send + Sync {
 
     /// The branch `commit` is closest to, as `branch~N` (`git name-rev`); `None` when on no branch.
     fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>>;
+
+    /// `branch` as it is before a pull from `upstream` (`origin/main`).
+    fn branch_before_pull(&self, branch: String, upstream: String) -> BoxFuture<'_, Result<BranchBeforePull>>;
+
+    /// The commits `newer` has and `older` doesn't, `newer` itself first.
+    fn commits_between(&self, older: Oid, newer: String) -> BoxFuture<'_, Result<Vec<Oid>>>;
 
     /// The changes from before `older` up to `newer`, or between the two when
     /// `older` is not an ancestor of `newer`.
@@ -1361,6 +1410,16 @@ impl GitRepository for RealGitRepository {
     fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>> {
         let git = self.git_binary();
         self.executor.spawn(async move { load_nearest_branch(&git, &commit).await }).boxed()
+    }
+
+    fn branch_before_pull(&self, branch: String, upstream: String) -> BoxFuture<'_, Result<BranchBeforePull>> {
+        let git = self.git_binary();
+        self.executor.spawn(async move { load_branch_before_pull(&git, &branch, &upstream).await }).boxed()
+    }
+
+    fn commits_between(&self, older: Oid, newer: String) -> BoxFuture<'_, Result<Vec<Oid>>> {
+        let git = self.git_binary();
+        self.executor.spawn(async move { load_commits_between(&git, older, &newer).await }).boxed()
     }
 
     fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>> {
@@ -3510,6 +3569,40 @@ mod tests {
         repo.git(&["switch", "-q", "--detach"]);
         repo.commit("detached", "d.txt", "5\n");
         assert_eq!(nearest("HEAD").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_last_update_finds_the_newest_pull() {
+        let reflog = "main@{50}\0commit: x\nmain@{40}\0pull --rebase --autostash origin: Fast-forward\n\
+                      main@{30}\0merge origin/main: Fast-forward\nmain@{10}\0clone: from u\n";
+        assert_eq!(super::parse_last_update(reflog, "origin/main"), Some(40));
+        let merged = "main@{30}\0merge topic: Fast-forward\nmain@{20}\0merge origin/main: Fast-forward\n";
+        assert_eq!(super::parse_last_update(merged, "origin/main"), Some(20));
+        // Never updated: since it was created.
+        assert_eq!(super::parse_last_update("main@{50}\0commit: x\nmain@{10}\0clone: from u\n", "o/m"), Some(10));
+        assert_eq!(super::parse_last_update("", "origin/main"), None);
+    }
+
+    #[test]
+    fn branch_before_pull_and_the_commits_it_brings() {
+        let repo = TestRepo::new();
+        let before = block_on(super::load_branch_before_pull(&repo.binary(), "other", "main")).unwrap();
+        assert_eq!(before.head.to_string(), repo.git(&["rev-parse", "other"]));
+        assert!(before.updated_at.is_some());
+
+        let between = |newer: &str| block_on(super::load_commits_between(&repo.binary(), before.head, newer)).unwrap();
+        let expected: Vec<String> = repo.git(&["rev-list", "main", "^other"]).lines().map(String::from).collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(between("main").iter().map(ToString::to_string).collect::<Vec<_>>(), expected);
+        assert_eq!(between("other"), []);
+        block_on(super::load_branch_before_pull(&repo.binary(), "missing", "main")).unwrap_err();
+    }
+
+    #[test]
+    fn range_log_source_args() {
+        let oid = |byte| super::Oid::from_bytes(&[byte; 20]).unwrap();
+        let range = super::LogSource::Range { older: oid(1), newer: oid(2) };
+        assert_eq!(range.get_args(), [format!("{}..{}", oid(1), oid(2)), "--".to_string()]);
     }
 
     #[test]

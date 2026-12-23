@@ -1,7 +1,10 @@
+use git::repository::Branch;
 use git::repository::RebaseAction;
 use git::repository::Remote;
 use git::repository::RemoteCommandOutput;
 use ui::SharedString;
+
+use crate::git_graph::format_timestamp;
 
 #[derive(Clone)]
 pub enum RemoteAction {
@@ -32,12 +35,33 @@ pub struct SuccessMessage {
     pub style: SuccessStyle,
 }
 
+/// The upstream a pull updates from, as shown: `origin/main`.
+pub fn upstream_name(branch: &Branch, remote: &Remote) -> String {
+    match &branch.upstream {
+        Some(upstream) => upstream
+            .ref_name
+            .strip_prefix("refs/remotes/")
+            .or_else(|| upstream.ref_name.strip_prefix("refs/heads/"))
+            .unwrap_or(&upstream.ref_name)
+            .to_string(),
+        None => format!("{}/{}", remote.name, branch.name()),
+    }
+}
+
+/// The name of the tab with what a pull brought in.
+pub fn update_title(upstream: &str, updated_at: Option<i64>) -> String {
+    match updated_at {
+        Some(time) => format!("Updated from {upstream} since {}", format_timestamp(time)),
+        None => format!("Updated from {upstream}"),
+    }
+}
+
 const AUTOSTASH_CONFLICT: &str =
     "your uncommitted changes conflict with it. Resolve the conflicts, then drop the stash that still holds them";
 
 /// Git reapplied the autostash with conflicts and kept the stash entry. The wording differs
 /// between a rebase and a fast-forward.
-fn autostash_conflicted(output: &RemoteCommandOutput) -> bool {
+pub fn autostash_conflicted(output: &RemoteCommandOutput) -> bool {
     ["Your local changes are stashed", "Applying autostash resulted in conflicts"]
         .iter()
         .any(|message| output.stderr.contains(message))
@@ -122,13 +146,18 @@ pub fn format_output(action: &RemoteAction, output: RemoteCommandOutput) -> Succ
 
 #[cfg(test)]
 mod tests {
+    use git::repository::Branch;
     use git::repository::RebaseAction;
     use git::repository::Remote;
     use git::repository::RemoteCommandOutput;
+    use git::repository::Upstream;
+    use git::repository::UpstreamTracking;
 
     use super::RemoteAction;
     use super::SuccessStyle;
     use super::format_output;
+    use super::update_title;
+    use super::upstream_name;
 
     fn pull_message(stdout: &str, stderr: &str) -> (String, bool) {
         let action = RemoteAction::Pull(Remote { name: "origin".into() });
@@ -166,6 +195,28 @@ mod tests {
         );
         assert!(message.contains("drop the stash"));
         assert_eq!(pull_message("", "").0, "Successfully pulled from origin");
+    }
+
+    #[test]
+    fn test_upstream_name() {
+        let branch = |upstream: Option<&str>| Branch {
+            is_head: true,
+            ref_name: "refs/heads/feature/x".into(),
+            upstream: upstream
+                .map(|name| Upstream { ref_name: name.to_string().into(), tracking: UpstreamTracking::Gone }),
+            most_recent_commit: None,
+        };
+        let origin = Remote { name: "origin".into() };
+        assert_eq!(upstream_name(&branch(Some("refs/remotes/fork/main")), &origin), "fork/main");
+        assert_eq!(upstream_name(&branch(Some("refs/heads/main")), &origin), "main");
+        assert_eq!(upstream_name(&branch(None), &origin), "origin/feature/x");
+    }
+
+    #[test]
+    fn test_update_title() {
+        assert_eq!(update_title("origin/main", None), "Updated from origin/main");
+        let title = update_title("origin/main", Some(1_790_000_000));
+        assert!(title.starts_with("Updated from origin/main since ") && title.contains("2026"), "{title}");
     }
 
     #[test]

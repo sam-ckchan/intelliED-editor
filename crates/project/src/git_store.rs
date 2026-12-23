@@ -61,6 +61,7 @@ use git::Oid;
 use git::blame::Blame;
 use git::blame::CommittedBlame;
 use git::repository::Branch;
+use git::repository::BranchBeforePull;
 use git::repository::BranchesScanResult;
 use git::repository::CommitData;
 use git::repository::CommitDetails;
@@ -3660,6 +3661,24 @@ impl Repository {
         cx.background_spawn(async move {
             let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
             backend.nearest_branch(commit).await
+        })
+    }
+
+    /// See `GitRepository::branch_before_pull`.
+    pub fn branch_before_pull(&self, branch: String, upstream: String, cx: &App) -> Task<Result<BranchBeforePull>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            backend.branch_before_pull(branch, upstream).await
+        })
+    }
+
+    /// See `GitRepository::commits_between`.
+    pub fn commits_between(&self, older: Oid, newer: String, cx: &App) -> Task<Result<Vec<Oid>>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            backend.commits_between(older, newer).await
         })
     }
 

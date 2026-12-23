@@ -151,6 +151,7 @@ pub use status_bar::StatusItemView;
 pub use status_bar::status_item_color;
 use task::SpawnInTerminal;
 use theme::ActiveTheme;
+pub use toast_layer::DEFAULT_TOAST_DURATION;
 pub use toast_layer::ToastAction;
 pub use toast_layer::ToastLayer;
 pub use toast_layer::ToastView;

@@ -32,7 +32,7 @@ use ui::prelude::v_flex;
 
 use crate::Workspace;
 
-const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(10);
+pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(10);
 const MINIMUM_RESUME_DURATION: Duration = Duration::from_millis(800);
 
 pub fn init(cx: &App) {
@@ -67,6 +67,11 @@ pub trait ToastView: ManagedView {
 
     fn auto_dismiss(&self) -> bool {
         true
+    }
+
+    /// How long it stays when it is dismissed automatically.
+    fn duration(&self) -> Duration {
+        DEFAULT_TOAST_DURATION
     }
 }
 
@@ -147,6 +152,7 @@ impl ToastLayer {
     {
         let action = new_toast.read(cx).action();
         let auto_dismiss = new_toast.read(cx).auto_dismiss();
+        let duration = new_toast.read(cx).duration();
         let focus_handle = cx.focus_handle();
 
         self.active_toast = Some(ActiveToast {
@@ -160,7 +166,7 @@ impl ToastLayer {
         });
 
         if auto_dismiss {
-            self.start_dismiss_timer(DEFAULT_TOAST_DURATION, cx);
+            self.start_dismiss_timer(duration, cx);
         }
 
         cx.notify();

@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::time::Duration;
 
 use ed_actions::toast;
 use gpui::AppContext as _;
@@ -32,6 +33,7 @@ use ui::prelude::FluentBuilder;
 use ui::prelude::IconName;
 use ui::prelude::InteractiveElement;
 use ui::prelude::h_flex;
+use workspace::DEFAULT_TOAST_DURATION;
 use workspace::ToastAction;
 use workspace::ToastView;
 
@@ -41,6 +43,7 @@ pub struct StatusToast {
     action: Option<ToastAction>,
     show_dismiss: bool,
     auto_dismiss: bool,
+    duration: Duration,
     this_handle: WeakEntity<Self>,
     focus_handle: FocusHandle,
 }
@@ -61,6 +64,7 @@ impl StatusToast {
                     action: None,
                     show_dismiss: false,
                     auto_dismiss: true,
+                    duration: DEFAULT_TOAST_DURATION,
                     this_handle: cx.weak_entity(),
                     focus_handle,
                 },
@@ -76,6 +80,12 @@ impl StatusToast {
 
     pub const fn auto_dismiss(mut self, auto_dismiss: bool) -> Self {
         self.auto_dismiss = auto_dismiss;
+        self
+    }
+
+    /// How long the toast stays, unless hovered.
+    pub const fn duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
         self
     }
 
@@ -146,6 +156,10 @@ impl ToastView for StatusToast {
 
     fn auto_dismiss(&self) -> bool {
         self.auto_dismiss
+    }
+
+    fn duration(&self) -> Duration {
+        self.duration
     }
 }
 

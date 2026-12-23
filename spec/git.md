@@ -109,6 +109,17 @@ repository's `$PATH`; if none is found, the repository is not opened.
   - Trade-off: staged changes come back unstaged, and local merge commits are
     linearised.
 
+- After a pull that brought in commits, the Git tool window shows them in a new
+  tab, "Updated from origin/main since <time>": IntelliJ's Update Info, as a log
+  of just those commits (`LogSource::Range`, from the branch before the pull to
+  its upstream, so rebased local commits aren't in it). The time is when the
+  branch last took in its upstream, from its reflog, or when it was created
+  here. The tab opens without taking the focus from the editor, also when the
+  pull stopped on conflicts. The repository's log tab is opened next to it if
+  it wasn't.
+- A pull that brought in nothing shows "Nothing new from origin/main" for 5
+  seconds.
+
 ### Resolving conflicts
 
 - When a pull, a rebase (each time it stops), or a cherry-pick, revert, merge

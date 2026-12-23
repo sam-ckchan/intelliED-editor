@@ -1032,6 +1032,46 @@ pub fn open_or_reuse_graph(
     }
 }
 
+/// Adds a tab to the Git tool window with the commits a pull brought in, leaving the focus in
+/// the editor when it is there.
+pub(crate) fn open_update_graph(
+    workspace: &mut Workspace,
+    repo_id: RepositoryId,
+    commits: LogSource,
+    title: SharedString,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let handle = workspace.weak_handle();
+    let project = workspace.project().read(cx);
+    let (git_store, languages) = (project.git_store().clone(), project.languages().clone());
+    // The log stays one click away, also when it wasn't open yet.
+    let has_log = workspace.git_history_panes().into_iter().any(|pane| {
+        pane.read(cx).items_of_type::<GitGraph>().any(|graph| {
+            let graph = graph.read(cx);
+            graph.repo_id == repo_id && is_repository_graph(&graph.log_source)
+        })
+    });
+    let mut new_graph = |source: LogSource, cx: &mut Context<Workspace>| {
+        cx.new(|cx| {
+            GitGraph::new(repo_id, git_store.clone(), handle.clone(), languages.clone(), Some(source), window, cx)
+        })
+    };
+    let log = (!has_log).then(|| new_graph(LogSource::All, cx));
+    let graph = new_graph(commits, cx);
+    graph.update(cx, |graph, _| graph.title = Some(title));
+
+    let pane = workspace.git_history_pane().clone();
+    pane.update(cx, |pane, cx| {
+        let focus = pane.has_focus(window, cx);
+        if let Some(log) = log {
+            pane.add_item(Box::new(log), false, false, Some(0), window, cx);
+        }
+        pane.add_item(Box::new(graph), focus, focus, None, window, cx);
+    });
+    workspace.show_git_tool_window(window, cx);
+}
+
 /// The commits a graph of `log_source` loads: one branch's when the
 /// repository graph is filtered to it.
 fn graph_data_source(log_source: &LogSource, branch_filter: Option<&SharedString>) -> LogSource {
@@ -1171,7 +1211,7 @@ const fn is_repository_graph(log_source: &LogSource) -> bool {
 fn history_reveal_path(log_source: &LogSource) -> Option<RepoPath> {
     match log_source {
         LogSource::Path(path) => Some(path.clone()),
-        LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => None,
+        LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) | LogSource::Range { .. } => None,
     }
 }
 
@@ -1241,6 +1281,8 @@ impl RefMenuEntry {
 
 pub struct GitGraph {
     focus_handle: FocusHandle,
+    /// The tab's name when it isn't the repository or file.
+    title: Option<SharedString>,
     search_state: SearchState,
     graph_data: GraphData,
     git_store: Entity<GitStore>,
@@ -1558,6 +1600,7 @@ impl GitGraph {
 
         let mut this = GitGraph {
             focus_handle,
+            title: None,
             git_store,
             search_state: SearchState {
                 shown: false,
@@ -3793,10 +3836,15 @@ impl Item for GitGraph {
             _ => None,
         };
 
+        let title = self
+            .title
+            .clone()
+            .unwrap_or_else(|| if path_history_path.is_some() { "Path History".into() } else { "Git History".into() });
+
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             move |_, _| {
                 v_flex()
-                    .child(Label::new(if path_history_path.is_some() { "Path History" } else { "Git History" }))
+                    .child(Label::new(title.clone()))
                     .when_some(path_history_path.clone(), |this, path| {
                         this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
                     })
@@ -3809,6 +3857,9 @@ impl Item for GitGraph {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
         if let LogSource::Path(path) = &self.log_source {
             return path
                 .as_ref()
