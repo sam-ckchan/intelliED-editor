@@ -21,7 +21,6 @@ use gpui::DismissEvent;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::Focusable;
-use gpui::Hsla;
 use gpui::MouseButton;
 use gpui::MouseDownEvent;
 use gpui::Pixels;
@@ -88,13 +87,14 @@ use ui::prelude::v_flex;
 use util::ResultExt;
 
 use crate::git_graph;
-use crate::git_graph::GitGraph;
 use crate::git_graph::ToggleChangedFilesView;
 use crate::git_graph::format_timestamp;
 use crate::git_panel::INDENT_GUIDE_LEFT_OFFSET;
 use crate::git_panel::LIST_ITEM_HEIGHT;
 use crate::git_panel::TREE_INDENT;
 use crate::git_status_icon;
+use crate::ref_labels::RefContext;
+use crate::ref_labels::RefLabel;
 
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 /// Rows of a range's commit list before it scrolls.
@@ -113,11 +113,10 @@ pub enum CommitDetailsEvent {
     SelectCommit(Oid),
 }
 
-/// The branches and tags at one end of a range, in its graph lane's color.
+/// The branches and tags at one end of a range.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RangeEndRefs {
     pub(crate) names: Vec<SharedString>,
-    pub(crate) color: Hsla,
     /// For an end no ref points at: the branch it is closest to, as `branch~N`.
     pub(crate) nearest: Option<SharedString>,
 }
@@ -178,7 +177,6 @@ pub struct CommitDetailsPanel {
     /// Set when the panel shows the combined diff of a range ending at `sha`.
     range: Option<CommitRange>,
     ref_names: Vec<SharedString>,
-    ref_color: Hsla,
     files: Option<Vec<ChangedFileEntry>>,
     /// Kept so opening a file in the commit view skips reloading it from git.
     diff: Option<Arc<CommitDiff>>,
@@ -211,7 +209,6 @@ impl CommitDetailsPanel {
             sha: None,
             range: None,
             ref_names: Vec::new(),
-            ref_color: Hsla::default(),
             files: None,
             diff: None,
             diff_stats: (0, 0),
@@ -244,11 +241,9 @@ impl CommitDetailsPanel {
         repository: &Entity<Repository>,
         sha: Oid,
         ref_names: Vec<SharedString>,
-        ref_color: Hsla,
         cx: &mut Context<Self>,
     ) {
         self.ref_names = ref_names;
-        self.ref_color = ref_color;
         if self.sha == Some(sha) && self.range.is_none() && self.repository == repository.downgrade() {
             cx.notify();
             return;
@@ -502,10 +497,11 @@ impl CommitDetailsPanel {
         let date_string = commit_timestamp.map(format_timestamp).unwrap_or_default();
         let full_sha: SharedString = sha.to_string().into();
         let short_sha: SharedString = full_sha.chars().take(7).collect::<String>().into();
-        let head_branch_name: Option<SharedString> = self.repository.upgrade().and_then(|repository| {
-            repository.read(cx).branch.as_ref().map(|branch| SharedString::from(branch.name().to_string()))
-        });
-        let background = cx.theme().colors().editor_background;
+        let ref_labels = self
+            .repository
+            .upgrade()
+            .map(|repository| RefContext::new(repository.read(cx)).labels(&self.ref_names))
+            .unwrap_or_default();
 
         v_flex()
             .relative()
@@ -545,23 +541,21 @@ impl CommitDetailsPanel {
                         .child(Label::new(author_name))
                         .child(Label::new(date_string).color(Color::Muted).size(LabelSize::Small)),
                 )
-                .children((!self.ref_names.is_empty()).then(|| {
-                    h_flex().gap_1().flex_wrap().children(self.ref_names.iter().map(|name| {
-                        let is_head = GitGraph::is_head_ref(name, &head_branch_name);
-                        let name_for_menu = name.clone();
+                .children((!ref_labels.is_empty()).then(|| {
+                    h_flex().gap_1().flex_wrap().children(ref_labels.iter().map(|label| {
+                        let name = label.name().clone();
+                        let id = SharedString::from(format!("commit-details-ref-{name}"));
                         let this = cx.weak_entity();
-                        render_ref_chip(
-                            name.clone(),
-                            SharedString::from(format!("commit-details-ref-{name}")),
-                            self.ref_color,
-                            is_head,
-                            background,
+                        render_ref_label(
+                            label,
+                            id,
                             move |position, _window, cx| {
                                 this.update(cx, |_, cx| {
-                                    cx.emit(CommitDetailsEvent::DeployRefMenu { position, name: name_for_menu.clone() })
+                                    cx.emit(CommitDetailsEvent::DeployRefMenu { position, name: name.clone() })
                                 })
                                 .ok();
                             },
+                            cx,
                         )
                     }))
                 }))
@@ -595,10 +589,7 @@ impl CommitDetailsPanel {
 
     /// The number of commits, then both ends with their branches and tags, newer first as in the log.
     fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &App) -> impl IntoElement {
-        let head_branch_name: Option<SharedString> = self.repository.upgrade().and_then(|repository| {
-            repository.read(cx).branch.as_ref().map(|branch| SharedString::from(branch.name().to_string()))
-        });
-        let background = cx.theme().colors().editor_background;
+        let ref_context = self.repository.upgrade().map(|repository| RefContext::new(repository.read(cx)));
         let end = |title: &'static str, sha: Oid, refs: &RangeEndRefs| {
             h_flex()
                 .w_full()
@@ -606,18 +597,16 @@ impl CommitDetailsPanel {
                 .flex_wrap()
                 .child(div().w(gpui::rems(2.)).child(Label::new(title).size(LabelSize::Small).color(Color::Muted)))
                 .child(Label::new(sha.display_short()).size(LabelSize::Small))
-                .children(refs.names.iter().map(|name| {
-                    let is_head = GitGraph::is_head_ref(name, &head_branch_name);
-                    ref_chip(name.clone(), refs.color, is_head, background)
-                }))
+                .children(
+                    ref_context.iter().flat_map(|context| context.labels(&refs.names)).map(|label| label.render(cx)),
+                )
                 // No ref of its own: the closest branch, muted as it only locates the commit.
                 .children(refs.names.is_empty().then(|| refs.nearest.clone()).flatten().map(|nearest| {
                     Chip::new(nearest)
                         .label_size(LabelSize::Small)
                         .label_color(Color::Muted)
                         .truncate()
-                        .icon(IconName::GitBranch)
-                        .icon_color(Color::Muted)
+                        .icon(IconName::GitBranch, Color::Muted)
                 }))
         };
         v_flex()
@@ -940,41 +929,24 @@ fn render_copy_button(
         })
 }
 
-fn ref_chip(name: SharedString, accent_color: Hsla, is_head: bool, background: Hsla) -> Chip {
-    Chip::new(name).label_size(LabelSize::Small).truncate().map(|chip| {
-        if is_head {
-            chip.icon(IconName::Check)
-                .bg_color(background.blend(accent_color.opacity(0.25)))
-                .border_color(accent_color.opacity(0.5))
-        } else {
-            chip.icon(IconName::GitBranch)
-                .icon_color(Color::Custom(accent_color))
-                .bg_color(background.blend(accent_color.opacity(0.08)))
-                .border_color(accent_color.opacity(0.25))
-        }
-    })
-}
-
-pub(crate) fn render_ref_chip(
-    name: SharedString,
+/// A ref label with a tooltip of the refs it stands for and a right-click handler.
+pub(crate) fn render_ref_label(
+    label: &RefLabel,
     id: SharedString,
-    accent_color: Hsla,
-    is_head: bool,
-    background: Hsla,
     on_secondary_click: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    cx: &App,
 ) -> AnyElement {
-    let tooltip_text = name.clone();
-
+    let tooltip = label.tooltip();
     div()
         .id(id)
         .min_w_0()
         .overflow_hidden()
-        .child(ref_chip(name, accent_color, is_head, background))
+        .child(label.render(cx))
         .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             on_secondary_click(event.position, window, cx);
         })
-        .tooltip(move |_window, cx| Tooltip::simple(tooltip_text.clone(), cx))
+        .tooltip(move |_window, cx| Tooltip::simple(tooltip.clone(), cx))
         .into_any_element()
 }
 

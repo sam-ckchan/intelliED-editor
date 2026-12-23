@@ -178,12 +178,13 @@ use crate::commit_details_panel::CommitDetailsPanel;
 use crate::commit_details_panel::CommitRange;
 use crate::commit_details_panel::RangeEndRefs;
 use crate::commit_details_panel::changed_file_row;
-use crate::commit_details_panel::render_ref_chip;
+use crate::commit_details_panel::render_ref_label;
 use crate::commit_view::CommitView;
 use crate::commit_view::InitialFile;
 use crate::commit_view::open_file_in_project;
 use crate::create_tag_at_commit;
 use crate::git_panel::GitPanel;
+use crate::ref_labels::RefContext;
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
@@ -1021,17 +1022,6 @@ fn default_column_visibility(is_path_history: bool) -> Vec<bool> {
     hidden
 }
 
-/// The ref a commit row shows as its chip, and whether it is the checked-out
-/// branch: that branch if present, else the first ref.
-fn primary_ref_index(ref_names: &[SharedString], head_branch_name: Option<&SharedString>) -> Option<(usize, bool)> {
-    let head_branch_name = head_branch_name.cloned();
-    ref_names
-        .iter()
-        .position(|name| GitGraph::is_head_ref(name.as_ref(), &head_branch_name))
-        .map(|ix| (ix, true))
-        .or_else(|| (!ref_names.is_empty()).then_some((0, false)))
-}
-
 /// The branch filter after a click on `clicked` in the branches tree: that
 /// branch, or all branches when it was already the filter.
 fn toggled_branch_filter(current: Option<&SharedString>, clicked: &SharedString) -> Option<SharedString> {
@@ -1672,14 +1662,6 @@ impl GitGraph {
         git_store.repositories().get(&self.repo_id).cloned()
     }
 
-    /// Checks whether a ref name from git's `%D` decoration
-    ///  format refers to the currently checked-out branch.
-    pub(crate) fn is_head_ref(ref_name: &str, head_branch_name: &Option<SharedString>) -> bool {
-        head_branch_name
-            .as_ref()
-            .is_some_and(|head| ref_name == head.as_ref() || ref_name.strip_prefix("HEAD -> ") == Some(head.as_ref()))
-    }
-
     /// Extracts a ref name (branch, remote ref, or tag) from a decoration in
     /// git's `%D` format, returning `None` for a detached `HEAD`.
     fn ref_name_from_decoration(decoration: &str) -> Option<SharedString> {
@@ -1691,33 +1673,9 @@ impl GitGraph {
         Some(SharedString::from(name.to_string()))
     }
 
-    /// Renders a ref chip for the commit at `commit_idx`. Chips get a
-    /// right-click handler that opens a ref-specific context menu, so that
-    /// custom commands can be resolved against the clicked ref.
-    fn render_ref_chip(
-        &self,
-        name: SharedString,
-        accent_color: gpui::Hsla,
-        is_head: bool,
-        commit_idx: usize,
-        background: gpui::Hsla,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
-        let this = cx.weak_entity();
-        let menu_name = name.clone();
-        render_ref_chip(name, chip_id, accent_color, is_head, background, move |position, window, cx| {
-            this.update(cx, |this, cx| {
-                this.deploy_ref_context_menu(position, commit_idx, menu_name.clone(), window, cx);
-            })
-            .ok();
-        })
-    }
-
     fn render_ref_count_chip(
         &self,
         hidden_refs: Vec<SharedString>,
-        accent_color: gpui::Hsla,
         commit_idx: usize,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1729,12 +1687,7 @@ impl GitGraph {
             .id(chip_id)
             .flex_none()
             .cursor_pointer()
-            .child(
-                Chip::new(format!("+{}", hidden_refs.len()))
-                    .label_size(LabelSize::Small)
-                    .label_color(Color::Muted)
-                    .border_color(accent_color.opacity(0.25)),
-            )
+            .child(Chip::new(format!("+{}", hidden_refs.len())).label_size(LabelSize::Small).label_color(Color::Muted))
             .tooltip(move |_window, cx| Tooltip::simple(hidden_refs_text.clone(), cx))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1748,36 +1701,28 @@ impl GitGraph {
     }
 
     /// The commit's ref labels, at the end of its subject as in IntelliJ's log:
-    /// one chip (the checked-out branch if it is among them, else the first
-    /// ref) plus a "+N" counter for the rest, so the subject keeps its room.
-    fn render_ref_chips(
-        &self,
-        commit_idx: usize,
-        head_branch_name: Option<&SharedString>,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(commit) = self.graph_data.commits.get(commit_idx) else {
+    /// one label (the checked-out branch if it is among them) plus a "+N"
+    /// counter for the refs it doesn't stand for, so the subject keeps its room.
+    fn render_ref_labels(&self, commit_idx: usize, ref_context: &RefContext, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some((label, hidden_refs)) =
+            self.graph_data.commits.get(commit_idx).and_then(|commit| ref_context.row_label(&commit.data.ref_names))
+        else {
             return Vec::new();
         };
-        let Some((primary_ix, is_head)) = primary_ref_index(&commit.data.ref_names, head_branch_name) else {
-            return Vec::new();
+        let this = cx.weak_entity();
+        let name = label.name().clone();
+        let id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
+        let deploy_menu = move |position, window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.deploy_ref_context_menu(position, commit_idx, name.clone(), window, cx);
+            })
+            .ok();
         };
-        let accent_color = cx.theme().accents().color_for_index(commit.color_idx as u32);
-        let background = cx.theme().colors().editor_background;
-        let primary_name = commit.data.ref_names[primary_ix].clone();
-        let hidden_refs = commit
-            .data
-            .ref_names
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| *ix != primary_ix)
-            .map(|(_, name)| name.clone())
-            .collect::<Vec<_>>();
-        let mut chips = vec![self.render_ref_chip(primary_name, accent_color, is_head, commit_idx, background, cx)];
+        let mut labels = vec![render_ref_label(&label, id, deploy_menu, cx)];
         if !hidden_refs.is_empty() {
-            chips.push(self.render_ref_count_chip(hidden_refs, accent_color, commit_idx, cx));
+            labels.push(self.render_ref_count_chip(hidden_refs, commit_idx, cx));
         }
-        chips
+        labels
     }
 
     fn render_table_rows(
@@ -1787,9 +1732,7 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> Vec<Vec<AnyElement>> {
         let repository = self.get_repository(cx);
-        let head_branch_name: Option<SharedString> = repository
-            .as_ref()
-            .and_then(|repo| repo.read(cx).branch.as_ref().map(|branch| SharedString::from(branch.name().to_string())));
+        let ref_context = repository.as_ref().map(|repository| RefContext::new(repository.read(cx)));
 
         let row_height = Self::row_height(window, cx);
 
@@ -1862,7 +1805,9 @@ impl GitGraph {
                                 .gap_2()
                                 .overflow_hidden()
                                 .child(div().flex_1().min_w_0().overflow_hidden().child(subject_label))
-                                .children(self.render_ref_chips(idx, head_branch_name.as_ref(), cx)),
+                                .children(
+                                    ref_context.iter().flat_map(|context| self.render_ref_labels(idx, context, cx)),
+                                ),
                         )
                         .into_any_element(),
                     h_flex()
@@ -2191,20 +2136,10 @@ impl GitGraph {
         };
         let sha = commit.data.sha;
         let ref_names = commit.data.ref_names.clone();
-        let accent_colors = cx.theme().accents();
-        let lane_color = |commit: &CommitEntry| {
-            let first = accent_colors.0.first().copied().unwrap_or_default();
-            accent_colors.0.get(commit.color_idx).copied().unwrap_or(first)
-        };
-        let ref_color = lane_color(commit);
         let history_path = history_reveal_path(&self.log_source);
         let range = range_ends(self.range_anchor_idx, Some(idx)).and_then(|(newer, older)| {
             let (newer, older) = (self.graph_data.commits.get(newer)?, self.graph_data.commits.get(older)?);
-            let refs = |commit: &CommitEntry| RangeEndRefs {
-                names: commit.data.ref_names.clone(),
-                color: lane_color(commit),
-                nearest: None,
-            };
+            let refs = |commit: &CommitEntry| RangeEndRefs { names: commit.data.ref_names.clone(), nearest: None };
             let range = CommitRange {
                 older_refs: refs(older),
                 newer_refs: refs(newer),
@@ -2216,7 +2151,7 @@ impl GitGraph {
             if let Some((newer, range)) = range {
                 details.set_range(&repository, newer, range, cx);
             } else {
-                details.set_commit(&repository, sha, ref_names, ref_color, cx);
+                details.set_commit(&repository, sha, ref_names, cx);
                 details.load_diff(cx);
             }
             if let Some(path) = history_path {
@@ -3895,7 +3830,6 @@ mod tests {
 
     use git::repository::Branch;
 
-    use super::GitGraph;
     use super::LogSource;
     use super::Oid;
     use super::Range;
@@ -3947,15 +3881,6 @@ mod tests {
     fn test_default_column_visibility() {
         assert_eq!(super::default_column_visibility(false), [false, false, false, false, true]);
         assert_eq!(super::default_column_visibility(true), [false, false, false, true]);
-    }
-
-    #[test]
-    fn test_primary_ref_index() {
-        let refs: Vec<gpui::SharedString> = vec!["origin/main".into(), "HEAD -> main".into(), "tag: v1".into()];
-        assert_eq!(super::primary_ref_index(&refs, Some(&"main".into())), Some((1, true)));
-        assert_eq!(super::primary_ref_index(&refs, Some(&"other".into())), Some((0, false)));
-        assert_eq!(super::primary_ref_index(&refs, None), Some((0, false)));
-        assert_eq!(super::primary_ref_index(&[], Some(&"main".into())), None);
     }
 
     #[test]
@@ -4082,15 +4007,6 @@ mod tests {
         assert_eq!(case_insensitive_prefix_len("Fo", "foo"), None);
         assert_eq!(case_insensitive_prefix_len("Bar", "foo"), None);
         assert_eq!(case_insensitive_prefix_len("ÄBC", "äb"), Some(3));
-    }
-
-    #[test]
-    fn test_is_head_ref() {
-        let head = Some(SharedString::from("main"));
-        assert!(GitGraph::is_head_ref("main", &head));
-        assert!(GitGraph::is_head_ref("HEAD -> main", &head));
-        assert!(!GitGraph::is_head_ref("origin/main", &head));
-        assert!(!GitGraph::is_head_ref("main", &None));
     }
 
     #[test]

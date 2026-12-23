@@ -303,6 +303,15 @@ pub(crate) struct BranchRef {
     pub is_current: bool,
 }
 
+/// A remote branch's remote and its name there; `None` for a local branch. The longest matching remote
+/// wins, in case one remote's name prefixes another's.
+pub(crate) fn split_remote<'a>(name: &'a str, remote_names: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    remote_names
+        .iter()
+        .filter_map(|remote| Some((*remote, name.strip_prefix(remote)?.strip_prefix('/')?)))
+        .max_by_key(|(remote, _)| remote.len())
+}
+
 impl BranchRef {
     /// The branch menu's view of one of the repository's branches.
     pub fn from_branch(branch: &git::repository::Branch) -> Self {
@@ -327,12 +336,8 @@ impl BranchRef {
                 if name == "HEAD" || name.starts_with("tag: ") || name.ends_with("/HEAD") {
                     return None;
                 }
-                // The longest matching remote, in case one remote's name prefixes another's.
-                let remote = remote_names
-                    .iter()
-                    .filter_map(|remote| Some((*remote, name.strip_prefix(remote)?.strip_prefix('/')?)))
-                    .max_by_key(|(remote, _)| remote.len())
-                    .map(|(remote, branch)| (remote.to_string(), branch.to_string()));
+                let remote =
+                    split_remote(name, remote_names).map(|(remote, branch)| (remote.to_string(), branch.to_string()));
                 Some(BranchRef { name: name.to_string(), remote, is_current })
             })
             .collect()
@@ -840,6 +845,14 @@ mod tests {
                 branch_ref("feature/a", None),
             ]
         );
+    }
+
+    #[test]
+    fn test_split_remote() {
+        let remotes = ["my", "my/origin"];
+        assert_eq!(super::split_remote("my/origin/x/y", &remotes), Some(("my/origin", "x/y")));
+        assert_eq!(super::split_remote("my/x", &remotes), Some(("my", "x")));
+        assert_eq!(super::split_remote("mybranch", &remotes), None);
     }
 
     #[test]

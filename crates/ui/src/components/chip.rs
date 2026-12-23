@@ -28,8 +28,7 @@ pub struct Chip {
     label: SharedString,
     label_color: Color,
     label_size: LabelSize,
-    icon: Option<IconName>,
-    icon_color: Color,
+    icons: Vec<(IconName, Color)>,
     bg_color: Option<Hsla>,
     border_color: Option<Hsla>,
     height: Option<Pixels>,
@@ -45,8 +44,7 @@ impl Chip {
             label: label.into(),
             label_color: Color::Default,
             label_size: LabelSize::XSmall,
-            icon: None,
-            icon_color: Color::Default,
+            icons: Vec::new(),
             bg_color: None,
             border_color: None,
             height: None,
@@ -67,15 +65,9 @@ impl Chip {
         self
     }
 
-    /// Sets an icon to display before the label.
-    pub const fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
-        self
-    }
-
-    /// Sets the color of the icon.
-    pub const fn icon_color(mut self, color: Color) -> Self {
-        self.icon_color = color;
+    /// Adds an icon before the label, after those already added.
+    pub fn icon(mut self, icon: IconName, color: Color) -> Self {
+        self.icons.push((icon, color));
         self
     }
 
@@ -126,9 +118,7 @@ impl RenderOnce for Chip {
             .border_color(border_color)
             .bg(bg_color)
             .overflow_hidden()
-            .when_some(self.icon, |this, icon| {
-                this.child(Icon::new(icon).size(IconSize::XSmall).color(self.icon_color))
-            })
+            .children(self.icons.into_iter().map(|(icon, color)| Icon::new(icon).size(IconSize::XSmall).color(color)))
             .child(
                 Label::new(self.label.clone()).size(self.label_size).color(self.label_color).buffer_font().truncate(),
             )

@@ -291,6 +291,8 @@ pub struct ThemeColors {
     pub version_control_conflict: Hsla,
     /// Represents an ignored entry in version control systems.
     pub version_control_ignored: Hsla,
+    /// A remote branch's label in the commit log.
+    pub version_control_remote_branch: Hsla,
     /// Represents an added word in a word diff.
     pub version_control_word_added: Hsla,
     /// Represents a deleted word in a word diff.

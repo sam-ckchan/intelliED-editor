@@ -574,7 +574,7 @@ impl CommitView {
             match (commit.sha.parse::<Oid>(), range.clone()) {
                 (Ok(sha), Some(range)) => details.set_loaded_range(&repository, sha, range, commit_diff.clone(), cx),
                 (Ok(sha), None) => {
-                    details.set_commit(&repository, sha, Vec::new(), gpui::Hsla::default(), cx);
+                    details.set_commit(&repository, sha, Vec::new(), cx);
                     details.set_diff(commit_diff.clone(), cx);
                 }
                 (Err(_), _) => {}

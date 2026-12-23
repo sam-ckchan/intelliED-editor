@@ -111,6 +111,7 @@ pub(crate) mod merge_view;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
+mod ref_labels;
 pub(crate) mod remote_output;
 mod revision_semantics;
 mod shelf;
