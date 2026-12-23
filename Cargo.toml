@@ -80,6 +80,7 @@ text = { path = "crates/text" }
 theme = { path = "crates/theme" }
 time_format = { path = "crates/time_format" }
 title_bar = { path = "crates/title_bar" }
+todo_panel = { path = "crates/todo_panel" }
 trash = { path = "crates/trash" }
 ui = { path = "crates/ui" }
 ui_input = { path = "crates/ui_input" }

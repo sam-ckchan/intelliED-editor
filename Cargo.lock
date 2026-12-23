@@ -790,6 +790,7 @@ dependencies = [
  "theme",
  "time",
  "title_bar",
+ "todo_panel",
  "ui",
  "url",
  "urlencoding",
@@ -4149,6 +4150,28 @@ dependencies = [
  "recent_projects",
  "serde",
  "smallvec",
+ "theme",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
+name = "todo_panel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async_macos",
+ "editor",
+ "file_icons",
+ "futures",
+ "gpui",
+ "language",
+ "log",
+ "menu",
+ "paths",
+ "project",
+ "regex",
  "theme",
  "ui",
  "util",
