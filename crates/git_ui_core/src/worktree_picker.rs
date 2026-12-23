@@ -97,6 +97,7 @@ actions!(
 pub struct WorktreePicker {
     picker: Entity<Picker<WorktreePickerDelegate>>,
     focus_handle: FocusHandle,
+    embedded: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -109,7 +110,18 @@ impl WorktreePicker {
     ) -> Self {
         let focused_dock =
             workspace.upgrade().and_then(|workspace| workspace.read(cx).focused_dock_position(window, cx));
-        Self::new_inner(project, workspace, focused_dock, false, window, cx)
+        Self::new_inner(project, workspace, focused_dock, false, false, window, cx)
+    }
+
+    /// For a tab of another popup, which draws the frame and closes on a click outside.
+    pub fn new_embedded(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        show_footer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(project, workspace, None, show_footer, true, window, cx)
     }
 
     pub fn new_modal(
@@ -119,7 +131,7 @@ impl WorktreePicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(project, workspace, focused_dock, true, window, cx)
+        Self::new_inner(project, workspace, focused_dock, true, false, window, cx)
     }
 
     fn new_inner(
@@ -127,6 +139,7 @@ impl WorktreePicker {
         workspace: WeakEntity<Workspace>,
         focused_dock: Option<DockPosition>,
         show_footer: bool,
+        embedded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -243,7 +256,7 @@ impl WorktreePicker {
             cx.emit(DismissEvent);
         }));
 
-        Self { focus_handle: picker.focus_handle(cx), picker, _subscriptions: subscriptions }
+        Self { focus_handle: picker.focus_handle(cx), picker, embedded, _subscriptions: subscriptions }
     }
 
     fn handle_modifiers_changed(&mut self, ev: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -267,12 +280,13 @@ impl Render for WorktreePicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("WorktreePicker")
-            .elevation_3(cx)
             .child(self.picker.clone())
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| {
-                cx.emit(DismissEvent);
-            }))
+            .when(!self.embedded, |this| {
+                this.elevation_3(cx).on_mouse_down_out(cx.listener(|_, _, _, cx| {
+                    cx.emit(DismissEvent);
+                }))
+            })
             .on_action(cx.listener(|this, _: &DeleteWorktree, window, cx| {
                 this.picker.update(cx, |picker, cx| {
                     let ix = picker.delegate.selected_index;

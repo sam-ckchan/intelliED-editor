@@ -102,7 +102,8 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   project's window is recognisable.
   The worktree picker shows before the branch (`worktree / branch`) only in a
   linked worktree or while one is being created; in the main worktree it is
-  reached through `git::Worktree`. The branch has a plain branch icon. There
+  reached through the branch popup's Worktrees tab (beside Branches and
+  Stashes, in every worktree) or `git::Worktree`. The branch has a plain branch icon. There
   are no Go Back / Go Forward buttons (`cmd-[` / `cmd-]`). Toolbar and tab
   bar icon buttons are a 16px icon in a 28px square
   (`workspace::pane::top_row_icon_button`).

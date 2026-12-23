@@ -6,6 +6,7 @@ use ed_actions::git::Branch;
 use ed_actions::git::CheckoutBranch;
 use ed_actions::git::Switch;
 use ed_actions::git::ViewStash;
+use git_ui_core::worktree_picker::WorktreePicker;
 use gpui::App;
 use gpui::AppContext as _;
 use gpui::Context;
@@ -36,6 +37,7 @@ use ui::Tooltip;
 use ui::prelude::IntoElement;
 use ui::prelude::LabelSize;
 use ui::prelude::StyledExt;
+use ui::prelude::div;
 use ui::prelude::h_flex;
 use ui::prelude::v_flex;
 use workspace::ModalView;
@@ -55,12 +57,22 @@ use crate::stash_picker::ShowStashItem;
 use crate::stash_picker::StashList;
 use crate::stash_picker::{self};
 
-actions!(git_picker, [ActivateBranchesTab, ActivateStashTab,]);
+actions!(git_picker, [ActivateBranchesTab, ActivateStashTab, ActivateWorktreesTab]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitPickerTab {
     Branches,
     Stashes,
+    Worktrees,
+}
+
+impl GitPickerTab {
+    const ALL: [GitPickerTab; 3] = [GitPickerTab::Branches, GitPickerTab::Stashes, GitPickerTab::Worktrees];
+
+    /// The tab `offset` places after this one, wrapping around.
+    const fn cycle(self, offset: usize) -> Self {
+        Self::ALL[(self as usize + offset) % Self::ALL.len()]
+    }
 }
 
 impl Display for GitPickerTab {
@@ -68,6 +80,7 @@ impl Display for GitPickerTab {
         let label = match self {
             GitPickerTab::Branches => "Branches",
             GitPickerTab::Stashes => "Stashes",
+            GitPickerTab::Worktrees => "Worktrees",
         };
         write!(f, "{}", label)
     }
@@ -80,6 +93,7 @@ pub struct GitPicker {
     width: Rems,
     branch_list: Option<Entity<BranchList>>,
     stash_list: Option<Entity<StashList>>,
+    worktree_picker: Option<Entity<WorktreePicker>>,
     _subscriptions: Vec<Subscription>,
     popover_style: bool,
 }
@@ -112,6 +126,7 @@ impl GitPicker {
             width,
             branch_list: None,
             stash_list: None,
+            worktree_picker: None,
             _subscriptions: Vec::new(),
             popover_style,
         };
@@ -127,6 +142,9 @@ impl GitPicker {
             }
             GitPickerTab::Stashes => {
                 self.ensure_stash_list(window, cx);
+            }
+            GitPickerTab::Worktrees => {
+                self.ensure_worktree_picker(window, cx);
             }
         }
     }
@@ -183,21 +201,31 @@ impl GitPicker {
         self.stash_list.clone().unwrap()
     }
 
-    fn activate_next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = match self.tab {
-            GitPickerTab::Branches => GitPickerTab::Stashes,
-            GitPickerTab::Stashes => GitPickerTab::Branches,
-        };
-        self.ensure_active_picker(window, cx);
-        self.focus_active_picker(window, cx);
-        cx.notify();
+    fn ensure_worktree_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<WorktreePicker>> {
+        if self.worktree_picker.is_none() {
+            let project = self.workspace.upgrade()?.read(cx).project().clone();
+            let show_footer = !self.popover_style;
+            let worktree_picker =
+                cx.new(|cx| WorktreePicker::new_embedded(project, self.workspace.clone(), show_footer, window, cx));
+
+            let subscription = cx.subscribe(&worktree_picker, |this, _, _: &DismissEvent, cx| {
+                if this.tab == GitPickerTab::Worktrees {
+                    cx.emit(DismissEvent);
+                }
+            });
+
+            self._subscriptions.push(subscription);
+            self.worktree_picker = Some(worktree_picker);
+        }
+        self.worktree_picker.clone()
     }
 
-    fn activate_previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = match self.tab {
-            GitPickerTab::Branches => GitPickerTab::Stashes,
-            GitPickerTab::Stashes => GitPickerTab::Branches,
-        };
+    fn activate_tab(&mut self, tab: GitPickerTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
         self.ensure_active_picker(window, cx);
         self.focus_active_picker(window, cx);
         cx.notify();
@@ -215,13 +243,19 @@ impl GitPicker {
                     stash_list.focus_handle(cx).focus(window, cx);
                 }
             }
+            GitPickerTab::Worktrees => {
+                if let Some(worktree_picker) = &self.worktree_picker {
+                    worktree_picker.focus_handle(cx).focus(window, cx);
+                }
+            }
         }
     }
 
     fn render_tab_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
         let branches_focus_handle = focus_handle.clone();
-        let stash_focus_handle = focus_handle;
+        let stash_focus_handle = focus_handle.clone();
+        let worktrees_focus_handle = focus_handle;
 
         h_flex().p_2().pb_0p5().w_full().child(
             ToggleButtonGroup::single_row(
@@ -229,37 +263,36 @@ impl GitPicker {
                 [
                     ToggleButtonSimple::new(
                         GitPickerTab::Branches.to_string(),
-                        cx.listener(|this, _, window, cx| {
-                            this.tab = GitPickerTab::Branches;
-                            this.ensure_active_picker(window, cx);
-                            this.focus_active_picker(window, cx);
-                            cx.notify();
-                        }),
+                        cx.listener(|this, _, window, cx| this.activate_tab(GitPickerTab::Branches, window, cx)),
                     )
                     .tooltip(move |_, cx| {
                         Tooltip::for_action_in("Toggle Branch Picker", &ActivateBranchesTab, &branches_focus_handle, cx)
                     }),
                     ToggleButtonSimple::new(
                         GitPickerTab::Stashes.to_string(),
-                        cx.listener(|this, _, window, cx| {
-                            this.tab = GitPickerTab::Stashes;
-                            this.ensure_active_picker(window, cx);
-                            this.focus_active_picker(window, cx);
-                            cx.notify();
-                        }),
+                        cx.listener(|this, _, window, cx| this.activate_tab(GitPickerTab::Stashes, window, cx)),
                     )
                     .tooltip(move |_, cx| {
                         Tooltip::for_action_in("Toggle Stash Picker", &ActivateStashTab, &stash_focus_handle, cx)
+                    }),
+                    ToggleButtonSimple::new(
+                        GitPickerTab::Worktrees.to_string(),
+                        cx.listener(|this, _, window, cx| this.activate_tab(GitPickerTab::Worktrees, window, cx)),
+                    )
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action_in(
+                            "Toggle Worktree Picker",
+                            &ActivateWorktreesTab,
+                            &worktrees_focus_handle,
+                            cx,
+                        )
                     }),
                 ],
             )
             .label_size(LabelSize::Default)
             .style(ToggleButtonGroupStyle::Outlined)
             .auto_width()
-            .selected_index(match self.tab {
-                GitPickerTab::Branches => 0,
-                GitPickerTab::Stashes => 1,
-            }),
+            .selected_index(self.tab as usize),
         )
     }
 
@@ -273,6 +306,7 @@ impl GitPicker {
                 let stash_list = self.ensure_stash_list(window, cx);
                 stash_list.into_any_element()
             }
+            GitPickerTab::Worktrees => div().children(self.ensure_worktree_picker(window, cx)).into_any_element(),
         }
     }
 
@@ -292,6 +326,8 @@ impl GitPicker {
                     });
                 }
             }
+            // It listens itself.
+            GitPickerTab::Worktrees => {}
         }
     }
 
@@ -377,6 +413,11 @@ impl Focusable for GitPicker {
                     return stash_list.focus_handle(cx);
                 }
             }
+            GitPickerTab::Worktrees => {
+                if let Some(worktree_picker) = &self.worktree_picker {
+                    return worktree_picker.focus_handle(cx);
+                }
+            }
         }
         cx.focus_handle()
     }
@@ -408,6 +449,8 @@ impl Render for GitPicker {
                 match self.tab {
                     GitPickerTab::Branches => key_context.add("GitBranchSelector"),
                     GitPickerTab::Stashes => key_context.add("StashList"),
+                    // It adds its own.
+                    GitPickerTab::Worktrees => {}
                 }
                 key_context
             })
@@ -418,22 +461,19 @@ impl Render for GitPicker {
                 cx.emit(DismissEvent);
             }))
             .on_action(cx.listener(|this, _: &pane::ActivateNextItem, window, cx| {
-                this.activate_next_tab(window, cx);
+                this.activate_tab(this.tab.cycle(1), window, cx);
             }))
             .on_action(cx.listener(|this, _: &pane::ActivatePreviousItem, window, cx| {
-                this.activate_previous_tab(window, cx);
+                this.activate_tab(this.tab.cycle(GitPickerTab::ALL.len() - 1), window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateBranchesTab, window, cx| {
-                this.tab = GitPickerTab::Branches;
-                this.ensure_active_picker(window, cx);
-                this.focus_active_picker(window, cx);
-                cx.notify();
+                this.activate_tab(GitPickerTab::Branches, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateStashTab, window, cx| {
-                this.tab = GitPickerTab::Stashes;
-                this.ensure_active_picker(window, cx);
-                this.focus_active_picker(window, cx);
-                cx.notify();
+                this.activate_tab(GitPickerTab::Stashes, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ActivateWorktreesTab, window, cx| {
+                this.activate_tab(GitPickerTab::Worktrees, window, cx);
             }))
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .when(self.tab == GitPickerTab::Branches, |el| {
@@ -488,4 +528,17 @@ pub fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &ViewStash, window, cx| {
         open_with_tab(workspace, GitPickerTab::Stashes, window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitPickerTab;
+
+    #[test]
+    fn test_tabs_cycle() {
+        assert_eq!(GitPickerTab::ALL.map(|tab| tab as usize), [0, 1, 2]);
+        assert_eq!(GitPickerTab::Branches.cycle(1), GitPickerTab::Stashes);
+        assert_eq!(GitPickerTab::Worktrees.cycle(1), GitPickerTab::Branches);
+        assert_eq!(GitPickerTab::Branches.cycle(2), GitPickerTab::Worktrees);
+    }
 }
