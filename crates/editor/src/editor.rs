@@ -706,6 +706,7 @@ impl Navigated {
 
 pub fn init(cx: &mut App) {
     cx.set_global(GlobalBlameRenderer(Arc::new(())));
+    cx.set_global(GlobalMinimapShown(!minimap_off_file().exists()));
 
     workspace::register_project_item::<Editor>(cx);
 
@@ -964,20 +965,27 @@ impl MinimapVisibility {
         }
     }
 
-    const fn disabled(&self) -> bool {
-        matches!(*self, MinimapVisibility::Disabled)
-    }
-
     const fn visible(&self) -> bool {
         matches!(*self, MinimapVisibility::Enabled { visible: true })
     }
+}
 
-    const fn toggle_visibility(&self) -> MinimapVisibility {
-        match *self {
-            MinimapVisibility::Enabled { visible } => MinimapVisibility::Enabled { visible: !visible },
-            MinimapVisibility::Disabled => MinimapVisibility::Disabled,
-        }
-    }
+/// Whether editors show the minimap, in every window; kept across restarts.
+struct GlobalMinimapShown(bool);
+
+impl gpui::Global for GlobalMinimapShown {}
+
+/// Exists while the minimap is turned off.
+fn minimap_off_file() -> PathBuf {
+    paths::data_dir().join("minimap-off")
+}
+
+fn save_minimap_shown(shown: bool, off_file: &Path) -> std::io::Result<()> {
+    if shown { std::fs::remove_file(off_file) } else { std::fs::write(off_file, "") }
+}
+
+fn minimap_shown(cx: &App) -> bool {
+    cx.try_global::<GlobalMinimapShown>().is_none_or(|shown| shown.0)
 }
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
@@ -6187,14 +6195,16 @@ impl Editor {
         window.show_character_palette();
     }
 
+    /// Whether this editor shows the minimap when it is turned on.
     pub fn supports_minimap(&self, cx: &App) -> bool {
-        !self.minimap_visibility.disabled() && self.buffer_kind(cx) == ItemBufferKind::Singleton
+        self.minimap_visibility.visible() && self.buffer_kind(cx) == ItemBufferKind::Singleton
     }
 
-    pub fn toggle_minimap(&mut self, _: &ToggleMinimap, window: &mut Window, cx: &mut Context<Editor>) {
-        if self.supports_minimap(cx) {
-            self.set_minimap_visibility(self.minimap_visibility.toggle_visibility(), window, cx);
-        }
+    pub fn toggle_minimap(&mut self, _: &ToggleMinimap, _: &mut Window, cx: &mut Context<Editor>) {
+        let shown = !minimap_shown(cx);
+        cx.set_global(GlobalMinimapShown(shown));
+        cx.background_spawn(async move { save_minimap_shown(shown, &minimap_off_file()).log_err() }).detach();
+        cx.refresh_windows();
     }
 
     pub fn transact(
@@ -6399,8 +6409,8 @@ impl Editor {
         cx.new(|_| minimap)
     }
 
-    pub fn minimap(&self) -> Option<&Entity<Self>> {
-        self.minimap.as_ref().filter(|_| self.minimap_visibility.visible())
+    pub fn minimap(&self, cx: &App) -> Option<&Entity<Self>> {
+        self.minimap.as_ref().filter(|_| self.minimap_visibility.visible() && minimap_shown(cx))
     }
 
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
@@ -8943,17 +8953,25 @@ mod tests {
     #[test]
     fn minimap_visible_by_default_only_in_full_editors() {
         assert!(MinimapVisibility::for_mode(&EditorMode::full()).visible());
-        assert!(MinimapVisibility::for_mode(&EditorMode::SingleLine).disabled());
+        assert!(!MinimapVisibility::for_mode(&EditorMode::SingleLine).visible());
     }
 
     #[test]
-    fn minimap_toggle_and_hide() {
+    fn minimap_hidden_by_default() {
         let shown = MinimapVisibility::for_mode(&EditorMode::full());
         let hidden = shown.hidden();
         assert!(!hidden.visible());
-        assert!(!hidden.disabled());
-        assert!(hidden.toggle_visibility().visible());
-        assert!(!shown.toggle_visibility().visible());
+        assert!(hidden != MinimapVisibility::Disabled);
+    }
+
+    #[test]
+    fn minimap_off_is_remembered_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let off_file = dir.path().join("minimap-off");
+        super::save_minimap_shown(false, &off_file).unwrap();
+        assert!(off_file.exists());
+        super::save_minimap_shown(true, &off_file).unwrap();
+        assert!(!off_file.exists());
     }
 
     #[test]
@@ -8985,7 +9003,6 @@ mod tests {
     fn disabled_minimap_stays_disabled() {
         let disabled = MinimapVisibility::Disabled;
         assert!(!disabled.visible());
-        assert!(disabled.hidden().disabled());
-        assert!(disabled.toggle_visibility().disabled());
+        assert!(disabled.hidden() == MinimapVisibility::Disabled);
     }
 }

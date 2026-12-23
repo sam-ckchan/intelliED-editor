@@ -63,6 +63,7 @@ use crate::RowExt as _;
 use crate::RowRangeExt as _;
 use crate::display_map::HighlightKey;
 use crate::display_map::ToDisplayPoint;
+use crate::mouse_context_menu;
 use crate::scroll::ScrollOffset;
 use crate::scroll::ScrollPixelOffset;
 use crate::scroll::ScrollbarThumbState;
@@ -180,7 +181,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<MinimapLayout> {
-        let minimap_editor = self.editor.read(cx).minimap().cloned()?;
+        let minimap_editor = self.editor.read(cx).minimap(cx).cloned()?;
 
         let active_editor = self
             .editor
@@ -285,7 +286,7 @@ impl EditorElement {
         cx: &App,
     ) -> Option<Pixels> {
         let minimap_font_size = self.editor.read_with(cx, |editor, cx| {
-            editor.minimap().map(|minimap_editor| {
+            editor.minimap(cx).map(|minimap_editor| {
                 minimap_editor
                     .read(cx)
                     .text_style_refinement
@@ -597,6 +598,16 @@ impl EditorElement {
 
                     move |event: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture || !minimap_hitbox.is_hovered(window) {
+                            return;
+                        }
+
+                        if event.button != MouseButton::Left {
+                            if event.button == MouseButton::Right {
+                                editor.update(cx, |editor, cx| {
+                                    mouse_context_menu::deploy_minimap_menu(editor, event.position, window, cx);
+                                });
+                            }
+                            cx.stop_propagation();
                             return;
                         }
 

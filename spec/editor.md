@@ -49,8 +49,12 @@
   highlight debounce; hover popover on, sticky, 300ms show and hide delays;
   snippets sorted inline with other completions; 3-line vertical scroll
   margin; full editors scroll one page past the last line. The minimap shows
-  only in the active editor (toggleable per editor), up to 80 columns wide,
-  with an always-visible borderless thumb.
+  only in the active editor, up to 80 columns wide, with an always-visible
+  borderless thumb. Right-clicking it offers "Hide Minimap"; the text's
+  right-click menu has "Hide Minimap" / "Show Minimap" (`editor::ToggleMinimap`,
+  also in the View menu). It applies to every editor and is kept across restarts
+  (the file `minimap-off` in the data folder). While it is off, its markers are
+  gone too and there is no vertical scroll widget.
 - The editor has no settings at all (no `EditorSettingsContent` or
   `EditorSettings`). Also fixed:
   - Mouse: alt adds cursors, cmd/ctrl follows links; shift+cmd/ctrl or

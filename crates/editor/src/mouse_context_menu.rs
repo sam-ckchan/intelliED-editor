@@ -34,6 +34,7 @@ use crate::SelectionEffects;
 use crate::SelectionExt;
 use crate::ToDisplayPoint;
 use crate::ToggleCodeActions;
+use crate::ToggleMinimap;
 use crate::actions::Format;
 use crate::actions::FormatSelections;
 use crate::selections_collection::SelectionsCollection;
@@ -148,6 +149,23 @@ fn display_ranges<'a>(
         .map(move |s| s.start.to_display_point(display_map)..s.end.to_display_point(display_map))
 }
 
+/// The menu of a right click on the minimap.
+pub(crate) fn deploy_minimap_menu(
+    editor: &mut Editor,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let focus = editor.focus_handle(cx);
+    window.focus(&focus, cx);
+    let menu = ui::ContextMenu::build(window, cx, |menu, _, _| {
+        menu.context(focus).action("Hide Minimap", Box::new(ToggleMinimap))
+    });
+    editor.mouse_context_menu =
+        Some(MouseContextMenu::new(editor, MenuPosition::PinnedToScreen(position), menu, window, cx));
+    cx.notify();
+}
+
 pub fn deploy_context_menu(
     editor: &mut Editor,
     position: Option<Point<Pixels>>,
@@ -206,6 +224,9 @@ pub fn deploy_context_menu(
         let can_edit = !editor.read_only(cx);
 
         let can_preview = window.is_action_available(&OpenPreview, cx);
+        let minimap_label = editor
+            .supports_minimap(cx)
+            .then(|| if editor.minimap(cx).is_some() { "Hide Minimap" } else { "Show Minimap" });
 
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
@@ -238,7 +259,8 @@ pub fn deploy_context_menu(
                 )
                 .when(can_preview, |builder| builder.action("Open Preview", Box::new(OpenPreview)))
                 .action_disabled_when(!has_reveal_target, "Open in Terminal", Box::new(OpenInTerminal))
-                .action_disabled_when(!has_git_repo, "View File History", Box::new(git::FileHistory));
+                .action_disabled_when(!has_git_repo, "View File History", Box::new(git::FileHistory))
+                .when_some(minimap_label, |menu, label| menu.separator().action(label, Box::new(ToggleMinimap)));
             match focus {
                 Some(focus) => builder.context(focus),
                 None => builder,

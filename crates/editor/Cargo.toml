@@ -33,6 +33,7 @@ multi_buffer.workspace = true
 ordered-float.workspace = true
 parking_lot.workspace = true
 path.workspace = true
+paths.workspace = true
 project.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 regex.workspace = true
@@ -57,6 +58,9 @@ urlencoding.workspace = true
 util.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 workspace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
