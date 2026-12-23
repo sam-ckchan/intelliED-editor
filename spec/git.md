@@ -517,6 +517,8 @@ them.
 - The item is disabled for files without a committed version: outside a repository, without any commit,
   untracked or newly added. Where the status doesn't tell (an ignored file), a message says that no line is
   committed and the annotations close.
+- The tooltip warns of missing history only for the commits a shallow clone stops at, not for a repository's
+  first commit, which git marks the same way.
 - The gutter blames a file once at HEAD and keeps that (with HEAD's text) while
   it is open; edits, saves and status changes only map it through a line diff
   in memory, so git runs again only when HEAD moves. Changed lines show no

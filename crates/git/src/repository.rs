@@ -2275,22 +2275,26 @@ impl GitRepository for RealGitRepository {
 
     fn blame(&self, path: RepoPath, content: Rope, line_ending: LineEnding) -> BoxFuture<'_, Result<Blame>> {
         let git = self.git_binary_in_worktree();
+        let shallow_file_path = self.common_dir.join("shallow");
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                Blame::for_path(&git, &path, &content, line_ending).await
+                let blame = Blame::for_path(&git, &path, &content, line_ending).await?;
+                Ok(blame.with_shallow_commits(read_shallow_file(&shallow_file_path).await?.as_deref()))
             })
             .boxed()
     }
 
     fn blame_at_revision(&self, path: RepoPath, revision: Oid) -> BoxFuture<'_, Result<Blame>> {
         let git = self.git_binary_in_worktree();
+        let shallow_file_path = self.common_dir.join("shallow");
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                Blame::for_path_at_revision(&git, &path, revision).await
+                let blame = Blame::for_path_at_revision(&git, &path, revision).await?;
+                Ok(blame.with_shallow_commits(read_shallow_file(&shallow_file_path).await?.as_deref()))
             })
             .boxed()
     }

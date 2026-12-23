@@ -73,6 +73,17 @@ impl Blame {
         Ok(Self { entries, messages, tag_names })
     }
 
+    /// Keeps `boundary` only for the commits a shallow clone stops at, listed in git's `shallow` file: git also
+    /// marks a repository's first commit.
+    pub(crate) fn with_shallow_commits(mut self, shallow_file: Option<&str>) -> Self {
+        let commits: FxHashSet<Oid> =
+            shallow_file.unwrap_or_default().lines().filter_map(|line| line.trim().parse().ok()).collect();
+        for entry in &mut self.entries {
+            entry.boundary &= commits.contains(&entry.sha);
+        }
+        self
+    }
+
     /// The blame of the same text after `hunks` (old rows and the rows that replaced them, in order).
     /// Changed rows have no entry, as when git blames uncommitted lines.
     pub fn after_changes(&self, hunks: &[(Range<u32>, Range<u32>)]) -> Self {
@@ -486,6 +497,16 @@ mod tests {
             })
             .collect();
         Blame { entries, ..Default::default() }
+    }
+
+    #[test]
+    fn test_boundary_is_kept_for_shallow_commits_only() {
+        let mut blame = blame(&[(0..3, 1)]);
+        blame.entries[0].boundary = true;
+        let is_boundary = |shallow_file| blame.clone().with_shallow_commits(shallow_file).entries[0].boundary;
+        assert!(!is_boundary(None));
+        assert!(!is_boundary(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")));
+        assert!(is_boundary(Some("6ad46b5257ba16d12c5ca9f0d4900320959df7f4\n")));
     }
 
     #[test]
