@@ -11,8 +11,9 @@ re-implemented in GPUI.
 - Commit `8f076dcd` (2026-12-23), see the update below. The
   2026-12-05 pass (`452d8970`) took the IntelliJ chrome metrics (tool window header 41px, status bar 30px, tab padding 8px / gap 4px,
   stripe padding 5px, toolbar start 83px).
-- Next pass: diff from that commit to the latest and port only what changed
-  in the files below:
+- Next pass (the `update` steps in `AGENTS.md`): diff from that commit to the
+  latest. These files hold the layout and colours; look at the commit subjects
+  for the rest:
 
   ```sh
   git clone https://github.com/l0ng-ai/openidea.git /tmp/openidea
@@ -22,9 +23,13 @@ re-implemented in GPUI.
       src/workbench/TitleBar.module.css src/workbench/StatusBar.module.css
   ```
 
-  Afterwards, update the commit above.
-- Don't keep a long-lived clone. Re-clone into `/tmp`, or read single files
-  from GitHub, so the reference is always the latest.
+  Port nothing yet. Show the changes as a numbered table (what changed, where it
+  shows in the UI, take / skip / maybe, why), with the not decided ones below,
+  and port only the numbers that are picked. Update the commit above, and record
+  every listed change with its state in a table like the one of 2026-12-23, so
+  that undecided ones outlive the commit.
+- Don't keep a long-lived clone: delete `/tmp/openidea` when the pass is
+  finished, so the reference is always the latest.
 
 ## What was taken, and from where
 
@@ -106,21 +111,25 @@ tree; no Console or Worktrees tabs.
 ## Update 2026-12-23 (`452d8970` → `8f076dcd`)
 
 About 2,500 commits, mostly agents, plugins, mobile and other languages; the
-shell's layout barely changed. Taken, re-implemented:
+shell's layout barely changed.
 
-- #8690: blame a file once per revision and map edits onto it.
-- #10512: log ref labels coloured by kind, a branch and its remotes in one label
-  (`--vcs-log-ref-remote`).
-- #10379, #9709: column defaults and table sizes in the Database tree. Sizes are
-  always on here, and ClickHouse has them too.
-
-Offered and not picked: importing `.idea/dataSources.xml` (#11462), data grid row
-shading (#11735, #11582), Copy Commit Message (#9483), merge tabs following
-outside changes (#11966), URLs ending at CJK punctuation (#12367), `*` and
-CamelHump in Go to File (#8329, #10467), the caret after unfolding (#8921), Java
-type parameter colour (#11454), Java import conflicts (#8352), cancelling a hung
-commit (#11571), Shift+click to hide a tool window (#8734), SQL in Java strings
-(#8938, #10414).
+| Change | Where | State |
+| --- | --- | --- |
+| Blame a file once per revision and map edits onto it (#8690) | Blame annotations | taken |
+| Ref labels coloured by kind, a branch and its remotes in one label, `--vcs-log-ref-remote` (#10512) | Git log | taken |
+| Column defaults and table sizes (#10379, #9709); sizes are always on here, ClickHouse has them too | Database tree | taken |
+| Import `.idea/dataSources.xml` (#11462) | Database | not decided |
+| Row shading (#11735, #11582) | Data grid | not decided |
+| Copy Commit Message (#9483) | Git log menu | not decided |
+| Merge tabs follow outside changes (#11966) | Merge editor | not decided |
+| URLs end at CJK punctuation (#12367) | Links in text | not decided |
+| `*` and CamelHump (#8329, #10467) | Go to File | not decided |
+| Where the caret goes after unfolding (#8921) | Editor | not decided |
+| Type parameter colour (#11454) | Java highlighting | not decided |
+| Import conflicts (#8352) | Java imports | not decided |
+| Cancel a hung commit (#11571) | Commit window | not decided |
+| Shift+click hides a tool window (#8734) | Stripes | not decided |
+| SQL in Java strings (#8938, #10414) | Java highlighting | not decided |
 
 ## Not taken
 

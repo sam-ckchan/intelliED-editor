@@ -56,13 +56,21 @@
 
 When I say `update`:
 
-1. fetch `upstream`, fast-forward `neo`, and read what changed since the last reviewed commit in `spec/upstream.md`
-2. clone the latest OpenIDEA into `/tmp` and diff it from the commit recorded in `research/openidea.md`
-3. write what is worth taking (UI or performance only) into `research/neowu-editor.md` and `research/openidea.md`,
-   and bump both recorded commits
-4. apply it to `intellied` (my branch): merge `neo` into it to bring in the upstream changes, port the OpenIDEA
-   changes, then follow the test, spec and git rules above; say what was skipped and why in the commit message body
-5. report what was taken, what was skipped, and anything unverified
+1. ed editor (neowu/editor, `upstream`), taken automatically:
+   - fetch `upstream`, fast-forward `neo`, and read what changed since the last reviewed commit in `spec/upstream.md`
+   - merge `neo` into `intellied` (my branch) and keep what is worth it (UI or performance only); say what was skipped
+     and why in the commit message body
+   - record the pass in `research/neowu-editor.md` and the new reviewed commit in `spec/upstream.md`
+2. OpenIDEA, never ported automatically:
+   - clone the latest into `/tmp/openidea` and diff it from the commit recorded in `research/openidea.md`
+   - show me a numbered table of the changes: number, what changed, where it shows in the UI, suggestion (take / skip /
+     maybe) and a short reason; include the ones still not decided from earlier passes
+   - record the reviewed commit in `research/openidea.md` together with every listed change and its state (taken,
+     skipped or not decided)
+   - wait for me to pick numbers, port only those, and update their state
+   - delete the `/tmp/openidea` clone when the pass is finished
+3. follow the test, spec and git rules above for everything applied
+4. report what was taken, what was skipped, and anything unverified
 
 # research
 
