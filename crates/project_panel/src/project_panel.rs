@@ -179,6 +179,7 @@ use workspace::OpenVisible;
 use workspace::SelectedEntry;
 use workspace::SplitDirection;
 use workspace::Workspace;
+use workspace::WorkspaceMode;
 use workspace::dock::DockPosition;
 use workspace::dock::Panel;
 use workspace::dock::PanelEvent;
@@ -813,6 +814,19 @@ impl ProjectPanel {
                         if let Some(()) = this.reveal_entry(project.clone(), *entry_id, window, cx).log_err() {
                             cx.emit(PanelEvent::Activate);
                         }
+                    }
+                    project::Event::NewFileInDirectory(entry_id) => {
+                        let (entry_id, workspace) = (*entry_id, this.workspace.clone());
+                        let panel = cx.entity();
+                        window.defer(cx, move |window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.set_mode(WorkspaceMode::Editor, window, cx);
+                                    workspace.open_panel::<ProjectPanel>(window, cx);
+                                })
+                                .ok();
+                            panel.update(cx, |panel, cx| panel.new_file_in(entry_id, window, cx));
+                        });
                     }
                     project::Event::ActivateProjectPanel => {
                         cx.emit(PanelEvent::Activate);
@@ -2152,6 +2166,15 @@ impl ProjectPanel {
 
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
         self.add_entry(false, window, cx)
+    }
+
+    fn new_file_in(&mut self, directory: ProjectEntryId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(worktree_id) = self.project.read(cx).worktree_id_for_entry(directory, cx) else {
+            return;
+        };
+        self.expand_entry(worktree_id, directory, cx);
+        self.selection = Some(SelectedEntry { worktree_id, entry_id: directory });
+        self.add_entry(false, window, cx);
     }
 
     fn new_directory(&mut self, _: &NewDirectory, window: &mut Window, cx: &mut Context<Self>) {

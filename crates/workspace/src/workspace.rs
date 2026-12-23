@@ -279,8 +279,10 @@ actions!(
         GoBack,
         /// Navigates forward in the workspace's shared history.
         GoForward,
-        /// Creates a new file.
+        /// Creates a new file in the directory of the open one.
         NewFile,
+        /// Opens an empty file that is not saved anywhere yet.
+        NewUntitledFile,
         /// Creates a new file in a vertical split.
         NewFileSplitVertical,
         /// Creates a new file in a horizontal split.

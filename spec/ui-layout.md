@@ -342,8 +342,12 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `cmd-f`, the menu or the action. Left of Zoom, an eye button opens the Markdown, SVG or
   tabular data preview of the active file (Option-click opens it in a split),
   shown only for files that have one. Center (editor) panes and the terminal
-  panel put a "+" before them: `workspace::NewFile` (an untitled file) and
+  panel put a "+" before them: `workspace::NewFile` and
   `NewTerminal`.
+- New File (the "+", `cmd-n`, the empty pane's hint, the File menu) asks for the
+  name in the project tree, in the folder of the file open in the editor, or in
+  the project's root when none is or it isn't in the project. Without a project
+  folder it opens an untitled file, as File > New Untitled File always does.
 - Previews go through `workspace::preview`: each preview crate registers a
   `PreviewProvider` (a tooltip for items it can preview, and how to open
   one); the first that matches an item wins. One pair of actions,

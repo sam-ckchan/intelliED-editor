@@ -563,6 +563,7 @@ use project::Project;
 use project::ProjectItem;
 use project::ProjectPath;
 use project::ProjectTransaction;
+use project::WorktreeId;
 use project::git_store::GitStoreEvent;
 use project::lsp_store::BufferSemanticTokens;
 use project::lsp_store::CacheInlayHints;
@@ -704,6 +705,14 @@ impl Navigated {
     }
 }
 
+/// Where a new file goes: beside `open_file` if it is in one of the project's `folders`, else in the first.
+fn new_file_directory(open_file: Option<ProjectPath>, folders: &[WorktreeId]) -> Option<ProjectPath> {
+    open_file
+        .filter(|file| folders.contains(&file.worktree_id))
+        .and_then(|file| Some(ProjectPath { worktree_id: file.worktree_id, path: file.path.parent()?.into_arc() }))
+        .or_else(|| folders.first().map(|folder| ProjectPath::root_path(*folder)))
+}
+
 pub fn init(cx: &mut App) {
     cx.set_global(GlobalBlameRenderer(Arc::new(())));
     cx.set_global(GlobalMinimapShown(!minimap_off_file().exists()));
@@ -712,6 +721,9 @@ pub fn init(cx: &mut App) {
 
     cx.observe_new(|workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Context<Workspace>| {
         workspace.register_action(Editor::new_file);
+        workspace.register_action(|workspace, _: &workspace::NewUntitledFile, window, cx| {
+            Editor::new_untitled_file(workspace, window, cx);
+        });
         workspace.register_action(Editor::new_file_split);
         workspace.register_action(Editor::new_file_vertical);
         workspace.register_action(Editor::new_file_horizontal);
@@ -2445,12 +2457,32 @@ impl Editor {
         })
     }
 
+    /// Names a new file next to the one open in the editor, or in the project's root when that
+    /// one isn't part of the project. Without a project folder it opens an untitled file.
     pub fn new_file(
         workspace: &mut Workspace,
         _: &workspace::NewFile,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let project = workspace.project().clone();
+        let folders: Vec<WorktreeId> = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx))
+            .filter(|worktree| worktree.library_name().is_none() && worktree.root_dir().is_some())
+            .map(|worktree| worktree.id())
+            .collect();
+        let open_file = workspace.active_pane().read(cx).active_item().and_then(|item| item.project_path(cx));
+        let directory = new_file_directory(open_file, &folders)
+            .and_then(|directory| project.read(cx).entry_for_path(&directory, cx).map(|entry| entry.id));
+        match directory {
+            Some(directory) => project.update(cx, |_, cx| cx.emit(project::Event::NewFileInDirectory(directory))),
+            None => Self::new_untitled_file(workspace, window, cx),
+        }
+    }
+
+    fn new_untitled_file(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
             "Failed to create buffer",
             window,
@@ -8948,6 +8980,22 @@ mod tests {
     #[test]
     fn test_addon_shows_project_file_actions_by_default() {
         assert!(DefaultAddon.shows_project_file_actions());
+    }
+
+    #[test]
+    fn new_file_goes_beside_the_open_one() {
+        let path = |worktree: usize, path: &str| super::ProjectPath {
+            worktree_id: super::WorktreeId::from_usize(worktree),
+            path: util::rel_path::RelPath::new(super::Path::new(path)).unwrap().into_arc(),
+        };
+        let folders = [path(1, "").worktree_id, path(2, "").worktree_id];
+        let directory = |file| super::new_file_directory(file, &folders);
+        assert_eq!(directory(Some(path(2, "src/main/App.java"))), Some(path(2, "src/main")));
+        assert_eq!(directory(Some(path(2, "pom.xml"))), Some(path(2, "")));
+        // A library's file, or none.
+        assert_eq!(directory(Some(path(7, "java/util/List.java"))), Some(path(1, "")));
+        assert_eq!(directory(None), Some(path(1, "")));
+        assert_eq!(super::new_file_directory(Some(path(7, "a.txt")), &[]), None);
     }
 
     #[test]
