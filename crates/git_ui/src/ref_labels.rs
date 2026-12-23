@@ -44,13 +44,17 @@ impl RefLabel {
         &self.names[0]
     }
 
+    pub(crate) fn color(&self, cx: &App) -> Hsla {
+        self.kinds[0].color(cx)
+    }
+
     pub(crate) fn tooltip(&self) -> SharedString {
         self.names.join("\n").into()
     }
 
     pub(crate) fn render(&self, cx: &App) -> Chip {
         let is_head = self.kinds[0] == RefKind::Head;
-        let color = self.kinds[0].color(cx);
+        let color = self.color(cx);
         let background = cx.theme().colors().editor_background;
         let (fill, border) = if is_head { (0.2, 0.5) } else { (0.08, 0.35) };
         self.kinds.iter().fold(

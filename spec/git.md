@@ -491,11 +491,15 @@ them.
   Right-clicking the toolbar opens the column menu; columns still resize by
   their dividers. A commit's ref label sits at the end of its subject: one
   label plus a "+N" counter for the refs it doesn't stand for. Subjects are full contrast; author and date are muted.
-- Ref labels (`ref_labels`) are coloured by kind, as in IntelliJ, not by graph
-  lane: the checked-out branch (or a detached `HEAD`) yellow, local branches
+- Ref labels (`ref_labels`) are coloured by kind, as in IntelliJ: the checked-out branch (or a detached `HEAD`) yellow, local branches
   green, remote ones purple, tags grey, in that order. In the log a local
   branch takes in the remote branches of its name, with an icon per kind; the
   details list every ref on its own. `origin/HEAD` is left out.
+- A graph line takes the colour of the last branch label above it, so commits
+  not pushed yet show in the checked-out branch's colour down to `origin/…`.
+  Tags don't change it. Where lines meet, the checked-out branch keeps its
+  colour. Lines without a branch (merged and deleted) take turns in the accents
+  no label uses.
 - Branch filter (repository graph only, not file history): "Branch" by
   default; it opens the branch picker in select mode (local and remote
   branches, "Select a branch…") and limits the graph to that branch's history
