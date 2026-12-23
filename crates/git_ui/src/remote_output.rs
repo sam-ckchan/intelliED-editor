@@ -35,9 +35,12 @@ pub struct SuccessMessage {
 const AUTOSTASH_CONFLICT: &str =
     "your uncommitted changes conflict with it. Resolve the conflicts, then drop the stash that still holds them";
 
-/// Git reapplied the autostash with conflicts and kept the stash entry.
+/// Git reapplied the autostash with conflicts and kept the stash entry. The wording differs
+/// between a rebase and a fast-forward.
 fn autostash_conflicted(output: &RemoteCommandOutput) -> bool {
-    output.stderr.contains("Your local changes are stashed")
+    ["Your local changes are stashed", "Applying autostash resulted in conflicts"]
+        .iter()
+        .any(|message| output.stderr.contains(message))
 }
 
 pub fn format_output(action: &RemoteAction, output: RemoteCommandOutput) -> SuccessMessage {
@@ -157,6 +160,11 @@ mod tests {
         );
         assert!(message.contains("drop the stash"));
         assert!(has_log);
+        let (message, _) = pull_message(
+            "Fast-forward\n 1 file changed, 1 insertion(+)\n",
+            "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\n",
+        );
+        assert!(message.contains("drop the stash"));
         assert_eq!(pull_message("", "").0, "Successfully pulled from origin");
     }
 
