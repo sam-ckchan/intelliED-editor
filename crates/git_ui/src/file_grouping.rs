@@ -1,10 +1,11 @@
-//! How a commit's changed files are grouped, and the modules they belong to.
+//! How changed files are grouped, in the Commit window and in a commit, and the modules they belong to.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use git::repository::RepoPath;
 use gpui::App;
 use gpui::AppContext as _;
 use gpui::SharedString;
@@ -16,7 +17,7 @@ const BUILD_FILES: [&str; 5] = ["build.gradle", "build.gradle.kts", "pom.xml", "
 const SOURCE_SET_FOLDERS: [&str; 6] = ["java", "kotlin", "groovy", "scala", "resources", "proto"];
 
 /// One choice for every changed files list, kept across restarts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum FileGrouping {
     /// By module, then by folder, as in IntelliJ.
     #[default]
@@ -25,7 +26,7 @@ pub(crate) enum FileGrouping {
     Flat,
 }
 
-struct GlobalFileGrouping(FileGrouping);
+pub(crate) struct GlobalFileGrouping(FileGrouping);
 
 impl gpui::Global for GlobalFileGrouping {}
 
@@ -142,9 +143,186 @@ pub(crate) fn module_of<'a>(path: &'a str, modules: &Modules) -> Option<&'a str>
     ancestors(path).find(|folder| modules.contains_key(*folder))
 }
 
+pub(crate) trait ChangedFile {
+    fn repo_path(&self) -> &RepoPath;
+}
+
+/// A module or folder with the changed files in it. A folder's row stands for exactly these: files of a
+/// module inside another are only in the inner one.
+#[derive(Debug)]
+pub(crate) struct FileGroup<T> {
+    pub(crate) path: RepoPath,
+    /// Folders with nothing else in them are joined: `java/app`.
+    pub(crate) name: SharedString,
+    pub(crate) is_module: bool,
+    pub(crate) groups: Vec<FileGroup<T>>,
+    pub(crate) files: Vec<T>,
+}
+
+impl<T: Clone> FileGroup<T> {
+    /// Every file in the group, in the order they are listed.
+    pub(crate) fn all_files(&self) -> Vec<T> {
+        self.groups.iter().flat_map(Self::all_files).chain(self.files.iter().cloned()).collect()
+    }
+}
+
+impl<T> FileGroup<T> {
+    pub(crate) fn file_count(&self) -> usize {
+        self.files.len() + self.groups.iter().map(Self::file_count).sum::<usize>()
+    }
+}
+
+struct FolderNode<T> {
+    folders: BTreeMap<String, FolderNode<T>>,
+    files: Vec<T>,
+}
+
+impl<T> Default for FolderNode<T> {
+    fn default() -> Self {
+        Self { folders: BTreeMap::new(), files: Vec::new() }
+    }
+}
+
+impl<T> FolderNode<T> {
+    fn into_groups(self, base: &str) -> (Vec<FileGroup<T>>, Vec<T>) {
+        let groups = self.folders.into_iter().filter_map(|(mut name, mut node)| {
+            while node.files.is_empty()
+                && node.folders.len() == 1
+                && let Some((child_name, child)) = node.folders.pop_first()
+            {
+                name = format!("{name}/{child_name}");
+                node = child;
+            }
+            let path = if base.is_empty() { name.clone() } else { format!("{base}/{name}") };
+            let (groups, files) = node.into_groups(&path);
+            Some(FileGroup {
+                path: RepoPath::new(&path).log_err()?,
+                name: name.into(),
+                is_module: false,
+                groups,
+                files,
+            })
+        });
+        (groups.collect(), self.files)
+    }
+}
+
+/// The files by module, where `modules` has any, then by folder; and the files in none.
+pub(crate) fn group_files<T: ChangedFile>(mut files: Vec<T>, modules: &Modules) -> (Vec<FileGroup<T>>, Vec<T>) {
+    files.sort_by(|a, b| a.repo_path().cmp(b.repo_path()));
+    if modules.is_empty() {
+        return folder_tree(files, "").into_groups("");
+    }
+    let mut files_by_module: BTreeMap<String, Vec<T>> = BTreeMap::new();
+    for file in files {
+        let module = module_of(file.repo_path().as_unix_str(), modules).unwrap_or_default().to_string();
+        files_by_module.entry(module).or_default().push(file);
+    }
+    let groups = files_by_module.into_iter().filter_map(|(module, files)| {
+        let (groups, files) = folder_tree(files, &module).into_groups(&module);
+        let name = modules.get(&module).cloned().unwrap_or_default();
+        Some(FileGroup { path: RepoPath::new(&module).log_err()?, name, is_module: true, groups, files })
+    });
+    (groups.collect(), Vec::new())
+}
+
+/// The folders of `files`, which are all in `base`, from there on.
+fn folder_tree<T: ChangedFile>(files: Vec<T>, base: &str) -> FolderNode<T> {
+    let base_depth = base.split('/').filter(|part| !part.is_empty()).count();
+    let mut root = FolderNode::default();
+    for file in files {
+        let components: Vec<String> = file.repo_path().components().skip(base_depth).map(String::from).collect();
+        let mut node = &mut root;
+        for folder in &components[..components.len().saturating_sub(1)] {
+            node = node.folders.entry(folder.clone()).or_default();
+        }
+        node.files.push(file);
+    }
+    root
+}
+
+pub(crate) fn file_count_label(count: usize) -> String {
+    if count == 1 { "1 file".to_string() } else { format!("{count} files") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ChangedFile for RepoPath {
+        fn repo_path(&self) -> &RepoPath {
+            self
+        }
+    }
+
+    fn describe(groups: &[FileGroup<RepoPath>], files: &[RepoPath], depth: usize) -> Vec<String> {
+        let indent = "  ".repeat(depth);
+        let groups = groups.iter().flat_map(|group| {
+            let header = format!("{indent}{} ({}) {}", group.name, group.path.as_unix_str(), group.file_count());
+            std::iter::once(header).chain(describe(&group.groups, &group.files, depth + 1))
+        });
+        groups.chain(files.iter().map(|file| format!("{indent}{}", file.file_name().unwrap()))).collect()
+    }
+
+    #[test]
+    fn test_group_files() {
+        let files: Vec<RepoPath> = [
+            "web/index.ts",
+            "pay/src/main/java/app/B.java",
+            "pay/build.gradle",
+            "pay/src/main/java/app/A.java",
+            "a.md",
+        ]
+        .map(|path| RepoPath::new(path).unwrap())
+        .to_vec();
+
+        let (groups, rest) = group_files(files.clone(), &Modules::new());
+        assert_eq!(
+            describe(&groups, &rest, 0),
+            [
+                "pay (pay) 3",
+                "  src/main/java/app (pay/src/main/java/app) 2",
+                "    A.java",
+                "    B.java",
+                "  build.gradle",
+                "web (web) 1",
+                "  index.ts",
+                "a.md",
+            ]
+        );
+
+        let modules = [("", "shop"), ("pay", "shop.pay"), ("pay/src/main", "shop.pay.main")];
+        let modules = Modules::from(modules.map(|(folder, name)| (folder.to_string(), name.into())));
+        let (groups, rest) = group_files(files.clone(), &modules);
+        assert_eq!(
+            describe(&groups, &rest, 0),
+            [
+                "shop () 2",
+                "  web (web) 1",
+                "    index.ts",
+                "  a.md",
+                "shop.pay (pay) 1",
+                "  build.gradle",
+                "shop.pay.main (pay/src/main) 2",
+                "  java/app (pay/src/main/java/app) 2",
+                "    A.java",
+                "    B.java",
+            ]
+        );
+        // Each file is in one module only, though the root's folder holds them all.
+        let mut grouped: Vec<RepoPath> = groups.iter().flat_map(FileGroup::all_files).collect();
+        grouped.sort();
+        let mut files = files;
+        files.sort();
+        assert_eq!(grouped, files);
+        assert_eq!(groups[0].all_files().len(), 2);
+    }
+
+    #[test]
+    fn test_file_count_label() {
+        assert_eq!(file_count_label(1), "1 file");
+        assert_eq!(file_count_label(2), "2 files");
+    }
 
     fn modules(build_files: &[&str], paths: &[&str]) -> Vec<(String, String)> {
         let dir = tempfile::tempdir().unwrap();

@@ -187,17 +187,25 @@ repository's `$PATH`; if none is found, the repository is not opened.
   editor (amend loads the last commit message) instead of opening a modal.
 - Not configurable: docked left only (360px default width), always has a
   status bar button, shows status icons (labels keep the default colour),
-  folder icons in tree view, per-file and total diff stats, and no commit
+  folder icons, per-file and total diff stats, and no commit
   title length warning. Clicking an entry opens the project diff;
   secondary-click opens the single-file diff. The commit editor starts
   expanded. `git init` falls back to `main` when git has no
   `init.defaultBranch`. Untracked files are not folded in the project diff.
 - Everything under a changelist (or another group's header) is one step in from it, in the tree and in the
   flat list.
-- View options (tree/list, sort by path/name, group by
-  changelist/none/status/staging) are session-wide state shared by every git
-  panel and project diff, not persisted; each launch starts in tree view
-  grouped by changelist.
+- The files of a changelist (or other section) are grouped by module, by folder or not at all: the same
+  grouping, and the same choice, as a commit's changed files list (`file_grouping`), so picking one in either
+  place changes both and is kept across restarts. It is in the view options menu, in place of a tree/list
+  switch; sorting by path or name is only offered for the flat list.
+  - A group's row stands for exactly the files shown under it, whatever is done with it: ticking, moving to a
+    changelist, discarding. A module's folder can hold other modules, whose files are not among them, so the
+    row's menu names the number of files. Ignoring a group ignores its folder only when every new file in it is
+    under that row, else each file, and never the whole repository.
+  - Each grouping keeps what is collapsed in it.
+  - The project diff lists files folder by folder in both the module and the folder grouping.
+- The other view options (sections: changelist/none/status/staging, sort by path/name) are session-wide state
+  shared by every git panel and project diff, not persisted; each launch starts grouped by changelist.
 - Removing untracked files uses "Delete" wording everywhere (menu items,
   prompts, errors, `git::DeleteUntrackedFiles`), matching the project panel,
   even though files are moved to the system trash. Never say "Trash".

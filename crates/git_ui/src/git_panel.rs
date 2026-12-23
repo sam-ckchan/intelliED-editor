@@ -1,6 +1,5 @@
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem;
 use std::ops::Range;
@@ -209,6 +208,14 @@ use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
 use crate::conflicts_modal::show_conflicts;
 use crate::conflicts_modal::show_remaining;
+use crate::file_grouping::ChangedFile;
+use crate::file_grouping::FileGroup;
+use crate::file_grouping::FileGrouping;
+use crate::file_grouping::GlobalFileGrouping;
+use crate::file_grouping::Modules;
+use crate::file_grouping::file_count_label;
+use crate::file_grouping::find_modules;
+use crate::file_grouping::group_files;
 use crate::git_graph;
 use crate::git_graph::open_update_graph;
 use crate::git_panel_view_options::GitPanelGroupBy;
@@ -290,8 +297,8 @@ actions!(
         MoveToChangelist,
         /// Shelves the selected files' changes.
         ShelveChanges,
-        /// Toggles showing entries in tree vs flat view.
-        ToggleTreeView,
+        /// Groups the changed files by module, by folder or not at all, in turn.
+        NextFileGrouping,
         /// Expands the selected entry to show its children.
         ExpandSelectedEntry,
         /// Collapses the selected entry to hide its children.
@@ -469,31 +476,23 @@ fn git_panel_context_menu(
 fn git_panel_view_options_menu(focus_handle: FocusHandle, window: &mut Window, cx: &mut App) -> Entity<ContextMenu> {
     let view_options_menu_state = Rc::new(Cell::new(GitPanelViewOptions::get(cx)));
 
-    ContextMenu::build_persistent(window, cx, move |context_menu, _, _| {
+    ContextMenu::build_persistent(window, cx, move |context_menu, _, cx| {
         let state = view_options_menu_state.get();
+        let grouping = FileGrouping::get(cx);
 
         context_menu
             .context(focus_handle.clone())
-            .header("View")
-            .item({
-                let view_options_menu_state = view_options_menu_state.clone();
-                ContextMenuEntry::new("List").toggle(IconPosition::End, !state.tree_view).handler(move |window, cx| {
-                    if state.tree_view {
-                        view_options_menu_state.set(GitPanelViewOptions { tree_view: false, ..state });
-                        window.dispatch_action(Box::new(ToggleTreeView), cx);
-                    }
+            .header("Group Files By")
+            .map(|menu| {
+                FileGrouping::ALL.into_iter().fold(menu, |menu, option| {
+                    menu.item(
+                        ContextMenuEntry::new(option.label())
+                            .toggle(IconPosition::End, option == grouping)
+                            .handler(move |_, cx| option.set(cx)),
+                    )
                 })
             })
-            .item({
-                let view_options_menu_state = view_options_menu_state.clone();
-                ContextMenuEntry::new("Tree").toggle(IconPosition::End, state.tree_view).handler(move |window, cx| {
-                    if !state.tree_view {
-                        view_options_menu_state.set(GitPanelViewOptions { tree_view: true, ..state });
-                        window.dispatch_action(Box::new(ToggleTreeView), cx);
-                    }
-                })
-            })
-            .when(!state.tree_view, |this| {
+            .when(grouping == FileGrouping::Flat, |this| {
                 this.separator()
                     .header("Sort By")
                     .item({
@@ -501,11 +500,9 @@ fn git_panel_view_options_menu(focus_handle: FocusHandle, window: &mut Window, c
                         ContextMenuEntry::new("Path")
                             .toggle(IconPosition::End, state.sort_by == GitPanelSortBy::Path)
                             .handler(move |window, cx| {
-                                if !state.tree_view {
-                                    view_options_menu_state
-                                        .set(GitPanelViewOptions { sort_by: GitPanelSortBy::Path, ..state });
-                                    window.dispatch_action(Box::new(SetSortByPath), cx);
-                                }
+                                view_options_menu_state
+                                    .set(GitPanelViewOptions { sort_by: GitPanelSortBy::Path, ..state });
+                                window.dispatch_action(Box::new(SetSortByPath), cx);
                             })
                     })
                     .item({
@@ -513,16 +510,14 @@ fn git_panel_view_options_menu(focus_handle: FocusHandle, window: &mut Window, c
                         ContextMenuEntry::new("Name")
                             .toggle(IconPosition::End, state.sort_by == GitPanelSortBy::Name)
                             .handler(move |window, cx| {
-                                if !state.tree_view {
-                                    view_options_menu_state
-                                        .set(GitPanelViewOptions { sort_by: GitPanelSortBy::Name, ..state });
-                                    window.dispatch_action(Box::new(SetSortByName), cx);
-                                }
+                                view_options_menu_state
+                                    .set(GitPanelViewOptions { sort_by: GitPanelSortBy::Name, ..state });
+                                window.dispatch_action(Box::new(SetSortByName), cx);
                             })
                     })
             })
             .separator()
-            .header("Group By")
+            .header("Sections")
             .item({
                 let view_options_menu_state = view_options_menu_state.clone();
                 ContextMenuEntry::new("Changelists")
@@ -924,11 +919,12 @@ enum GitPanelViewMode {
 }
 
 impl GitPanelViewMode {
-    fn from_settings(cx: &App) -> Self {
-        if GitPanelViewOptions::get(cx).tree_view {
-            GitPanelViewMode::Tree(TreeViewState::default())
-        } else {
-            GitPanelViewMode::Flat
+    fn new(grouping: FileGrouping, expanded_dirs: FxHashMap<TreeKey, bool>) -> Self {
+        match grouping {
+            FileGrouping::Flat => GitPanelViewMode::Flat,
+            FileGrouping::Module | FileGrouping::Directory => {
+                GitPanelViewMode::Tree(TreeViewState { expanded_dirs, ..Default::default() })
+            }
         }
     }
 
@@ -958,112 +954,79 @@ struct TreeViewState {
 }
 
 impl TreeViewState {
+    /// The rows of a section's files, and whether each shows.
     fn build_tree_entries(
         &mut self,
         section: Section,
         depth: usize,
-        mut entries: Vec<GitStatusEntry>,
+        entries: Vec<GitStatusEntry>,
+        modules: &Modules,
         seen_directories: &mut FxHashSet<TreeKey>,
     ) -> Vec<(GitListEntry, bool)> {
-        if entries.is_empty() {
-            return Vec::new();
-        }
-
-        entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path));
-
-        let mut root = TreeNode::default();
-        for entry in entries {
-            let components: Vec<&str> = entry.repo_path.components().collect();
-            if components.is_empty() {
-                root.files.push(entry);
-                continue;
-            }
-
-            let mut current = &mut root;
-            let mut current_path = String::new();
-
-            for (ix, component) in components.iter().enumerate() {
-                if ix == components.len() - 1 {
-                    current.files.push(entry.clone());
-                } else {
-                    if !current_path.is_empty() {
-                        current_path.push('/');
-                    }
-                    current_path.push_str(component);
-                    let dir_path = RepoPath::new(&current_path).expect("repo path from status entry component");
-
-                    let component = SharedString::from(component.to_string());
-
-                    current = current.children.entry(component.clone()).or_insert_with(|| TreeNode {
-                        name: component,
-                        path: Some(dir_path),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-
-        let (flattened, _) = self.flatten_tree(&root, section, depth, seen_directories);
-        flattened
+        let (groups, files) = group_files(entries, modules);
+        self.flatten_groups(section, depth, groups, files, seen_directories)
     }
 
-    fn flatten_tree(
+    fn flatten_groups(
         &mut self,
-        node: &TreeNode,
         section: Section,
         depth: usize,
+        groups: Vec<FileGroup<GitStatusEntry>>,
+        files: Vec<GitStatusEntry>,
         seen_directories: &mut FxHashSet<TreeKey>,
-    ) -> (Vec<(GitListEntry, bool)>, Vec<GitStatusEntry>) {
-        let mut all_statuses = Vec::new();
-        let mut flattened = Vec::new();
-
-        for child in node.children.values() {
-            let (terminal, name) = Self::compact_directory_chain(child);
-            let Some(path) = terminal.path.clone().or_else(|| child.path.clone()) else {
-                continue;
-            };
-            let (child_flattened, mut child_statuses) =
-                self.flatten_tree(terminal, section, depth + 1, seen_directories);
-            let key = TreeKey { section, path };
-            let expanded = *self.expanded_dirs.get(&key).unwrap_or(&true);
-            self.expanded_dirs.entry(key.clone()).or_insert(true);
+    ) -> Vec<(GitListEntry, bool)> {
+        let mut rows = Vec::new();
+        for group in groups {
+            let key = TreeKey { section, path: group.path.clone() };
+            let expanded = *self.expanded_dirs.entry(key.clone()).or_insert(true);
             seen_directories.insert(key.clone());
-
-            self.directory_descendants.insert(key.clone(), child_statuses.clone());
-
-            flattened.push((GitListEntry::Directory(GitTreeDirEntry { key, name, depth, expanded }), true));
-
-            if expanded {
-                flattened.extend(child_flattened);
-            } else {
-                flattened.extend(child_flattened.into_iter().map(|(child, _)| (child, false)));
-            }
-
-            all_statuses.append(&mut child_statuses);
-        }
-
-        for file in &node.files {
-            all_statuses.push(file.clone());
-            flattened.push((GitListEntry::TreeStatus(GitTreeStatusEntry { entry: file.clone(), depth }), true));
-        }
-
-        (flattened, all_statuses)
-    }
-
-    fn compact_directory_chain(mut node: &TreeNode) -> (&TreeNode, SharedString) {
-        let mut parts = vec![node.name.clone()];
-        while node.files.is_empty() && node.children.len() == 1 {
-            let Some(child) = node.children.values().next() else {
-                continue;
+            self.directory_descendants.insert(key.clone(), group.all_files());
+            let directory = GitTreeDirEntry {
+                key,
+                name: group.name.clone(),
+                depth,
+                expanded,
+                file_count: group.file_count(),
+                is_module: group.is_module,
             };
-            if child.path.is_none() {
-                break;
-            }
-            parts.push(child.name.clone());
-            node = child;
+            rows.push((GitListEntry::Directory(directory), true));
+            let children = self.flatten_groups(section, depth + 1, group.groups, group.files, seen_directories);
+            rows.extend(children.into_iter().map(|(child, is_visible)| (child, is_visible && expanded)));
         }
-        let name = parts.join("/");
-        (node, SharedString::from(name))
+        rows.extend(
+            files.into_iter().map(|entry| (GitListEntry::TreeStatus(GitTreeStatusEntry { entry, depth }), true)),
+        );
+        rows
+    }
+}
+
+/// The folders and modules the row at `ix` is in, innermost first.
+fn ancestor_directories(entries: &[GitListEntry], ix: usize) -> Vec<TreeKey> {
+    let Some(mut depth) = entries.get(ix).map(GitListEntry::depth) else {
+        return Vec::new();
+    };
+    let mut ancestors = Vec::new();
+    for entry in entries[..ix].iter().rev() {
+        match entry {
+            GitListEntry::Header(_) => break,
+            GitListEntry::Directory(directory) if directory.depth < depth => {
+                depth = directory.depth;
+                ancestors.push(directory.key.clone());
+            }
+            _ => {}
+        }
+    }
+    ancestors
+}
+
+/// What to ignore for the row of `folder`: the folder, or only the row's new files (`shown`) when it is the
+/// whole repository or has new files that are in other modules.
+fn ignorable_paths(folder: &RepoPath, shown: &[RepoPath], all_new: &[RepoPath]) -> Vec<(RepoPath, bool)> {
+    let in_folder = all_new.iter().filter(|path| path.starts_with(folder)).count();
+    if folder.is_empty() || in_folder > shown.len() {
+        shown.iter().map(|path| (path.clone(), false)).collect()
+    } else {
+        vec![(folder.clone(), true)]
     }
 }
 
@@ -1084,16 +1047,9 @@ struct GitTreeDirEntry {
     key: TreeKey,
     name: SharedString,
     depth: usize,
-    // staged_state: ToggleState,
     expanded: bool,
-}
-
-#[derive(Default)]
-struct TreeNode {
-    name: SharedString,
-    path: Option<RepoPath>,
-    children: BTreeMap<SharedString, TreeNode>,
-    files: Vec<GitStatusEntry>,
+    file_count: usize,
+    is_module: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1102,6 +1058,12 @@ pub struct GitStatusEntry {
     pub(crate) status: FileStatus,
     pub(crate) staging: StageStatus,
     pub(crate) diff_stat: Option<DiffStat>,
+}
+
+impl ChangedFile for GitStatusEntry {
+    fn repo_path(&self) -> &RepoPath {
+        &self.repo_path
+    }
 }
 
 impl GitStatusEntry {
@@ -1136,7 +1098,13 @@ pub struct GitPanel {
     entries: Vec<GitListEntry>,
     collapsed_sections: FxHashSet<Section>,
     view_mode: GitPanelViewMode,
-    tree_expanded_dirs: FxHashMap<TreeKey, bool>,
+    file_grouping: FileGrouping,
+    /// What is collapsed in the groupings not shown now is kept too.
+    expanded_dirs_by_grouping: FxHashMap<FileGrouping, FxHashMap<TreeKey, bool>>,
+    /// The modules of the changed files listed in `modules_source`.
+    modules: Modules,
+    modules_source: Option<(RepositoryId, Vec<RepoPath>)>,
+    load_modules_task: Task<()>,
     projected_entries_by_path: FxHashMap<RepoPath, SmallVec<[ProjectedChangeEntry; 2]>>,
     single_staged_entry: Option<GitStatusEntry>,
     single_tracked_entry: Option<GitStatusEntry>,
@@ -1278,26 +1246,13 @@ impl GitPanel {
                 if view_options == was_view_options {
                     return;
                 }
-                if view_options.tree_view != was_view_options.tree_view {
-                    match (&mut this.view_mode, view_options.tree_view) {
-                        (GitPanelViewMode::Tree(state), false) => {
-                            this.tree_expanded_dirs = state.expanded_dirs.clone();
-                            this.view_mode = GitPanelViewMode::Flat;
-                        }
-                        (GitPanelViewMode::Flat, true) => {
-                            this.view_mode = GitPanelViewMode::Tree(TreeViewState {
-                                expanded_dirs: this.tree_expanded_dirs.clone(),
-                                ..Default::default()
-                            });
-                        }
-                        _ => {}
-                    }
-                }
                 this.bulk_staging.take();
                 this.update_visible_entries(window, cx);
                 was_view_options = view_options;
             })
             .detach();
+
+            cx.observe_global_in::<GlobalFileGrouping>(window, Self::update_file_grouping).detach();
 
             cx.observe_global::<FileIcons>(|_, cx| {
                 cx.notify();
@@ -1350,8 +1305,12 @@ impl GitPanel {
 
                 entries: Vec::new(),
                 collapsed_sections: FxHashSet::default(),
-                view_mode: GitPanelViewMode::from_settings(cx),
-                tree_expanded_dirs: FxHashMap::default(),
+                view_mode: GitPanelViewMode::new(FileGrouping::get(cx), FxHashMap::default()),
+                file_grouping: FileGrouping::get(cx),
+                expanded_dirs_by_grouping: FxHashMap::default(),
+                modules: Modules::new(),
+                modules_source: None,
+                load_modules_task: Task::ready(()),
                 projected_entries_by_path: FxHashMap::default(),
                 focus_handle,
                 new_count: 0,
@@ -1732,31 +1691,26 @@ impl GitPanel {
         });
         let section = selected_section.or(default_section);
 
-        let mut needs_rebuild = false;
-        if let (Some(section), Some(tree_state)) = (section, self.view_mode.tree_state_mut()) {
-            let mut current_dir = repo_path.parent();
-            while let Some(dir) = current_dir {
-                let key = TreeKey { section, path: RepoPath::from_rel_path(dir) };
-
-                if tree_state.expanded_dirs.get(&key) == Some(&false) {
-                    tree_state.expanded_dirs.insert(key, true);
-                    needs_rebuild = true;
-                }
-
-                current_dir = dir.parent();
-            }
-        }
-
-        if needs_rebuild {
-            self.update_visible_entries(window, cx);
-        }
-
-        let Some(ix) = section
-            .and_then(|section| self.entry_by_path_in_section(&repo_path, section))
-            .or_else(|| self.entry_by_path(&repo_path))
-        else {
+        let index = |this: &Self| {
+            section
+                .and_then(|section| this.entry_by_path_in_section(&repo_path, section))
+                .or_else(|| this.entry_by_path(&repo_path))
+        };
+        let Some(mut ix) = index(self) else {
             return;
         };
+
+        let ancestors = ancestor_directories(&self.entries, ix);
+        if let Some(tree_state) = self.view_mode.tree_state_mut()
+            && ancestors.iter().any(|key| tree_state.expanded_dirs.get(key) == Some(&false))
+        {
+            tree_state.expanded_dirs.extend(ancestors.into_iter().map(|key| (key, true)));
+            self.update_visible_entries(window, cx);
+            let Some(rebuilt_ix) = index(self) else {
+                return;
+            };
+            ix = rebuilt_ix;
+        }
 
         self.selected_entry = Some(ix);
         self.scroll_to_selected_entry(cx);
@@ -1824,23 +1778,6 @@ impl GitPanel {
         }
     }
 
-    /// Finds the nearest expanded directory at or above the given path.
-    fn nearest_expanded_directory_key(&self, section: Section, path: &RepoPath) -> Option<TreeKey> {
-        let tree_state = self.view_mode.tree_state()?;
-        let mut candidate_path = Some(path.clone());
-
-        while let Some(path) = candidate_path {
-            candidate_path = path.parent().map(RepoPath::from_rel_path);
-            let key = TreeKey { section, path };
-
-            if tree_state.expanded_dirs.get(&key).copied() == Some(true) {
-                return Some(key);
-            }
-        }
-
-        None
-    }
-
     fn directory_entry_index(&self, key: &TreeKey) -> Option<usize> {
         self.entries.iter().position(|entry| entry.directory_entry().is_some_and(|directory| directory.key == *key))
     }
@@ -1856,13 +1793,8 @@ impl GitPanel {
         };
 
         let directory_key = match self.entries.get(selected_index) {
-            Some(GitListEntry::Directory(directory)) => {
-                self.nearest_expanded_directory_key(directory.key.section, &directory.key.path)
-            }
-            Some(GitListEntry::TreeStatus(status)) => self
-                .section_for_entry_index(selected_index)
-                .and_then(|section| self.nearest_expanded_directory_key(section, &status.entry.repo_path)),
-            _ => None,
+            Some(GitListEntry::Directory(directory)) if directory.expanded => Some(directory.key.clone()),
+            _ => ancestor_directories(&self.entries, selected_index).into_iter().next(),
         };
 
         let Some(directory_key) = directory_key else {
@@ -2327,24 +2259,23 @@ impl GitPanel {
         self.revert_entries(entries, action.skip_prompt, window, cx);
     }
 
-    /// Returns the repo path and whether it represents a directory for the
-    /// currently selected entry, provided the entry can be added to an ignore
-    /// file.
-    ///
-    /// A file is eligible when its status reports it as newly created. A
-    /// directory is eligible only when all of its descendants are newly created.
-    fn selected_ignorable_path(&self) -> Option<(RepoPath, bool)> {
+    /// The paths to ignore for the selected entry, and whether each is a directory: none unless everything it
+    /// stands for is newly created.
+    fn selected_ignorable_entry(&self) -> Option<Vec<(RepoPath, bool)>> {
         let selected_index = self.selected_entry?;
         let list_entry = self.entries.get(selected_index)?;
 
         if let Some(directory) = list_entry.directory_entry() {
-            self.directory_descendants(selected_index)?
-                .iter()
-                .all(|entry| entry.status.is_created())
-                .then(|| (directory.key.path.clone(), true))
+            let descendants = self.directory_descendants(selected_index)?;
+            let new_paths = |entries: &mut dyn Iterator<Item = &GitStatusEntry>| -> Vec<RepoPath> {
+                entries.filter(|entry| entry.status.is_created()).map(|entry| entry.repo_path.clone()).collect()
+            };
+            let shown = new_paths(&mut descendants.iter());
+            (shown.len() == descendants.len())
+                .then(|| ignorable_paths(&directory.key.path, &shown, &new_paths(&mut self.change_entries_by_path())))
         } else {
             let entry = list_entry.status_entry()?;
-            entry.status.is_created().then(|| (entry.repo_path.clone(), false))
+            entry.status.is_created().then(|| vec![(entry.repo_path.clone(), false)])
         }
     }
 
@@ -2356,7 +2287,7 @@ impl GitPanel {
             }
             entries.into_iter().map(|entry| (entry.repo_path, false)).collect()
         } else {
-            self.selected_ignorable_path().into_iter().collect()
+            self.selected_ignorable_entry().unwrap_or_default()
         }
     }
 
@@ -3961,8 +3892,53 @@ impl GitPanel {
         GitPanelViewOptions::update(cx, |options| options.group_by = GitPanelGroupBy::Staging);
     }
 
-    fn toggle_tree_view(&mut self, _: &ToggleTreeView, _: &mut Window, cx: &mut Context<Self>) {
-        GitPanelViewOptions::update(cx, |options| options.tree_view = !options.tree_view);
+    fn next_file_grouping(&mut self, _: &NextFileGrouping, _: &mut Window, cx: &mut Context<Self>) {
+        FileGrouping::get(cx).next().set(cx);
+    }
+
+    fn update_file_grouping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let grouping = FileGrouping::get(cx);
+        if grouping == self.file_grouping {
+            return;
+        }
+        self.file_grouping = grouping;
+        let expanded_dirs = self.expanded_dirs_by_grouping.get(&grouping).cloned().unwrap_or_default();
+        self.view_mode = GitPanelViewMode::new(grouping, expanded_dirs);
+        // The same folder can hold other files in the new grouping.
+        self.marked_directories.clear();
+        if self.get_selected_entry().is_some_and(|entry| entry.status_entry().is_none()) {
+            self.selected_entry = None;
+        }
+        self.bulk_staging.take();
+        self.update_visible_entries(window, cx);
+    }
+
+    /// Looks up the modules of the changed files when these are others than before.
+    fn load_modules(&mut self, repo: &Repository, window: &Window, cx: &Context<Self>) {
+        if self.file_grouping != FileGrouping::Module {
+            return;
+        }
+        let paths: Vec<RepoPath> = repo.cached_status().map(|entry| entry.repo_path).collect();
+        if self.modules_source.as_ref().is_some_and(|(id, known)| *id == repo.id && *known == paths) {
+            return;
+        }
+        if self.modules_source.as_ref().is_none_or(|(id, _)| *id != repo.id) {
+            self.modules.clear();
+        }
+        self.modules_source = Some((repo.id, paths.clone()));
+        let work_dir = repo.work_directory_abs_path.clone();
+        let modules =
+            cx.background_spawn(async move { find_modules(paths.iter().map(|path| path.as_unix_str()), &work_dir) });
+        self.load_modules_task = cx.spawn_in(window, async move |this, cx| {
+            let modules = modules.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.modules != modules {
+                    this.modules = modules;
+                    this.update_visible_entries(window, cx);
+                }
+            })
+            .ok();
+        });
     }
 
     pub(crate) fn increase_font_size(&mut self, _: &IncreaseBufferFontSize, _: &mut Window, cx: &mut Context<Self>) {
@@ -3990,7 +3966,7 @@ impl GitPanel {
         if let Some(state) = self.view_mode.tree_state_mut() {
             let expanded = state.expanded_dirs.entry(key.clone()).or_insert(true);
             *expanded = !*expanded;
-            self.tree_expanded_dirs = state.expanded_dirs.clone();
+            self.expanded_dirs_by_grouping.insert(self.file_grouping, state.expanded_dirs.clone());
             self.update_visible_entries(window, cx);
         } else {
             log::error!("Attempted to toggle directory in flat Git Panel state");
@@ -4090,6 +4066,8 @@ impl GitPanel {
             let entry = self.entries.get(index)?.status_entry()?;
             Some((entry.repo_path.clone(), self.section_for_entry_index(index)))
         });
+        let selected_directory =
+            self.get_selected_entry().and_then(GitListEntry::directory_entry).map(|directory| directory.key.clone());
         let bulk_staging = self.bulk_staging.take();
         let last_staged_path_prev_index = bulk_staging.as_ref().and_then(|op| self.entry_by_path(&op.anchor));
 
@@ -4174,6 +4152,7 @@ impl GitPanel {
 
         self.stash_entries = repo.cached_stash();
         self.sync_changelists(repo, cx);
+        self.load_modules(repo, window, cx);
 
         for status_entry in repo.cached_status() {
             self.changes_count += 1;
@@ -4340,6 +4319,8 @@ impl GitPanel {
                 // This is just to get around the borrow checker
                 // because push_entry mutably borrows self
                 let mut tree_state = mem::take(tree_state);
+                let modules =
+                    if self.file_grouping == FileGrouping::Module { self.modules.clone() } else { Modules::new() };
 
                 for (section, entries) in section_entries {
                     if entries.is_empty() && !show_when_empty(section) {
@@ -4370,7 +4351,7 @@ impl GitPanel {
                     }
 
                     for (entry, is_visible) in
-                        tree_state.build_tree_entries(section, files_depth, entries, &mut seen_directories)
+                        tree_state.build_tree_entries(section, files_depth, entries, &modules, &mut seen_directories)
                     {
                         push_entry(
                             self,
@@ -4383,7 +4364,7 @@ impl GitPanel {
                 }
 
                 tree_state.expanded_dirs.retain(|key, _| seen_directories.contains(key));
-                self.tree_expanded_dirs.clone_from(&tree_state.expanded_dirs);
+                self.expanded_dirs_by_grouping.insert(self.file_grouping, tree_state.expanded_dirs.clone());
                 self.view_mode = GitPanelViewMode::Tree(tree_state);
             }
             GitPanelViewMode::Flat => {
@@ -4445,6 +4426,8 @@ impl GitPanel {
             self.selected_entry = section
                 .and_then(|section| self.entry_by_path_in_section(&path, section))
                 .or_else(|| self.entry_by_path(&path));
+        } else if let Some(index) = selected_directory.and_then(|key| self.directory_entry_index(&key)) {
+            self.selected_entry = Some(index);
         }
         self.select_first_entry_if_none(window, cx);
         self.select_last_entry_if_out_of_bounds(window, cx);
@@ -5762,7 +5745,14 @@ impl GitPanel {
         // the actual `file_count`.
         let file_label = if file_count == 1 { "File" } else { "Files" };
 
-        let stage_title = match (target_kind, will_unstage) {
+        // A module's row stands for the files under it, which may not be all in its folder.
+        let is_module =
+            self.get_selected_entry().and_then(GitListEntry::directory_entry).is_some_and(|dir| dir.is_module);
+        let title_kind = match target_kind {
+            SelectionTargetKind::Directory if is_module => SelectionTargetKind::Multiple,
+            kind => kind,
+        };
+        let stage_title = match (title_kind, will_unstage) {
             (SelectionTargetKind::Directory, true) => "Unstage Folder",
             (SelectionTargetKind::Directory, false) => "Stage Folder",
             (SelectionTargetKind::File, true) => "Unstage File",
@@ -5771,7 +5761,7 @@ impl GitPanel {
             (SelectionTargetKind::Multiple, false) => &format!("Stage {file_count} {file_label}"),
         };
 
-        let restore_title = restore_title(target_kind, all_created, all_deleted, file_count);
+        let restore_title = restore_title(title_kind, all_created, all_deleted, file_count);
         let is_bulk = matches!(target_kind, SelectionTargetKind::Multiple);
         let is_file_or_bulk = !matches!(target_kind, SelectionTargetKind::Directory);
         let has_tracked = !all_created;
@@ -5930,7 +5920,7 @@ impl GitPanel {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let tree_view = GitPanelViewOptions::get(cx).tree_view;
+        let tree_view = self.view_mode.tree_state().is_some();
         let display_name = entry.display_name();
 
         let selected = self.selected_entry == Some(ix);
@@ -6041,7 +6031,7 @@ impl GitPanel {
                                     if click.modifiers().shift {
                                         this.stage_bulk(ix, stage_intent != StageIntent::Unstage, cx);
                                     } else {
-                                        let list_entry = if GitPanelViewOptions::get(cx).tree_view {
+                                        let list_entry = if tree_view {
                                             GitListEntry::TreeStatus(GitTreeStatusEntry { entry: entry.clone(), depth })
                                         } else {
                                             GitListEntry::Status(entry.clone())
@@ -6104,7 +6094,6 @@ impl GitPanel {
     ) -> AnyElement {
         let selected = self.selected_entry == Some(ix);
         let marked = self.marked_directories.contains(&entry.key);
-        let label_color = Color::Muted;
         let id: ElementId = ElementId::Name(format!("dir_{}_{}", entry.name, ix).into());
         let checkbox_id: ElementId = ElementId::Name(format!("dir_checkbox_{}_{}", entry.name, ix).into());
         let checkbox_wrapper_id: ElementId =
@@ -6152,6 +6141,13 @@ impl GitPanel {
             StageStatus::PartiallyStaged => ToggleState::Indeterminate,
         });
 
+        let is_module = entry.is_module;
+        // The end of a module's name tells it from the others.
+        let name = if is_module {
+            self.entry_label(entry.name.clone(), Color::Default).truncate_start()
+        } else {
+            self.entry_label(entry.name.clone(), Color::Muted).truncate()
+        };
         let name_row = h_flex()
             .min_w_0()
             .gap_1()
@@ -6167,7 +6163,12 @@ impl GitPanel {
 
                 [render_indicator(folder_indicators.icon, fallback_folder_icon)]
             }))
-            .child(self.entry_label(entry.name.clone(), label_color).truncate());
+            .child(div().min_w_0().child(name))
+            .child(
+                div()
+                    .flex_none()
+                    .child(Label::new(file_count_label(entry.file_count)).size(LabelSize::Small).color(Color::Muted)),
+            );
         h_flex()
             .id(id)
             .h(self.list_item_height())
@@ -6216,7 +6217,7 @@ impl GitPanel {
                                 Tooltip::simple("Conflicts marked as resolved", cx)
                             } else {
                                 let action = stage_intent.label(|| stage_status);
-                                Tooltip::simple(format!("{action} Folder"), cx)
+                                Tooltip::simple(format!("{action} {}", if is_module { "Module" } else { "Folder" }), cx)
                             }
                         }),
                 ),
@@ -7143,7 +7144,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::set_group_by_status))
             .on_action(cx.listener(Self::set_group_by_staging))
             .on_action(cx.listener(Self::set_group_by_changelist))
-            .on_action(cx.listener(Self::toggle_tree_view))
+            .on_action(cx.listener(Self::next_file_grouping))
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
@@ -7408,10 +7409,134 @@ mod tests {
         let files = vec![entry("tool/python/a.py"), entry("b.txt")];
         let rows = |depth| {
             let mut seen = FxHashSet::default();
-            TreeViewState::default().build_tree_entries(Section::Unversioned, depth, files.clone(), &mut seen)
+            TreeViewState::default().build_tree_entries(
+                Section::Unversioned,
+                depth,
+                files.clone(),
+                &Modules::new(),
+                &mut seen,
+            )
         };
         assert_eq!(describe(&rows(1)), ["  tool/python/", "    a.py", "  b.txt"]);
         assert_eq!(describe(&rows(0)), ["tool/python/", "  a.py", "b.txt"]);
+    }
+
+    fn paths(paths: &[&str]) -> Vec<RepoPath> {
+        paths.iter().map(|path| RepoPath::new(path).unwrap()).collect()
+    }
+
+    #[test]
+    fn test_module_rows_stand_for_the_files_under_them() {
+        let modules = [("", "shop"), ("pay", "shop.pay"), ("pay/src/main", "shop.pay.main")];
+        let modules = Modules::from(modules.map(|(folder, name)| (folder.to_string(), name.into())));
+        let files = ["pay/src/main/java/A.java", "pay/build.gradle", "docs/a.md", "b.txt"].map(entry).to_vec();
+        let section = Section::Changelist(1);
+        let mut state = TreeViewState::default();
+        let build = |state: &mut TreeViewState| {
+            state.build_tree_entries(section, 1, files.clone(), &modules, &mut FxHashSet::default())
+        };
+        let rows = build(&mut state);
+        assert_eq!(
+            describe(&rows),
+            [
+                "  shop/",
+                "    docs/",
+                "      a.md",
+                "    b.txt",
+                "  shop.pay/",
+                "    build.gradle",
+                "  shop.pay.main/",
+                "    java/",
+                "      A.java",
+            ]
+        );
+        let key = |path: &str| TreeKey { section, path: RepoPath::new(path).unwrap() };
+        let ticked = |path: &str| -> Vec<String> {
+            state.directory_descendants[&key(path)].iter().map(GitStatusEntry::display_name).collect()
+        };
+        // The root's folder holds every file, and `pay` those of `pay/src/main`: their rows don't.
+        assert_eq!(ticked(""), ["a.md", "b.txt"]);
+        assert_eq!(ticked("pay"), ["build.gradle"]);
+        assert_eq!(ticked("pay/src/main"), ["A.java"]);
+        // Every directory row counts and stands for exactly the files listed below it.
+        for (ix, (row, _)) in rows.iter().enumerate() {
+            let Some(directory) = row.directory_entry() else {
+                continue;
+            };
+            let below = rows[ix + 1..].iter().take_while(|(entry, _)| entry.depth() > directory.depth);
+            let below: Vec<GitStatusEntry> = below.filter_map(|(entry, _)| entry.status_entry().cloned()).collect();
+            assert_eq!(state.directory_descendants[&directory.key], below);
+            assert_eq!(directory.file_count, below.len());
+        }
+
+        // Collapsing one hides only its own rows, and it still stands for them.
+        state.expanded_dirs.insert(key("pay"), false);
+        let rows = build(&mut state);
+        let shown = describe(&rows);
+        assert!(!shown.contains(&"    build.gradle".to_string()) && shown.contains(&"      A.java".to_string()));
+        assert_eq!(state.directory_descendants[&key("pay")].len(), 1);
+
+        // Nothing is above a module, though its folder is in another's.
+        let entries: Vec<GitListEntry> = rows.into_iter().map(|(entry, _)| entry).collect();
+        let above = |name: &str| {
+            let is_named = |entry: &GitListEntry| {
+                entry.directory_entry().is_some_and(|directory| directory.name == name)
+                    || entry.status_entry().is_some_and(|status| status.display_name() == name)
+            };
+            ancestor_directories(&entries, entries.iter().position(is_named).unwrap())
+        };
+        assert_eq!(above("A.java"), [key("pay/src/main/java"), key("pay/src/main")]);
+        assert_eq!(above("shop.pay.main"), []);
+        assert_eq!(above("b.txt"), [key("")]);
+    }
+
+    #[test]
+    fn test_ancestor_directories_stop_at_the_header() {
+        let key = |section| TreeKey { section, path: RepoPath::new("a").unwrap() };
+        let mut entries = Vec::new();
+        for section in [Section::Changelist(1), Section::Unversioned] {
+            entries.push(GitListEntry::Header(GitHeaderEntry { header: section }));
+            let files = vec![entry("a/b.txt"), entry("c.txt")];
+            let rows = TreeViewState::default().build_tree_entries(
+                section,
+                1,
+                files,
+                &Modules::new(),
+                &mut FxHashSet::default(),
+            );
+            entries.extend(rows.into_iter().map(|(entry, _)| entry));
+        }
+        assert_eq!(entries.len(), 8);
+        assert_eq!(ancestor_directories(&entries, 6), [key(Section::Unversioned)]);
+        assert_eq!(ancestor_directories(&entries, 7), []);
+        assert_eq!(ancestor_directories(&entries, 2), [key(Section::Changelist(1))]);
+        assert_eq!(ancestor_directories(&entries, 99), []);
+    }
+
+    #[test]
+    fn test_ignorable_paths() {
+        let all = paths(&["a.md", "pay/new.md", "pay/src/main/A.java"]);
+        let path = |path: &str| RepoPath::new(path).unwrap();
+        let ignored = |folder: &str, shown: &[&str]| ignorable_paths(&path(folder), &paths(shown), &all);
+        assert_eq!(ignored("pay/src/main", &["pay/src/main/A.java"]), [(path("pay/src/main"), true)]);
+        // The folder has another module's new file in it.
+        assert_eq!(ignored("pay", &["pay/new.md"]), [(path("pay/new.md"), false)]);
+        // Never the whole repository.
+        assert_eq!(ignorable_paths(&path(""), &all, &all).len(), 3);
+        assert_eq!(ignored("", &["a.md"]), [(path("a.md"), false)]);
+    }
+
+    #[test]
+    fn test_view_mode_of_a_grouping() {
+        let collapsed = FxHashMap::from_iter([(
+            TreeKey { section: Section::Unversioned, path: RepoPath::new("a").unwrap() },
+            false,
+        )]);
+        for grouping in [FileGrouping::Module, FileGrouping::Directory] {
+            let mode = GitPanelViewMode::new(grouping, collapsed.clone());
+            assert_eq!(mode.tree_state().unwrap().expanded_dirs, collapsed);
+        }
+        assert!(GitPanelViewMode::new(FileGrouping::Flat, collapsed).tree_state().is_none());
     }
 
     #[test]

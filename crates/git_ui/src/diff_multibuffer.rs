@@ -76,6 +76,8 @@ use workspace::item::Item;
 use workspace::item::SaveOptions;
 
 use crate::conflict_view;
+use crate::file_grouping::FileGrouping;
+use crate::file_grouping::GlobalFileGrouping;
 use crate::git_panel::GitPanel;
 use crate::git_panel::GitStatusEntry;
 use crate::git_panel_view_options::GitPanelGroupBy;
@@ -155,13 +157,8 @@ impl DiffMultibuffer {
                 }
             });
 
-        cx.observe_global_in::<GitPanelViewOptions>(window, |this, window, cx| {
-            this._task = window.spawn(cx, {
-                let this = cx.weak_entity();
-                async |cx| Self::refresh(this, cx).await
-            })
-        })
-        .detach();
+        cx.observe_global_in::<GitPanelViewOptions>(window, Self::list_options_changed).detach();
+        cx.observe_global_in::<GlobalFileGrouping>(window, Self::list_options_changed).detach();
 
         let task = window.spawn(cx, {
             let this = cx.weak_entity();
@@ -532,6 +529,13 @@ impl DiffMultibuffer {
         );
     }
 
+    fn list_options_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._task = window.spawn(cx, {
+            let this = cx.weak_entity();
+            async |cx| Self::refresh(this, cx).await
+        });
+    }
+
     pub(crate) async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
         let entries = this.update(cx, |this, cx| {
             let (repo, buffers_to_load) = this.branch_diff.update(cx, |branch_diff, cx| {
@@ -798,7 +802,7 @@ pub(crate) fn project_diff_path_key(repo: &Repository, repo_path: &RepoPath, sta
     } else {
         TRACKED_SORT_PREFIX
     };
-    let path = project_diff_sort_path(repo_path, view_options.tree_view, view_options.sort_by);
+    let path = project_diff_sort_path(repo_path, FileGrouping::get(cx) != FileGrouping::Flat, view_options.sort_by);
     PathKey::with_sort_prefix(sort_prefix, path)
 }
 

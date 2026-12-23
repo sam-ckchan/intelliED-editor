@@ -18,19 +18,12 @@ pub enum GitPanelGroupBy {
     Staging,
 }
 
-/// How the git panel and the project diff list changed files. Session-wide and
-/// not persisted: every window starts with the tree view grouped by changelist.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// How the git panel and the project diff list changed files, besides `FileGrouping`. Session-wide and
+/// not persisted: every window starts grouped by changelist.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitPanelViewOptions {
     pub sort_by: GitPanelSortBy,
     pub group_by: GitPanelGroupBy,
-    pub tree_view: bool,
-}
-
-impl Default for GitPanelViewOptions {
-    fn default() -> Self {
-        Self { sort_by: GitPanelSortBy::Path, group_by: GitPanelGroupBy::Changelist, tree_view: true }
-    }
 }
 
 impl Global for GitPanelViewOptions {}
@@ -59,14 +52,10 @@ mod tests {
     use super::GitPanelViewOptions;
 
     #[test]
-    fn test_default_is_tree_grouped_by_changelist() {
+    fn test_default_is_grouped_by_changelist() {
         assert_eq!(
             GitPanelViewOptions::default(),
-            GitPanelViewOptions {
-                sort_by: GitPanelSortBy::Path,
-                group_by: GitPanelGroupBy::Changelist,
-                tree_view: true
-            }
+            GitPanelViewOptions { sort_by: GitPanelSortBy::Path, group_by: GitPanelGroupBy::Changelist }
         );
     }
 }

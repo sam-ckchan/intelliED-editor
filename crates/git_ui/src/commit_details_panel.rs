@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,10 +86,13 @@ use ui::prelude::h_flex;
 use ui::prelude::v_flex;
 use util::ResultExt;
 
+use crate::file_grouping::ChangedFile;
+use crate::file_grouping::FileGroup;
 use crate::file_grouping::FileGrouping;
 use crate::file_grouping::Modules;
+use crate::file_grouping::file_count_label;
 use crate::file_grouping::find_modules;
-use crate::file_grouping::module_of;
+use crate::file_grouping::group_files;
 use crate::git_graph;
 use crate::git_graph::ToggleChangedFilesView;
 use crate::git_graph::format_timestamp;
@@ -1089,6 +1091,12 @@ struct ChangedFileEntry {
     repo_path: RepoPath,
 }
 
+impl ChangedFile for ChangedFileEntry {
+    fn repo_path(&self) -> &RepoPath {
+        &self.repo_path
+    }
+}
+
 impl ChangedFileEntry {
     fn from_commit_file(file: &CommitFile) -> Self {
         let file_name: SharedString = file.path.file_name().map(|n| n.to_string()).unwrap_or_default().into();
@@ -1233,20 +1241,8 @@ pub(crate) fn changed_file_row(
         .active(|style| style.bg(colors.ghost_element_active))
 }
 
-fn file_count_label(count: usize) -> String {
-    if count == 1 { "1 file".to_string() } else { format!("{count} files") }
-}
-
 fn changed_file_row_indent(depth: usize) -> Pixels {
     px(depth as f32 * TREE_INDENT)
-}
-
-#[derive(Default)]
-struct ChangedFileTreeNode {
-    name: SharedString,
-    path: Option<RepoPath>,
-    children: BTreeMap<SharedString, ChangedFileTreeNode>,
-    files: Vec<ChangedFileEntry>,
 }
 
 /// Folders containing `path`, outermost first.
@@ -1279,122 +1275,39 @@ fn revealed_entry_index(
 
 /// The rows of the files grouped by folder, or by module first where `modules` has any.
 fn build_changed_file_tree_entries(
-    mut files: Vec<ChangedFileEntry>,
+    files: Vec<ChangedFileEntry>,
     modules: &Modules,
     expanded_dirs: &FxHashMap<RepoPath, bool>,
 ) -> Vec<ChangedFileTreeEntry> {
-    files.sort_by(|a, b| a.repo_path.cmp(&b.repo_path));
-    if modules.is_empty() {
-        return flatten_changed_file_tree(&changed_file_tree(files, ""), 0, expanded_dirs);
-    }
-
-    let mut files_by_module: BTreeMap<String, Vec<ChangedFileEntry>> = BTreeMap::new();
-    for file in files {
-        let module = module_of(file.repo_path.as_unix_str(), modules).unwrap_or_default().to_string();
-        files_by_module.entry(module).or_default().push(file);
-    }
-    let mut entries = Vec::new();
-    for (module, files) in files_by_module {
-        let Ok(path) = RepoPath::new(&module) else {
-            continue;
-        };
-        let expanded = *expanded_dirs.get(&path).unwrap_or(&true);
-        entries.push(ChangedFileTreeEntry::Directory(ChangedFileDirectoryEntry {
-            path,
-            name: modules.get(&module).cloned().unwrap_or_default(),
-            depth: 0,
-            expanded,
-            file_count: files.len(),
-            is_module: true,
-        }));
-        if expanded {
-            entries.extend(flatten_changed_file_tree(&changed_file_tree(files, &module), 1, expanded_dirs));
-        }
-    }
-    entries
+    let (groups, files) = group_files(files, modules);
+    flatten_changed_files(groups, files, 0, expanded_dirs)
 }
 
-/// The folders of `files`, which are all in `base`, from there on.
-fn changed_file_tree(files: Vec<ChangedFileEntry>, base: &str) -> ChangedFileTreeNode {
-    let mut root = ChangedFileTreeNode::default();
-    let base_depth = base.split('/').filter(|part| !part.is_empty()).count();
-    for file in files {
-        let components: Vec<String> = file.repo_path.components().skip(base_depth).map(String::from).collect();
-        let mut current = &mut root;
-        let mut current_path = base.to_string();
-        for component in &components[..components.len().saturating_sub(1)] {
-            if !current_path.is_empty() {
-                current_path.push('/');
-            }
-            current_path.push_str(component);
-
-            let Ok(dir_path) = RepoPath::new(&current_path) else {
-                continue;
-            };
-            let component = SharedString::from(component.clone());
-            current = current.children.entry(component.clone()).or_insert_with(|| ChangedFileTreeNode {
-                name: component,
-                path: Some(dir_path),
-                ..Default::default()
-            });
-        }
-        current.files.push(file);
-    }
-    root
-}
-
-impl ChangedFileTreeNode {
-    fn file_count(&self) -> usize {
-        self.files.len() + self.children.values().map(Self::file_count).sum::<usize>()
-    }
-}
-
-fn flatten_changed_file_tree(
-    node: &ChangedFileTreeNode,
+fn flatten_changed_files(
+    groups: Vec<FileGroup<ChangedFileEntry>>,
+    files: Vec<ChangedFileEntry>,
     depth: usize,
     expanded_dirs: &FxHashMap<RepoPath, bool>,
 ) -> Vec<ChangedFileTreeEntry> {
     let mut entries = Vec::new();
-
-    for child in node.children.values() {
-        let (terminal, name) = compact_changed_file_directory_chain(child);
-        let Some(path) = terminal.path.clone().or_else(|| child.path.clone()) else {
-            continue;
-        };
-        let expanded = *expanded_dirs.get(&path).unwrap_or(&true);
+    for group in groups {
+        let expanded = *expanded_dirs.get(&group.path).unwrap_or(&true);
+        let file_count = group.file_count();
         entries.push(ChangedFileTreeEntry::Directory(ChangedFileDirectoryEntry {
-            path,
-            name,
+            path: group.path,
+            name: group.name,
             depth,
             expanded,
-            file_count: terminal.file_count(),
-            is_module: false,
+            file_count,
+            is_module: group.is_module,
         }));
-
         if expanded {
-            entries.extend(flatten_changed_file_tree(terminal, depth + 1, expanded_dirs));
+            entries.extend(flatten_changed_files(group.groups, group.files, depth + 1, expanded_dirs));
         }
     }
-
-    entries.extend(
-        node.files.iter().cloned().map(|entry| ChangedFileTreeEntry::File(ChangedFileTreeStatusEntry { entry, depth })),
-    );
     entries
-}
-
-fn compact_changed_file_directory_chain(mut node: &ChangedFileTreeNode) -> (&ChangedFileTreeNode, SharedString) {
-    let mut parts = vec![node.name.clone()];
-    while node.files.is_empty() && node.children.len() == 1 {
-        let Some(child) = node.children.values().next() else {
-            continue;
-        };
-        if child.path.is_none() {
-            break;
-        }
-        parts.push(child.name.clone());
-        node = child;
-    }
-    (node, SharedString::from(parts.join("/")))
+        .extend(files.into_iter().map(|entry| ChangedFileTreeEntry::File(ChangedFileTreeStatusEntry { entry, depth })));
+    entries
 }
 
 #[cfg(test)]
@@ -1577,12 +1490,6 @@ mod tests {
             describe(&tree),
             ["dir shop 1", "dir shop.pay 1", "  file build.gradle", "dir shop.pay.main 2", "  dir java/app 2"]
         );
-    }
-
-    #[test]
-    fn test_file_count_label() {
-        assert_eq!(super::file_count_label(1), "1 file");
-        assert_eq!(super::file_count_label(2), "2 files");
     }
 
     #[test]
