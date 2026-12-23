@@ -2265,6 +2265,16 @@ impl GitStore {
         Some(status.status)
     }
 
+    /// Whether the buffer's file has lines in HEAD for git to blame, as far as the status tells: an ignored
+    /// file has none either, but isn't listed there.
+    pub fn is_committed(&self, buffer_id: BufferId, cx: &App) -> bool {
+        self.repository_and_path_for_buffer_id(buffer_id, cx).is_some_and(|(repository, path)| {
+            let repository = repository.read(cx);
+            repository.head_commit.is_some()
+                && !repository.status_for_path(&path).is_some_and(|entry| entry.status.is_created())
+        })
+    }
+
     pub fn repository_and_path_for_buffer_id(
         &self,
         buffer_id: BufferId,

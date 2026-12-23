@@ -35,8 +35,7 @@ repository's `$PATH`; if none is found, the repository is not opened.
 - No inline blame: the cursor-line blame (end of line or status bar), the
   `git.inline_blame` settings, `editor::ToggleGitBlameInline` and the "Inline
   Git Blame" menu toggle are removed. The `editor::BlameHover` cursor popover
-  is removed too. The only blame UI is the gutter (`git::Blame`, menu entry
-  "Git Blame").
+  is removed too. The only blame UI is the gutter (`git::Blame`), see "Blame".
 - The diff base is always HEAD: gutter hunks, file status colours and
   `git::Diff` show working changes. The `git.diff_base` setting, the
   `git::DiffHead`/`git::ToggleDiffBase` actions and the "Diff Against Default
@@ -510,6 +509,14 @@ them.
 
 ## Blame
 
+- "Annotate with Git Blame" (IntelliJ's name) is in the menu of a right click in the gutter and in the text,
+  next to "View File History". While the annotations show, both offer "Close Annotations", as does the menu of
+  an annotation; Escape closes them too. Not a "Git" submenu as in IntelliJ: menus here are flat.
+- The column shows the day and the author, as in IntelliJ, the day in the commit's colour so that lines of one
+  commit stand out. Hash, email and message are in the tooltip; a click opens the commit at the file.
+- The item is disabled for files without a committed version: outside a repository, without any commit,
+  untracked or newly added. Where the status doesn't tell (an ignored file), a message says that no line is
+  committed and the annotations close.
 - The gutter blames a file once at HEAD and keeps that (with HEAD's text) while
   it is open; edits, saves and status changes only map it through a line diff
   in memory, so git runs again only when HEAD moves. Changed lines show no

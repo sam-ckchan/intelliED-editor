@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use anyhow::Context as _;
 use editor::BlameRenderer;
@@ -28,6 +29,9 @@ use gpui::prelude::ParentElement;
 use gpui::prelude::StatefulInteractiveElement;
 use gpui::prelude::Styled;
 use project::git_store::Repository;
+use time::UtcOffset;
+use time::format_description;
+use time::format_description::BorrowedFormatItem;
 use ui::ContextMenu;
 use ui::prelude::ActiveTheme;
 use ui::prelude::AnyElement;
@@ -59,7 +63,7 @@ impl BlameRenderer for GitBlameRenderer {
     }
 
     fn blame_entry_non_text_width(&self, window: &Window, _cx: &App) -> Pixels {
-        GIT_BLAME_GUTTER_MARGIN.to_pixels(window.rem_size()) + GIT_BLAME_GUTTER_GAP.to_pixels(window.rem_size()) * 2.
+        GIT_BLAME_GUTTER_MARGIN.to_pixels(window.rem_size()) + GIT_BLAME_GUTTER_GAP.to_pixels(window.rem_size())
     }
 
     fn render_blame_entry(
@@ -76,8 +80,7 @@ impl BlameRenderer for GitBlameRenderer {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let relative_timestamp = blame_entry_relative_timestamp(&blame_entry);
-        let short_commit_id = blame_entry.sha.display_short();
+        let date = blame_entry_date(&blame_entry, UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
         let is_highlighted =
@@ -91,13 +94,12 @@ impl BlameRenderer for GitBlameRenderer {
                         .id(("blame", ix))
                         .w_full()
                         .gap_2()
-                        .justify_between()
                         .font(style.font())
                         .line_height(style.line_height)
                         .text_color(cx.theme().status().hint)
                         .when(is_highlighted, |this| this.bg(cx.theme().colors().element_selected))
-                        .child(h_flex().gap_2().child(div().text_color(sha_color).child(short_commit_id)).child(name))
-                        .child(relative_timestamp)
+                        .child(div().text_color(sha_color).child(date))
+                        .child(name)
                         .hover(|style| style.bg(cx.theme().colors().element_hover))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Right, {
@@ -196,7 +198,7 @@ fn deploy_blame_entry_context_menu(
     cx: &mut App,
 ) {
     let highlighted_sha = editor.read(cx).blame().and_then(|blame| blame.read(cx).highlighted_sha());
-    let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
+    let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
         let sha = format!("{}", blame_entry.sha);
         let blame_revision = blame_entry.revision_target(highlighted_sha);
         let blame_previous_revision = blame_entry.previous_revision_target();
@@ -233,6 +235,11 @@ fn deploy_blame_entry_context_menu(
                         cx,
                     );
                 })
+            })
+            .separator()
+            .entry("Close Annotations", Some(Box::new(git::Blame)), {
+                let editor = editor.clone();
+                move |window, cx| editor.update(cx, |editor, cx| editor.toggle_git_blame(&git::Blame, window, cx))
             })
     });
 
@@ -350,17 +357,36 @@ fn existing_blame_editor(
     })
 }
 
-fn blame_entry_relative_timestamp(blame_entry: &BlameEntry) -> String {
-    match blame_entry.author_offset_date_time() {
-        Ok(timestamp) => {
-            let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-            time_format::format_localized_timestamp(
-                timestamp,
-                time::OffsetDateTime::now_utc(),
-                local_offset,
-                time_format::TimestampFormat::Relative,
-            )
-        }
-        Err(_) => "Error parsing date".to_string(),
+/// The day the line was written, always as wide, so that the authors line up.
+fn blame_entry_date(blame_entry: &BlameEntry, offset: UtcOffset) -> String {
+    static FORMAT: LazyLock<Vec<BorrowedFormatItem<'static>>> =
+        LazyLock::new(|| format_description::parse("[day] [month repr:short] [year]").unwrap_or_default());
+    blame_entry
+        .author_offset_date_time()
+        .ok()
+        .and_then(|time| time.to_offset(offset).format(&*FORMAT).ok())
+        .unwrap_or_else(|| "no date".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_blame_entry_date() {
+        let entry = |timezone: &str| {
+            let entry = json!({
+                "sha": "a".repeat(40), "range": 0..1, "original_line_number": 1, "filename": "a",
+                // 2024-03-01 23:30 UTC
+                "author_time": 1_709_335_800, "author_tz": timezone,
+            });
+            serde_json::from_value::<BlameEntry>(entry).unwrap()
+        };
+        let late = entry("+0000");
+        assert_eq!(blame_entry_date(&late, UtcOffset::UTC), "01 Mar 2024");
+        assert_eq!(blame_entry_date(&late, UtcOffset::from_hms(8, 0, 0).unwrap()), "02 Mar 2024");
+        assert_eq!(blame_entry_date(&entry("?"), UtcOffset::UTC), "no date");
     }
 }

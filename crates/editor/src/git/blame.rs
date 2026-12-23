@@ -119,6 +119,8 @@ pub struct GitBlame {
     focused: bool,
     changed_while_blurred: bool,
     user_triggered: bool,
+    /// What the first run found, once it is done.
+    found_commits: Option<bool>,
     regenerate_on_edit_task: Task<Result<()>>,
     _regenerate_subscriptions: Vec<Subscription>,
     kind: GitBlameKind,
@@ -260,6 +262,7 @@ impl GitBlame {
             user_triggered,
             focused,
             changed_while_blurred: false,
+            found_commits: None,
             task: Task::ready(Ok(())),
             regenerate_on_edit_task: Task::ready(Ok(())),
             _regenerate_subscriptions: vec![multi_buffer_subscription, project_subscription, git_store_subscription],
@@ -297,6 +300,7 @@ impl GitBlame {
             task: Task::ready(Ok(())),
             focused: true,
             changed_while_blurred: false,
+            found_commits: Some(true),
             user_triggered: true,
             regenerate_on_edit_task: Task::ready(Ok(())),
             _regenerate_subscriptions: Vec::new(),
@@ -324,6 +328,11 @@ impl GitBlame {
 
     pub fn has_generated_entries(&self) -> bool {
         !self.buffers.is_empty()
+    }
+
+    /// Whether the first run is done and found no commit for any line.
+    pub fn found_nothing(&self) -> bool {
+        self.found_commits == Some(false)
     }
 
     pub fn details_for_entry(&self, buffer: BufferId, entry: &BlameEntry) -> Option<ParsedCommitMessage> {
@@ -609,6 +618,19 @@ impl GitBlame {
                         },
                     );
                 }
+                if this.found_commits.is_none() {
+                    let found = this.buffers.values().any(|buffer| has_commits(&buffer.entries));
+                    this.found_commits = Some(found);
+                    if !found && this.user_triggered && all_errors.is_empty() {
+                        this.project.update(cx, |_, cx| {
+                            cx.emit(project::Event::Toast {
+                                notification_id: "git-blame".into(),
+                                message: "Nothing to annotate: no line of this file is committed".into(),
+                                link: None,
+                            })
+                        });
+                    }
+                }
                 cx.notify();
                 if !all_errors.is_empty() {
                     this.project.update(cx, |_, cx| {
@@ -659,6 +681,10 @@ fn parse_commit_details(
     (commit_details, commit_tag_names)
 }
 
+fn has_commits(entries: &SumTree<GitBlameEntry>) -> bool {
+    entries.iter().any(|entry| entry.blame.is_some())
+}
+
 fn build_blame_entry_sum_tree(entries: Vec<BlameEntry>, max_row: u32) -> SumTree<GitBlameEntry> {
     let mut current_row = 0;
     let mut entries = SumTree::from_iter(
@@ -682,4 +708,31 @@ fn build_blame_entry_sum_tree(entries: Vec<BlameEntry>, max_row: u32) -> SumTree
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_blame_entries_cover_every_row() {
+        let entry = |range: Range<u32>| {
+            let sha = "a".repeat(40);
+            let entry = json!({ "sha": sha, "range": range, "original_line_number": 1, "filename": "a" });
+            serde_json::from_value::<BlameEntry>(entry).unwrap()
+        };
+        let tree = build_blame_entry_sum_tree(vec![entry(1..3), entry(4..5)], 6);
+        let rows: Vec<_> = tree.iter().map(|entry| (entry.rows, entry.blame.is_some())).collect();
+        assert_eq!(rows, [(1, false), (2, true), (1, false), (1, true), (2, false)]);
+        assert!(has_commits(&tree));
+
+        // An untracked file: rows, but no commit.
+        let tree = build_blame_entry_sum_tree(Vec::new(), 2);
+        assert_eq!(tree.summary().rows, 3);
+        assert!(!has_commits(&tree));
+    }
 }

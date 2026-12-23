@@ -309,6 +309,16 @@ impl Editor {
         self.buffer.update(cx, |buffer, cx| buffer.expand_diff_hunks(ranges, cx))
     }
 
+    /// The label of the menu item that toggles the annotations, and whether it can be used in the buffer.
+    pub(super) fn annotations_menu_item(&self, buffer_id: Option<BufferId>, cx: &App) -> (&'static str, bool) {
+        let can_annotate = self.blame().is_some_and(|blame| blame.read(cx).is_static())
+            || self
+                .project()
+                .zip(buffer_id)
+                .is_some_and(|(project, buffer_id)| project.read(cx).git_store().read(cx).is_committed(buffer_id, cx));
+        annotations_menu_item(self.show_git_blame_gutter, can_annotate)
+    }
+
     pub fn toggle_git_blame(&mut self, _: &::git::Blame, window: &mut Window, cx: &mut Context<Self>) {
         self.show_git_blame_gutter = !self.show_git_blame_gutter;
 
@@ -727,7 +737,13 @@ impl Editor {
 
             let project = project.clone();
             let blame = cx.new(|cx| GitBlame::new(self.buffer.clone(), project, user_triggered, focused, cx));
-            self.blame_subscription = Some(cx.observe_in(&blame, window, |_, _, _, cx| cx.notify()));
+            self.blame_subscription = Some(cx.observe_in(&blame, window, |editor, blame, _, cx| {
+                if blame.read(cx).found_nothing() {
+                    editor.show_git_blame_gutter = false;
+                    editor.blame = None;
+                }
+                cx.notify();
+            }));
             self.blame = Some(blame);
         }
     }
@@ -1201,5 +1217,22 @@ impl Editor {
                 }
             });
         })
+    }
+}
+
+/// IntelliJ's names. What is shown can always be closed.
+const fn annotations_menu_item(shown: bool, can_annotate: bool) -> (&'static str, bool) {
+    if shown { ("Close Annotations", true) } else { ("Annotate with Git Blame", can_annotate) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_annotations_menu_item() {
+        assert_eq!(annotations_menu_item(false, true), ("Annotate with Git Blame", true));
+        assert_eq!(annotations_menu_item(false, false), ("Annotate with Git Blame", false));
+        assert_eq!(annotations_menu_item(true, false), ("Close Annotations", true));
     }
 }

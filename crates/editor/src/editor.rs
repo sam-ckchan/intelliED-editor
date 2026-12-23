@@ -3519,7 +3519,11 @@ impl Editor {
         let weak_editor = cx.weak_entity();
         let focus_handle = self.focus_handle(cx);
 
-        let git_blame_msg = if self.show_git_blame_gutter { "Close Git Blame" } else { "Open Git Blame" };
+        let snapshot = self.display_snapshot(cx);
+        let row_start = display_row.as_display_point().to_point(&snapshot);
+        let buffer_id =
+            snapshot.buffer_snapshot().point_to_buffer_point(row_start).map(|(buffer, _)| buffer.buffer_id());
+        let (annotations_label, can_annotate) = self.annotations_menu_item(buffer_id, cx);
 
         let clear_runnable_task_status =
             self.runnable_task_key_for_display_row(display_row, window, cx).filter(|(buffer_id, buffer_row)| {
@@ -3545,16 +3549,7 @@ impl Editor {
                     })
                     .separator()
                 })
-                .entry(git_blame_msg, Some(Blame.boxed_clone()), {
-                    let weak_editor = weak_editor.clone();
-                    move |window, cx| {
-                        weak_editor
-                            .update(cx, |this, cx| {
-                                this.toggle_git_blame(&Blame, window, cx);
-                            })
-                            .log_err();
-                    }
-                })
+                .action_disabled_when(!can_annotate, annotations_label, Blame.boxed_clone())
                 .entry("Copy File Location", Some(CopyFileLocation.boxed_clone()), {
                     move |_window, cx| {
                         weak_editor
@@ -8444,11 +8439,9 @@ impl EditorSnapshot {
 
             let git_blame_entries_width = self.git_blame_gutter_max_author_length.map(|max_author_length| {
                 let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
-                const MAX_RELATIVE_TIMESTAMP: &str = "2 years, 11 months ago";
+                const DATE: &str = "31 Dec 2026";
 
-                let max_char_count = max_author_length.min(renderer.max_author_length())
-                    + ::git::SHORT_SHA_LENGTH
-                    + MAX_RELATIVE_TIMESTAMP.len();
+                let max_char_count = max_author_length.min(renderer.max_author_length()) + DATE.len();
 
                 ch_advance * max_char_count + renderer.blame_entry_non_text_width(window, cx)
             });

@@ -211,14 +211,11 @@ pub fn deploy_context_menu(
 
         let focus = window.focused(cx);
         let has_reveal_target = editor.target_file(cx).is_some();
-        let has_git_repo = buffer.anchor_to_buffer_anchor(anchor).is_some_and(|(buffer_anchor, _)| {
-            project
-                .read(cx)
-                .git_store()
-                .read(cx)
-                .repository_and_path_for_buffer_id(buffer_anchor.buffer_id, cx)
-                .is_some()
+        let buffer_id = buffer.anchor_to_buffer_anchor(anchor).map(|(buffer_anchor, _)| buffer_anchor.buffer_id);
+        let has_git_repo = buffer_id.is_some_and(|buffer_id| {
+            project.read(cx).git_store().read(cx).repository_and_path_for_buffer_id(buffer_id, cx).is_some()
         });
+        let (annotations_label, can_annotate) = editor.annotations_menu_item(buffer_id, cx);
 
         let format_selections = window.is_action_available(&FormatSelections, cx);
         let can_edit = !editor.read_only(cx);
@@ -260,6 +257,7 @@ pub fn deploy_context_menu(
                 .when(can_preview, |builder| builder.action("Open Preview", Box::new(OpenPreview)))
                 .action_disabled_when(!has_reveal_target, "Open in Terminal", Box::new(OpenInTerminal))
                 .action_disabled_when(!has_git_repo, "View File History", Box::new(git::FileHistory))
+                .action_disabled_when(!can_annotate, annotations_label, Box::new(git::Blame))
                 .when_some(minimap_label, |menu, label| menu.separator().action(label, Box::new(ToggleMinimap)));
             match focus {
                 Some(focus) => builder.context(focus),
