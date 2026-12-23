@@ -289,9 +289,15 @@
 - Go to definition (cmd-click, cmd-hover underline) resolves names without a
   server (`project::java_navigation`), from the `package` / `import` lines:
   explicit imports, nested types (`Outer.Inner`, an import of a nested type),
-  types declared in the same file, the same package, then wildcard imports.
-  `Type.member` and static imports resolve the member (method, field, enum
-  constant) declared in that type.
+  types declared in the same file, the same package, then wildcard imports and
+  `java.lang`. `Type.member` and static imports resolve the member (method,
+  field, constant, enum constant, nested type) declared in that type. Comments
+  are blanked first, so prose never reads as a declaration.
+  - Overloads are told apart by the number of arguments only; what is left
+    opens as a list.
+  - A bare ALL_CAPS name that isn't imported is a constant first (in this file,
+    then of `import static X.*` classes and supertypes), but may also be a type
+    of that name.
   - `variable.member` goes through the variable's declared type: the nearest
     field, parameter, local, for-each, catch or pattern declaration of that
     name before the click (else the first after it, a field declared below),
@@ -300,9 +306,9 @@
     the file); a bare name that isn't a call and has a declaration in the file
     jumps to that local, parameter or field.
   - A member not declared in its type is looked up in what the type extends
-    or implements, resolved with that file's imports, nearest first (at most 16
-    types visited). Chained calls (`a.b().c()`) are not resolved: they need
-    type inference.
+    or implements (`Enum` and `Record` included), resolved with that file's
+    imports, nearest first (at most 24 types visited), and last in `Object`.
+    Chained calls (`a.b().c()`) are not resolved: they need type inference.
   - A fully qualified name is looked up as `<package path>/<Class>.java` under
     every project `src/<set>/java` folder (found in the worktrees, the file
     checked on disk since deep folders outside a git repository are scanned
@@ -310,8 +316,14 @@
     under sibling repositories of the project's folders,
     `../<repo>/<module>/src/main/java` or `../<repo>/src/main/java`: a local
     clone of a dependency, such as core-ng next to ub-project, is found with no
-    configuration. `java.*`, `javax.*`, `jdk.*` have no source and resolve to
-    nothing.
+    configuration.
+  - The JDK's own classes (`java.*`, `javax.*`, `jdk.*`, …) come from its
+    `lib/src.zip`: the clicked class alone is taken out with `unzip` (~10 ms)
+    into `~/.cache/intelliED/jdk-sources/jdk-<version>/`, which opens as a
+    read-only library. The JDK is `JAVA_HOME`, else macOS's default
+    (`/usr/libexec/java_home`), else any installed one with sources; the
+    project's toolchain version is not read. Libraries from Maven without a
+    local clone resolve to nothing.
   - The declaration inside the file comes from its outline, so the cursor lands
     on the type or member name. Buffers opened for this are parsed at once
     (they would otherwise defer parsing until shown).

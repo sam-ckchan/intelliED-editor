@@ -2,12 +2,16 @@
 //! name is resolved through the file's `package` and `import` lines to a fully qualified class
 //! name, which is looked up as `<source root>/<package path>/<Class>.java` in the project's
 //! `src/<set>/java` folders, then in sibling repositories (a local clone of a library, such as
-//! core-ng next to the project). The declaration inside the file comes from its outline.
+//! core-ng next to the project), then in the installed JDK's `lib/src.zip`. The declaration inside
+//! the file comes from its outline.
 
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use gpui::AppContext as _;
@@ -35,8 +39,16 @@ pub(crate) enum Reference {
     /// A member (method, field, enum constant) of a type given by candidate names.
     Member { types: Vec<String>, member: String },
     /// A name declared in this file: a member of one of its types (found through the file's
-    /// outline, then its supertypes), or a local variable or parameter declared at `local`.
-    InFile { member: String, local: Option<Range<usize>> },
+    /// outline, then `otherwise`, then its supertypes), or a local variable or parameter declared
+    /// at `local`.
+    InFile { member: String, local: Option<Range<usize>>, otherwise: Vec<Lookup> },
+}
+
+/// One step of a lookup: a type by its candidate names, or that type's `member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Lookup {
+    pub types: Vec<String>,
+    pub member: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -79,6 +91,84 @@ fn is_identifier_char(c: char) -> bool {
 
 fn starts_upper(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// How many arguments or parameters the parenthesised list at the start of `text` has, or `None`
+/// if there is no list. `generics`: `<A, B>` is one type, as in a declaration.
+fn list_length(text: &str, generics: bool) -> Option<usize> {
+    let mut depth = 0;
+    let mut commas = 0;
+    let mut empty = true;
+    let mut quote = None;
+    let mut chars = text.trim_start().strip_prefix('(')?.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote.is_some() => _ = chars.next(),
+            _ if quote.is_some() => quote = quote.filter(|quote| *quote != c),
+            '"' | '\'' => quote = Some(c),
+            ')' if depth == 0 => return Some(if empty { 0 } else { commas + 1 }),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' if generics => depth += 1,
+            '>' if generics => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+        empty &= c.is_whitespace();
+    }
+    None
+}
+
+/// `ID`, `MAX_VALUE`: a constant by convention, though also a type's name at times (`UUID`).
+fn is_all_caps(name: &str) -> bool {
+    starts_upper(name) && !name.contains(char::is_lowercase)
+}
+
+/// `source` with its comments blanked by spaces, so that every offset stays the same: prose such as
+/// "the class String" must not read as a declaration.
+pub(crate) fn blank_comments(source: &str) -> String {
+    let mut text = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(c) = rest.chars().next() {
+        let quoted = |quote: &str| {
+            let mut from = quote.len();
+            loop {
+                let Some(index) = rest[from..].find(['\\', '"', '\'', '\n']).map(|index| from + index) else {
+                    return rest.len();
+                };
+                if rest[index..].starts_with(quote) {
+                    return index + quote.len();
+                }
+                match rest.as_bytes()[index] {
+                    b'\\' => from = index + 1 + rest[index + 1..].chars().next().map_or(0, char::len_utf8),
+                    // An unterminated literal ends with its line; a text block spans lines.
+                    b'\n' if quote.len() == 1 => return index,
+                    _ => from = index + 1,
+                }
+            }
+        };
+        let (length, is_comment) = if rest.starts_with("//") {
+            (rest.find('\n').unwrap_or(rest.len()), true)
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            (comment.find("*/").map_or(rest.len(), |end| end + 4), true)
+        } else if rest.starts_with("\"\"\"") {
+            (quoted("\"\"\""), false)
+        } else if c == '"' {
+            (quoted("\""), false)
+        } else if c == '\'' {
+            (quoted("'"), false)
+        } else {
+            (c.len_utf8(), false)
+        };
+        let (token, after) = rest.split_at(length);
+        if is_comment {
+            text.extend(token.bytes().map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
+        } else {
+            text.push_str(token);
+        }
+        rest = after;
+    }
+    text
 }
 
 /// The identifier at `offset` with the dotted names before it (`a.b.C`, `Outer.Inner`,
@@ -129,7 +219,7 @@ fn declared_types(source: &str) -> Vec<&str> {
 }
 
 /// Candidate fully qualified names for a simple type `name` used in a file, best first:
-/// an explicit import, a type in the same package, then each wildcard import.
+/// an explicit import, a type in the same package, then each wildcard import and `java.lang`.
 pub(crate) fn type_candidates(header: &Header, source: &str, name: &str) -> Vec<String> {
     if let Some(import) = header.imports.iter().find(|import| import.rsplit('.').next() == Some(name)) {
         return vec![import.clone()];
@@ -146,6 +236,7 @@ pub(crate) fn type_candidates(header: &Header, source: &str, name: &str) -> Vec<
     }
     candidates.push(format!("{package}{name}"));
     candidates.extend(header.wildcards.iter().map(|wildcard| format!("{wildcard}.{name}")));
+    candidates.push(format!("java.lang.{name}"));
     candidates.dedup();
     candidates
 }
@@ -179,17 +270,13 @@ pub(crate) fn reference(
             Some(vec![qualifier.join(".")])
         }
     };
-    if starts_upper(clicked) {
-        if qualifier.is_empty() {
-            return Some(Reference::Type(type_candidates(header, source, clicked)));
-        }
-        if qualifier.iter().all(|segment| !starts_upper(segment)) {
+    if starts_upper(clicked) && !qualifier.is_empty() && qualifier.iter().all(|segment| !starts_upper(segment)) {
+        // A fully qualified name, or `this.CONSTANT` / `variable.CONSTANT`.
+        if qualifier.len() > 1 || !is_all_caps(clicked) {
             return Some(Reference::Type(vec![segments.join(".")]));
         }
-        let types = qualifier_types()?;
-        return Some(Reference::Type(types.into_iter().map(|fqcn| format!("{fqcn}.{clicked}")).collect()));
     }
-    // `Type.member` (a static call, a constant or an enum constant).
+    // `Type.member`: a static call, a constant, an enum constant or a nested type.
     if qualifier.last().is_some_and(|segment| starts_upper(segment)) {
         return Some(Reference::Member { types: qualifier_types()?, member: clicked.clone() });
     }
@@ -201,9 +288,15 @@ pub(crate) fn reference(
         let (class, member) = import.rsplit_once('.')?;
         return Some(Reference::Member { types: vec![class.to_string()], member: member.to_string() });
     }
+    let imported = header.imports.iter().any(|import| import.rsplit('.').next() == Some(clicked.as_str()));
+    if qualifier.is_empty() && starts_upper(clicked) && (imported || !is_all_caps(clicked)) {
+        return Some(Reference::Type(type_candidates(header, source, clicked)));
+    }
     match qualifier {
         // `this.field`, `this.method()`.
-        [this] if this == "this" => Some(Reference::InFile { member: clicked.clone(), local: None }),
+        [this] if this == "this" => {
+            Some(Reference::InFile { member: clicked.clone(), local: None, otherwise: Vec::new() })
+        }
         // A method or field of this class, or a local variable / parameter.
         [] => {
             let is_call = source[name_range.end..].trim_start().starts_with('(');
@@ -212,7 +305,14 @@ pub(crate) fn reference(
                 .flatten()
                 .map(|(_, declaration)| declaration)
                 .filter(|declaration| *declaration != name_range);
-            Some(Reference::InFile { member: clicked.clone(), local })
+            let mut otherwise = Vec::new();
+            if starts_upper(clicked) {
+                otherwise.push(Lookup { types: type_candidates(header, source, clicked), member: None });
+            }
+            // `import static a.b.C.*;`
+            let classes = header.wildcards.iter().filter(|name| starts_upper(name.rsplit('.').next().unwrap_or(name)));
+            otherwise.extend(classes.map(|class| Lookup { types: vec![class.clone()], member: Some(clicked.clone()) }));
+            Some(Reference::InFile { member: clicked.clone(), local, otherwise })
         }
         // `variable.member`, through the variable's declared type.
         [variable] => {
@@ -314,7 +414,8 @@ fn type_before(prefix: &str) -> Option<String> {
         .then(|| type_name.to_string())
 }
 
-/// The types `type_name` extends or implements, as written (`Repository<Order>` → `Repository`).
+/// The types `type_name` extends or implements, as written (`Repository<Order>` → `Repository`),
+/// and `java.lang.Enum` / `java.lang.Record` for an enum or a record.
 pub(crate) fn supertypes(source: &str, type_name: &str) -> Vec<String> {
     let declaration = ["class ", "interface ", "enum ", "record "].iter().find_map(|keyword| {
         let pattern = format!("{keyword}{type_name}");
@@ -322,43 +423,46 @@ pub(crate) fn supertypes(source: &str, type_name: &str) -> Vec<String> {
         while let Some(index) = source[start..].find(&pattern).map(|index| start + index) {
             start = index + pattern.len();
             if !source[start..].starts_with(is_identifier_char) {
-                return Some(start);
+                return Some((*keyword, start));
             }
         }
         None
     });
-    let Some(start) = declaration else {
+    let Some((keyword, start)) = declaration else {
         return Vec::new();
     };
-    let Some(header) = source[start..].find('{').map(|end| &source[start..start + end]) else {
+    let Some(end) = source[start..].find('{') else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    for keyword in ["extends", "implements"] {
-        let Some(index) = header.find(&format!(" {keyword} ")) else {
-            continue;
-        };
-        let list = &header[index + keyword.len() + 2..];
-        let list = ["implements", "permits"]
-            .iter()
-            .filter(|next| **next != keyword)
-            .filter_map(|next| list.find(&format!(" {next} ")))
-            .min()
-            .map_or(list, |end| &list[..end]);
-        let mut depth = 0;
-        let mut current = String::new();
-        for c in list.chars() {
-            match c {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                ',' if depth == 0 => names.push(std::mem::take(&mut current)),
-                c if depth == 0 => current.push(c),
-                _ => {}
-            }
+    // Without type parameters and arguments (`<T extends Comparable<T>>`) and record components.
+    let mut depth = 0;
+    let mut header = String::new();
+    for c in source[start..start + end].chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => header.push_str(" , "),
+            c if depth == 0 => header.push(c),
+            _ => {}
         }
-        names.push(current);
     }
-    names.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect()
+    let mut names = Vec::new();
+    let mut in_list = false;
+    for word in header.split_whitespace() {
+        match word {
+            "extends" | "implements" => in_list = true,
+            "permits" => in_list = false,
+            "," => {}
+            _ if in_list && !word.starts_with('@') => names.push(word.to_string()),
+            _ => {}
+        }
+    }
+    match keyword {
+        "enum " => names.push("java.lang.Enum".to_string()),
+        "record " => names.push("java.lang.Record".to_string()),
+        _ => {}
+    }
+    names
 }
 
 /// Where a fully qualified name may live: `a/b/Outer/Inner.java` is never a file, so each split
@@ -381,9 +485,93 @@ pub(crate) fn is_source_root(path: &str) -> bool {
     matches!(components.as_slice(), [.., "src", _, "java"])
 }
 
-/// Packages that have no source anywhere a project would keep it.
+/// Packages of the JDK, which no repository next to the project has.
 fn is_platform_package(fqcn: &str) -> bool {
-    ["java.", "javax.", "jdk.", "sun."].iter().any(|prefix| fqcn.starts_with(prefix))
+    ["java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.dom.", "org.xml.sax."]
+        .iter()
+        .any(|prefix| fqcn.starts_with(prefix))
+}
+
+/// The JDK whose sources are shown: `JAVA_HOME`, else macOS's default one, else any installed one
+/// that has a `lib/src.zip`.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn find_jdk() -> Option<PathBuf> {
+    let has_sources = |home: &PathBuf| home.join("lib/src.zip").is_file();
+    if let Some(home) = std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(has_sources) {
+        return Some(home);
+    }
+    let output = std::process::Command::new("/usr/libexec/java_home").output().ok()?;
+    let default = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if has_sources(&default) {
+        return Some(default);
+    }
+    let installed =
+        [paths::home_dir().join("Library/Java/JavaVirtualMachines"), "/Library/Java/JavaVirtualMachines".into()];
+    installed
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("Contents/Home"))
+        .find(has_sources)
+}
+
+/// `jdk-<version>`, from a JDK's `release` file.
+fn jdk_name(release: &str) -> Option<String> {
+    let value = |key: &str| {
+        let line = release.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?;
+        let value = line.trim().trim_matches('"');
+        (!value.is_empty() && !value.contains('/')).then(|| format!("jdk-{value}"))
+    };
+    value("JAVA_RUNTIME_VERSION").or_else(|| value("JAVA_VERSION"))
+}
+
+/// Where classes taken out of a JDK's `src.zip` are kept: `<dir>/jdk-<version>/<module>/…`.
+fn jdk_sources_dir() -> PathBuf {
+    paths::temp_dir().join("jdk-sources")
+}
+
+/// The file of `relative` (`java/util/List.java`) in `sources`, taken out of `archive` the first
+/// time. The JDK's 60 MB archive is never unpacked as a whole.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn jdk_source(archive: &Path, sources: &Path, relative: &str) -> Option<PathBuf> {
+    let extracted = || {
+        let modules = std::fs::read_dir(sources).ok()?;
+        modules.flatten().map(|module| module.path().join(relative)).find(|file| file.is_file())
+    };
+    if let Some(file) = extracted() {
+        return Some(file);
+    }
+    std::fs::create_dir_all(sources).ok()?;
+    let output = std::process::Command::new("/usr/bin/unzip")
+        .args(["-n", "-q"])
+        .arg(archive)
+        .arg(format!("*/{relative}"))
+        .arg("-d")
+        .arg(sources)
+        .output()
+        .ok()?;
+    if output.status.success() { extracted() } else { None }
+}
+
+/// The first of `types` that the JDK declares, with nested type names.
+fn jdk_target(types: &[String]) -> Option<(Target, Vec<String>)> {
+    static JDK: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    let types: Vec<_> = types.iter().filter(|fqcn| is_platform_package(fqcn)).collect();
+    if types.is_empty() {
+        return None;
+    }
+    let (archive, sources) = JDK
+        .get_or_init(|| {
+            let home = find_jdk()?;
+            let name = jdk_name(&std::fs::read_to_string(home.join("release")).ok()?)?;
+            Some((home.join("lib/src.zip"), jdk_sources_dir().join(name)))
+        })
+        .as_ref()?;
+    types
+        .into_iter()
+        .flat_map(|fqcn| file_candidates(fqcn))
+        .find_map(|(relative, nested)| Some((Target::External(jdk_source(archive, sources, &relative)?), nested)))
 }
 
 /// Sibling repositories' source roots that resolved a class: files under them open as a
@@ -394,6 +582,11 @@ pub struct JavaSourcesLibraryProvider;
 
 impl LibraryProvider for JavaSourcesLibraryProvider {
     fn library_root(&self, abs_path: &Path) -> Option<LibraryRoot> {
+        let jdk_sources = jdk_sources_dir();
+        if let Ok(path) = abs_path.strip_prefix(&jdk_sources) {
+            let name = path.components().next()?.as_os_str();
+            return Some(LibraryRoot { path: jdk_sources.join(name), name: name.to_string_lossy().into_owned() });
+        }
         let roots = LIBRARY_ROOTS.lock().ok()?;
         let root = roots.iter().find(|root| abs_path.starts_with(root))?;
         Some(LibraryRoot { path: root.clone(), name: root.file_name()?.to_string_lossy().into_owned() })
@@ -459,12 +652,6 @@ pub(crate) fn version_mismatch(repo: &str, artifact: &str, pinned: &str, tag: &s
 /// Sibling repositories already checked for a version mismatch this session.
 static VERSION_CHECKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// One step of a lookup: a type by candidate names, or a buffer already known to hold the member.
-enum Lookup {
-    Types { types: Vec<String>, member: Option<String> },
-    InFile { buffer: Entity<Buffer>, member: String },
-}
-
 /// Candidate fully qualified names for a type written as `name` (`Foo`, `Outer.Inner`,
 /// `core.framework.Foo`) in a file.
 fn resolve_type_name(header: &Header, source: &str, name: &str) -> Vec<String> {
@@ -477,7 +664,7 @@ fn resolve_type_name(header: &Header, source: &str, name: &str) -> Vec<String> {
 }
 
 /// How many types a member lookup may visit through supertypes before giving up.
-const MAX_LOOKUPS: usize = 16;
+const MAX_LOOKUPS: usize = 24;
 
 impl Project {
     /// Go to definition in a Java buffer, by name resolution instead of a language server.
@@ -493,24 +680,37 @@ impl Project {
         let Some((segments, range, on_import)) = name_at(&source, offset) else {
             return Task::ready(Ok(None));
         };
+        let source = blank_comments(&source);
         let header = parse_header(&source);
         let Some(reference) = reference(&header, &source, &segments, on_import, range.clone()) else {
             return Task::ready(Ok(None));
         };
+        let arguments = list_length(&source[range.end..], false);
         let origin = Location {
             buffer: buffer.clone(),
             range: snapshot.anchor_after(range.start)..snapshot.anchor_before(range.end),
         };
-        let first = match reference {
+        let mut pending = VecDeque::new();
+        let mut in_file = None;
+        match reference {
             Reference::InFile { local: Some(local), .. } => {
                 let target = snapshot.anchor_after(local.start)..snapshot.anchor_before(local.end);
                 let target = Location { buffer: buffer.clone(), range: target };
                 return Task::ready(Ok(Some(vec![LocationLink { origin: Some(origin), target }])));
             }
-            Reference::InFile { member, local: None } => Lookup::InFile { buffer: buffer.clone(), member },
-            Reference::Type(types) => Lookup::Types { types, member: None },
-            Reference::Member { types, member } => Lookup::Types { types, member: Some(member) },
-        };
+            Reference::InFile { member, local: None, otherwise } => {
+                in_file = Some((buffer.clone(), member));
+                pending.extend(otherwise);
+            }
+            Reference::Type(types) => pending.push_back(Lookup { types, member: None }),
+            Reference::Member { types, member } => pending.push_back(Lookup { types, member: Some(member) }),
+        }
+
+        // Every type inherits `Object`'s members; tried last.
+        let member = in_file.as_ref().map(|(_, member)| member.clone());
+        let member = member.or_else(|| pending.front().and_then(|lookup| lookup.member.clone()));
+        let mut object =
+            member.map(|member| Lookup { types: vec!["java.lang.Object".to_string()], member: Some(member) });
 
         // The project's `src/<set>/java` folders, from the worktrees. Files under them are checked
         // on disk: folders deep outside a git repository are only scanned once expanded.
@@ -536,24 +736,28 @@ impl Project {
         let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
 
         cx.spawn(async move |this, cx| {
-            let mut pending = std::collections::VecDeque::from([first]);
-            let mut visited = std::collections::HashSet::new();
+            let mut visited = HashSet::new();
             let mut links = Vec::new();
             let mut lookups = 0;
-            while let Some(lookup) = pending.pop_front() {
+            while lookups < MAX_LOOKUPS {
                 lookups += 1;
-                if lookups > MAX_LOOKUPS {
-                    break;
-                }
-                let (buffers, member, in_file) = match lookup {
-                    Lookup::InFile { buffer, member } => (vec![(buffer, Vec::new())], Some(member), true),
-                    Lookup::Types { types, member } => {
+                let (buffers, member, in_file) = match in_file.take() {
+                    Some((buffer, member)) => (vec![(buffer, Vec::new())], Some(member), true),
+                    None => {
+                        let Some(Lookup { types, member }) = pending.pop_front().or_else(|| object.take()) else {
+                            break;
+                        };
                         let targets = {
                             let (source_roots, types) = (source_roots.clone(), types.clone());
                             cx.background_spawn(async move { project_targets(&source_roots, &types) }).await
                         };
                         let targets = if targets.is_empty() {
                             sibling_targets(&types, &parents, &roots, &catalogs, &this, cx).await
+                        } else {
+                            targets
+                        };
+                        let targets = if targets.is_empty() {
+                            cx.background_spawn(async move { jdk_target(&types) }).await.into_iter().collect()
                         } else {
                             targets
                         };
@@ -580,8 +784,9 @@ impl Project {
                     // Buffers opened outside an editor defer parsing until shown.
                     target.update(cx, |buffer, cx| buffer.ensure_parsed(cx));
                     target.read_with(cx, |buffer, _| buffer.parsing_idle()).await;
-                    let ranges = target
-                        .read_with(cx, |buffer, _| declaration_ranges(buffer, &nested, member.as_deref(), in_file));
+                    let ranges = target.read_with(cx, |buffer, _| {
+                        declaration_ranges(buffer, &nested, member.as_deref(), arguments, in_file)
+                    });
                     if !ranges.is_empty() {
                         links.extend(ranges.into_iter().map(|range| LocationLink {
                             origin: Some(origin.clone()),
@@ -593,7 +798,7 @@ impl Project {
                     let Some(member) = &member else {
                         continue;
                     };
-                    let text = target.read_with(cx, |buffer, _| buffer.text());
+                    let text = blank_comments(&target.read_with(cx, |buffer, _| buffer.text()));
                     let header = parse_header(&text);
                     let type_name = match nested.last() {
                         Some(name) => name.clone(),
@@ -602,7 +807,7 @@ impl Project {
                     for supertype in supertypes(&text, &type_name) {
                         let types = resolve_type_name(&header, &text, &supertype);
                         if visited.insert(types.clone()) {
-                            pending.push_back(Lookup::Types { types, member: Some(member.clone()) });
+                            pending.push_back(Lookup { types, member: Some(member.clone()) });
                         }
                     }
                 }
@@ -690,10 +895,12 @@ enum Target {
 
 /// Where `nested` types and then `member` are declared in a parsed Java buffer, by its outline.
 /// A type with no nested names is its file's first type; a missing member resolves to nothing.
+/// `arguments` is their number when the member is called.
 fn declaration_ranges(
     buffer: &Buffer,
     nested: &[String],
     member: Option<&str>,
+    arguments: Option<usize>,
     in_file: bool,
 ) -> Vec<Range<text::Anchor>> {
     let outline = buffer.snapshot().outline(None);
@@ -704,11 +911,10 @@ fn declaration_ranges(
     let items = &outline.items;
     // A name used in this file: declared by any of its types, nested ones included.
     if in_file {
-        return items
-            .iter()
-            .filter(|item| member.is_some_and(|member| name(item) == member))
-            .map(|item| item.selection_range.clone())
-            .collect();
+        return best_overloads(
+            items.iter().filter(|item| member.is_some_and(|member| name(item) == member)).collect(),
+            arguments,
+        );
     }
     // The type: the first top-level type, then each nested one below it.
     let Some(mut index) = items.iter().position(|item| item.depth == 0) else {
@@ -731,12 +937,32 @@ fn declaration_ranges(
     let Some(member) = member else {
         return vec![type_item.selection_range.clone()];
     };
-    items[index + 1..]
+    let members = items[index + 1..]
         .iter()
         .take_while(|item| item.depth > type_item.depth)
         .filter(|item| item.depth == type_item.depth + 1 && name(item) == member)
-        .map(|item| item.selection_range.clone())
-        .collect()
+        .collect();
+    best_overloads(members, arguments)
+}
+
+/// Among declarations of one name: the methods with as many parameters as the call has
+/// `arguments`, else any method; the fields and types when it isn't a call. All of them if none fits.
+fn best_overloads(
+    items: Vec<&language::OutlineItem<text::Anchor>>,
+    arguments: Option<usize>,
+) -> Vec<Range<text::Anchor>> {
+    let parameters = |item: &language::OutlineItem<text::Anchor>| {
+        item.text.find('(').and_then(|start| list_length(&item.text[start..], true))
+    };
+    let kinds: [&dyn Fn(Option<usize>) -> bool; 3] =
+        [&|count| count == arguments, &|count| count.is_some() == arguments.is_some(), &|_| true];
+    kinds
+        .iter()
+        .map(|fits| {
+            items.iter().filter(|item| fits(parameters(item))).map(|item| item.selection_range.clone()).collect()
+        })
+        .find(|ranges: &Vec<_>| !ranges.is_empty())
+        .unwrap_or_default()
 }
 
 /// Warns once per session when a sibling clone's latest tag differs from the version the project
@@ -837,12 +1063,16 @@ mod tests {
         // Same package first, then wildcard imports.
         assert_eq!(
             resolve(&["Dates"]),
-            Some(Reference::Type(vec!["app.order.web.Dates".into(), "app.common.Dates".into()]))
+            Some(Reference::Type(vec![
+                "app.order.web.Dates".into(),
+                "app.common.Dates".into(),
+                "java.lang.Dates".into()
+            ]))
         );
         // A nested type through an import of its outer type, and a fully qualified name.
         assert_eq!(
             resolve(&["OrderWebService", "Status"]),
-            Some(Reference::Type(vec!["app.order.api.OrderWebService.Status".into()]))
+            Some(Reference::Member { types: vec!["app.order.api.OrderWebService".into()], member: "Status".into() })
         );
         assert_eq!(
             resolve(&["core", "framework", "web", "Request"]),
@@ -857,7 +1087,7 @@ mod tests {
         assert_eq!(
             resolve(&["Dates", "chinaToday"], false),
             Some(Reference::Member {
-                types: vec!["app.order.web.Dates".into(), "app.common.Dates".into()],
+                types: vec!["app.order.web.Dates".into(), "app.common.Dates".into(), "java.lang.Dates".into()],
                 member: "chinaToday".into()
             })
         );
@@ -891,26 +1121,36 @@ mod tests {
         );
         assert_eq!(
             at(&["request", "validate"], "validate();\n        order"),
-            Some(Reference::Member { types: vec!["app.order.OrderRequest".into()], member: "validate".into() })
+            Some(Reference::Member {
+                types: vec!["app.order.OrderRequest".into(), "java.lang.OrderRequest".into()],
+                member: "validate".into()
+            })
         );
         // `var x = new Foo()` takes the created type.
         assert_eq!(
             at(&["order", "id"], "id = 1"),
-            Some(Reference::Member { types: vec!["app.order.Order".into()], member: "id".into() })
+            Some(Reference::Member {
+                types: vec!["app.order.Order".into(), "java.lang.Order".into()],
+                member: "id".into()
+            })
         );
         assert_eq!(
             at(&["this", "orderRepository"], "orderRepository.get"),
-            Some(Reference::InFile { member: "orderRepository".into(), local: None })
+            Some(Reference::InFile { member: "orderRepository".into(), local: None, otherwise: vec![] })
         );
         // A call of this class's method, and a local variable used later.
         assert_eq!(
             at(&["validate"], "validate();\n        log"),
-            Some(Reference::InFile { member: "validate".into(), local: None })
+            Some(Reference::InFile { member: "validate".into(), local: None, otherwise: vec![] })
         );
         let declaration = source.find("order = new").unwrap();
         assert_eq!(
             at(&["order"], "order);"),
-            Some(Reference::InFile { member: "order".into(), local: Some(declaration..declaration + 5) })
+            Some(Reference::InFile {
+                member: "order".into(),
+                local: Some(declaration..declaration + 5),
+                otherwise: vec![]
+            })
         );
         // Chains need type inference.
         assert_eq!(at(&["a", "b", "c"], "insert"), None);
@@ -944,7 +1184,159 @@ mod tests {
         );
         assert_eq!(supertypes(source, "Api"), ["Base", "Other"]);
         assert!(supertypes(source, "Missing").is_empty());
-        assert!(supertypes("enum Kind { A }", "Kind").is_empty());
+        assert_eq!(supertypes("enum Kind { A }", "Kind"), ["java.lang.Enum"]);
+        assert_eq!(supertypes("record Id(List<String> ids) implements Key {}", "Id"), ["Key", "java.lang.Record"]);
+        // Bounds of type parameters are not supertypes, and the clauses may be on their own lines.
+        let source = "public class Heap<E extends Comparable<E>> extends AbstractList<E>\nimplements List<E>,\n    \
+                      Cloneable\n{}\nsealed interface Shape permits Circle, Square {}";
+        assert_eq!(supertypes(source, "Heap"), ["AbstractList", "List", "Cloneable"]);
+        assert!(supertypes(source, "Shape").is_empty());
+    }
+
+    #[test]
+    fn test_reference_resolves_constants() {
+        let source = "package app;\nimport java.util.UUID;\nimport static java.math.RoundingMode.HALF_UP;\nimport \
+                      static app.Limits.*;\nclass Order {\n    static final int MAX = 1;\n    static final String NAME = \
+                      \"a\";\n    Object[] all = {MAX, NAME, HALF_UP, UUID.randomUUID(), URL};\n}\n";
+        let header = parse_header(source);
+        let at = |names: &[&str]| {
+            let start = source.rfind(names.last().unwrap()).unwrap();
+            reference(&header, source, &segments(names), false, start..start + names.last().unwrap().len())
+        };
+        let limits = |member: &str| Lookup { types: vec!["app.Limits".into()], member: Some(member.into()) };
+        let types = |name: &str| Lookup {
+            types: vec![format!("app.{name}"), format!("app.Limits.{name}"), format!("java.lang.{name}")],
+            member: None,
+        };
+        // This class's constant, else a type of that name, else a constant of the static import.
+        assert_eq!(
+            at(&["MAX"]),
+            Some(Reference::InFile { member: "MAX".into(), local: None, otherwise: vec![types("MAX"), limits("MAX")] })
+        );
+        let name = source.find("NAME").unwrap();
+        assert!(
+            matches!(at(&["NAME"]), Some(Reference::InFile { local: Some(local), .. }) if local == (name..name + 4))
+        );
+        assert_eq!(
+            at(&["HALF_UP"]),
+            Some(Reference::Member { types: vec!["java.math.RoundingMode".into()], member: "HALF_UP".into() })
+        );
+        assert_eq!(
+            at(&["Limits", "MAX"]),
+            Some(Reference::Member {
+                types: vec!["app.Limits".into(), "app.Limits.Limits".into(), "java.lang.Limits".into()],
+                member: "MAX".into()
+            })
+        );
+        assert_eq!(
+            at(&["this", "MAX"]),
+            Some(Reference::InFile { member: "MAX".into(), local: None, otherwise: vec![] })
+        );
+        // An imported type with an all-caps name stays a type.
+        assert_eq!(at(&["UUID"]), Some(Reference::Type(vec!["java.util.UUID".into()])));
+    }
+
+    #[test]
+    fn test_list_length() {
+        assert_eq!(list_length("()", false), Some(0));
+        assert_eq!(list_length(" ( ) ;", false), Some(0));
+        assert_eq!(list_length("(a, f(b, c), \"x, )\", ',')", false), Some(4));
+        assert_eq!(list_length("(i < 3, j > 2)", false), Some(2));
+        assert_eq!(list_length("(Map<K, V> map, int... rest)", true), Some(2));
+        assert_eq!(list_length(".length", false), None);
+        assert_eq!(list_length("(unfinished", false), None);
+    }
+
+    #[test]
+    fn test_best_overloads() {
+        let buffer = text::Buffer::new(text::BufferId::new(1).unwrap(), "0123456789");
+        let items: Vec<_> = ["add(E e)", "add(int index, Map<K, V> map)", "add"]
+            .iter()
+            .enumerate()
+            .map(|(ix, text)| {
+                let range = buffer.anchor_before(ix)..buffer.anchor_before(ix);
+                language::OutlineItem {
+                    depth: 1,
+                    range: range.clone(),
+                    selection_range: range,
+                    source_range_for_text: buffer.anchor_before(ix)..buffer.anchor_before(ix),
+                    text: (*text).into(),
+                    highlight_ranges: Vec::new(),
+                    name_ranges: Vec::new(),
+                    body_range: None,
+                    annotation_range: None,
+                }
+            })
+            .collect();
+        let offsets = |arguments| {
+            use text::ToOffset as _;
+            let found = best_overloads(items.iter().collect(), arguments);
+            found.into_iter().map(|range| range.start.to_offset(&buffer)).collect::<Vec<_>>()
+        };
+        assert_eq!(offsets(Some(1)), [0]);
+        assert_eq!(offsets(Some(2)), [1]);
+        // No overload takes three: a varargs method perhaps, so all methods.
+        assert_eq!(offsets(Some(3)), [0, 1]);
+        assert_eq!(offsets(None), [2]);
+    }
+
+    #[test]
+    fn test_is_all_caps() {
+        assert!(is_all_caps("MAX_VALUE") && is_all_caps("ID") && is_all_caps("SHA_256"));
+        assert!(!is_all_caps("ArrayList") && !is_all_caps("max") && !is_all_caps("_X"));
+    }
+
+    #[test]
+    fn test_blank_comments() {
+        let source = "/** the class String é\n */ class A { // enum B\n  String s = \"// no \\\" /* \"; char c = '\"'; /* x */ \
+                      int i;\n  String t = \"\"\"\n    // \"kept\"\n    \"\"\"; } /* open";
+        let blanked = blank_comments(source);
+        assert_eq!(blanked.len(), source.len());
+        assert_eq!(blanked.lines().count(), source.lines().count());
+        assert!(!blanked.contains("the class") && !blanked.contains("enum B") && !blanked.contains("open"));
+        assert!(blanked.contains("\"// no \\\" /* \"; char c = '\"';") && blanked.contains("// \"kept\""));
+        assert_eq!(blanked.find("int i"), source.find("int i"));
+    }
+
+    #[test]
+    fn test_jdk_name() {
+        let release = "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_RUNTIME_VERSION=\"25+36-LTS\"\nJAVA_VERSION=\"25\"\n";
+        assert_eq!(jdk_name(release).as_deref(), Some("jdk-25+36-LTS"));
+        assert_eq!(jdk_name("JAVA_VERSION=\"21.0.10\"\n").as_deref(), Some("jdk-21.0.10"));
+        assert_eq!(jdk_name("JAVA_VERSION=\"../x\"\n"), None);
+        assert_eq!(jdk_name(""), None);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test may block")]
+    fn test_jdk_source_takes_one_class_out_of_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("src/java.base/java/util");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("List.java"), "interface List {}").unwrap();
+        std::fs::write(package.join("Map.java"), "interface Map {}").unwrap();
+        let archive = dir.path().join("src.zip");
+        let zipped = std::process::Command::new("/usr/bin/zip")
+            .args(["-q", "-r"])
+            .arg(&archive)
+            .arg("java.base")
+            .current_dir(dir.path().join("src"))
+            .status()
+            .unwrap();
+        assert!(zipped.success());
+        let sources = dir.path().join("jdk-1");
+        let list = sources.join("java.base/java/util/List.java");
+        assert_eq!(jdk_source(&archive, &sources, "java/util/List.java"), Some(list.clone()));
+        assert!(!sources.join("java.base/java/util/Map.java").exists());
+        assert_eq!(jdk_source(&archive, &sources, "java/util/Missing.java"), None);
+        // The next time it comes from the folder.
+        std::fs::remove_file(&archive).unwrap();
+        assert_eq!(jdk_source(&archive, &sources, "java/util/List.java"), Some(list));
+    }
+
+    #[test]
+    fn test_jdk_target_only_for_platform_packages() {
+        assert!(jdk_target(&["app.order.Order".into()]).is_none());
     }
 
     #[test]
@@ -1006,6 +1398,9 @@ mod tests {
         LIBRARY_ROOTS.lock().unwrap().push(root.clone());
         let library = JavaSourcesLibraryProvider.library_root(&file).unwrap();
         assert_eq!((library.path, library.name.as_str()), (root, "core-ng-project"));
+        let jdk = jdk_sources_dir().join("jdk-25");
+        let library = JavaSourcesLibraryProvider.library_root(&jdk.join("java.base/java/util/List.java")).unwrap();
+        assert_eq!((library.path, library.name.as_str()), (jdk, "jdk-25"));
     }
 
     #[test]

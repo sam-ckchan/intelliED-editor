@@ -268,7 +268,8 @@ mod tests {
         use tree_sitter::StreamingIterator as _;
 
         let source = "class Mail {\n  static final int LIMIT = 1, MAX = 2;\n  Mail(String id) {}\n  \
-                      List<String> handle(List<String> ids, int retries) { return ids; }\n  enum Kind { SYNC }\n}\n";
+                      List<String> handle(List<String> ids, int retries) { return ids; }\n  enum Kind { SYNC }\n}\n\
+                      interface Limits { int LOW = 1; }\n";
         let grammar: tree_sitter::Language = tree_sitter_java::LANGUAGE.into();
         let outline = load_queries("java").outline.expect("outline query");
         let query = tree_sitter::Query::new(&grammar, &outline).expect("outline query compiles");
@@ -287,7 +288,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(names, ["Mail", "LIMIT", "MAX", "Mail", "handle", "Kind", "SYNC"]);
+        assert_eq!(names, ["Mail", "LIMIT", "MAX", "Mail", "handle", "Kind", "SYNC", "Limits", "LOW"]);
         // A method or constructor reads as its whole parameter list, e.g. `handle(List<String> ids, int retries)`.
         assert!(contexts.contains(&"(List<String> ids, int retries)".to_owned()), "{contexts:?}");
         assert!(contexts.contains(&"class".to_owned()) && contexts.contains(&"enum".to_owned()), "{contexts:?}");

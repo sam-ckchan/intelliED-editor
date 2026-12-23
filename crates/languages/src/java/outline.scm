@@ -33,5 +33,10 @@
   declarator: (variable_declarator
     name: (identifier) @name) @item)
 
+; A field of an interface.
+(constant_declaration
+  declarator: (variable_declarator
+    name: (identifier) @name) @item)
+
 (enum_constant
   name: (identifier) @name) @item
