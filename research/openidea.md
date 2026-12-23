@@ -8,8 +8,8 @@ re-implemented in GPUI.
 
 ## Last referenced
 
-- Commit `452d8970` (2026-12-05). The 2026-12-05 pass took the IntelliJ chrome
-  metrics (tool window header 41px, status bar 30px, tab padding 8px / gap 4px,
+- Commit `8f076dcd` (2026-12-23), see the update below. The
+  2026-12-05 pass (`452d8970`) took the IntelliJ chrome metrics (tool window header 41px, status bar 30px, tab padding 8px / gap 4px,
   stripe padding 5px, toolbar start 83px).
 - Next pass: diff from that commit to the latest and port only what changed
   in the files below:
@@ -17,7 +17,7 @@ re-implemented in GPUI.
   ```sh
   git clone https://github.com/l0ng-ai/openidea.git /tmp/openidea
   cd /tmp/openidea
-  git diff 452d8970..HEAD -- src/styles/tokens.css src/ui/Tabs.module.css \
+  git diff 8f076dcd..HEAD -- src/styles/tokens.css src/ui/Tabs.module.css \
       src/workbench/toolwindows/ToolWindows.module.css \
       src/workbench/TitleBar.module.css src/workbench/StatusBar.module.css
   ```
@@ -66,7 +66,7 @@ re-implemented in GPUI.
 - `Workbench.tsx` navigation bar (default position `statusBar`): breadcrumbs
   at the start of the status bar.
 - `[data-theme="light"]` and `[data-theme="dark-hc"]`: Islands Light and the
-  high-contrast dark theme, chosen at launch from the macOS appearance.
+  high-contrast dark theme, only through `ED_THEME`: Darcula always applies.
 - `src/features/tools/missing.ts`: the "<server> is not installed — Install"
   notification.
 
@@ -82,12 +82,11 @@ Compared with a screenshot of the reference UI, and matched: named stripes by
 default with larger icons, Structure in the left stripe, Git / Terminal /
 Problems at the stripe's bottom, no right stripe when it is empty, dropdown
 arrows on the project and branch widgets, no back/forward buttons in the
-toolbar, a Hide button in tool window headers, expand arrows in the Project
+toolbar, a Hide button in tool window headers (not in Project's), expand arrows in the Project
 tree, the empty editor's right-aligned hints with accent shortcuts, and status
 widgets on the right.
 
-Still different there: tool window header actions (locate, expand/collapse
-all, options), the stripe's "more" button, Bookmarks / TODO / Notifications
+Still different there: tool window header actions (expand all, options), the stripe's "more" button, Bookmarks / TODO / Notifications
 tool windows, the run configuration widget, and coloured file-type icons.
 
 ## Git log (2026-11-16)
@@ -103,6 +102,25 @@ window.
 
 Still different: no User / Date / Paths filters; no tags or favourites in the branches
 tree; no Console or Worktrees tabs.
+
+## Update 2026-12-23 (`452d8970` → `8f076dcd`)
+
+About 2,500 commits, mostly agents, plugins, mobile and other languages; the
+shell's layout barely changed. Taken, re-implemented:
+
+- #8690: blame a file once per revision and map edits onto it.
+- #10512: log ref labels coloured by kind, a branch and its remotes in one label
+  (`--vcs-log-ref-remote`).
+- #10379, #9709: column defaults and table sizes in the Database tree. Sizes are
+  always on here, and ClickHouse has them too.
+
+Offered and not picked: importing `.idea/dataSources.xml` (#11462), data grid row
+shading (#11735, #11582), Copy Commit Message (#9483), merge tabs following
+outside changes (#11966), URLs ending at CJK punctuation (#12367), `*` and
+CamelHump in Go to File (#8329, #10467), the caret after unfolding (#8921), Java
+type parameter colour (#11454), Java import conflicts (#8352), cancelling a hung
+commit (#11571), Shift+click to hide a tool window (#8734), SQL in Java strings
+(#8938, #10414).
 
 ## Not taken
 
