@@ -17,6 +17,7 @@ use workspace::Workspace;
 use crate::branch_worktree::open_in_new_worktree;
 use crate::commit_actions;
 use crate::commit_actions::BranchRef;
+use crate::git_panel::GitPanel;
 
 actions!(
     git_graph,
@@ -249,6 +250,19 @@ pub(crate) fn branch_menu(
     }
     if !branch.is_remote() {
         menu = menu.separator();
+        if !branch.is_current {
+            menu = entry(
+                menu,
+                "Update".into(),
+                busy,
+                Box::new(in_workspace(|branch, repository, workspace, window, cx| {
+                    if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+                        let ref_name = format!("refs/heads/{}", branch.name);
+                        panel.update(cx, |panel, cx| panel.update_branch(repository, &ref_name, window, cx));
+                    }
+                })),
+            );
+        }
         menu = entry(menu, "Rename…".into(), false, Box::new(in_workspace(commit_actions::rename_branch)));
         if !branch.is_current {
             menu = entry(menu, "Delete".into(), busy, Box::new(on(commit_actions::delete_branch)));

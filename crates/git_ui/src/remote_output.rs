@@ -10,6 +10,11 @@ use crate::git_graph::format_timestamp;
 pub enum RemoteAction {
     Fetch(Option<Remote>),
     Pull(Remote),
+    /// A branch that isn't checked out, from its upstream.
+    Update {
+        branch: SharedString,
+        upstream: SharedString,
+    },
     Push(SharedString, Remote),
     Rebase(RebaseAction),
 }
@@ -19,6 +24,7 @@ impl RemoteAction {
         match self {
             RemoteAction::Fetch(_) => "fetch",
             RemoteAction::Pull(_) => "pull",
+            RemoteAction::Update { .. } => "update",
             RemoteAction::Push(_, _) => "push",
             RemoteAction::Rebase(action) => action.name(),
         }
@@ -46,6 +52,10 @@ pub fn upstream_name(branch: &Branch, remote: &Remote) -> String {
             .to_string(),
         None => format!("{}/{}", remote.name, branch.name()),
     }
+}
+
+pub fn nothing_new_message(upstream: &str) -> String {
+    format!("Nothing new from {upstream}")
 }
 
 /// The name of the tab with what a pull brought in.
@@ -117,6 +127,10 @@ pub fn format_output(action: &RemoteAction, output: RemoteCommandOutput) -> Succ
                 }
             }
         }
+        RemoteAction::Update { branch, upstream } => SuccessMessage {
+            message: format!("Updated {branch} from {upstream}"),
+            style: SuccessStyle::ToastWithLog { output },
+        },
         RemoteAction::Rebase(action) => {
             if autostash_conflicted(&output) {
                 SuccessMessage {
@@ -156,6 +170,7 @@ mod tests {
     use super::RemoteAction;
     use super::SuccessStyle;
     use super::format_output;
+    use super::nothing_new_message;
     use super::update_title;
     use super::upstream_name;
 
@@ -199,14 +214,20 @@ mod tests {
 
     #[test]
     fn test_upstream_name() {
-        let branch = |upstream: Option<&str>| Branch {
-            is_head: true,
-            ref_name: "refs/heads/feature/x".into(),
+        let named = |name: &str, upstream: Option<&str>| Branch {
+            is_head: false,
+            ref_name: format!("refs/heads/{name}").into(),
             upstream: upstream
                 .map(|name| Upstream { ref_name: name.to_string().into(), tracking: UpstreamTracking::Gone }),
             most_recent_commit: None,
         };
+        let branch = |upstream| named("feature/x", upstream);
         let origin = Remote { name: "origin".into() };
+        let hotfix = upstream_name(&named("hotfix", Some("refs/remotes/origin/hotfix")), &origin);
+        assert_eq!(nothing_new_message(&hotfix), "Nothing new from origin/hotfix");
+        assert_eq!(update_title(&hotfix, None), "Updated from origin/hotfix");
+        // The local name differs.
+        assert_eq!(upstream_name(&named("fix", Some("refs/remotes/origin/hotfix")), &origin), "origin/hotfix");
         assert_eq!(upstream_name(&branch(Some("refs/remotes/fork/main")), &origin), "fork/main");
         assert_eq!(upstream_name(&branch(Some("refs/heads/main")), &origin), "main");
         assert_eq!(upstream_name(&branch(None), &origin), "origin/feature/x");
@@ -217,6 +238,14 @@ mod tests {
         assert_eq!(update_title("origin/main", None), "Updated from origin/main");
         let title = update_title("origin/main", Some(1_790_000_000));
         assert!(title.starts_with("Updated from origin/main since ") && title.contains("2026"), "{title}");
+    }
+
+    #[test]
+    fn test_format_update_output() {
+        let action = RemoteAction::Update { branch: "fix".into(), upstream: "origin/hotfix".into() };
+        let output = RemoteCommandOutput { stdout: String::new(), stderr: String::new() };
+        assert_eq!(format_output(&action, output).message, "Updated fix from origin/hotfix");
+        assert_eq!(action.name(), "update");
     }
 
     #[test]

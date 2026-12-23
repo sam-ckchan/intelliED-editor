@@ -1090,6 +1090,31 @@ fn kept_branch_filter(branch_filter: Option<SharedString>, branches: &[Branch]) 
     branch_filter.filter(|ref_name| branches.iter().any(|branch| branch.ref_name == *ref_name))
 }
 
+/// The branch Update acts on: the one the log is limited to, for a remote branch the local one that
+/// tracks it, and otherwise the checked-out one.
+fn update_target<'a>(filter: Option<&SharedString>, branches: &'a [Branch]) -> Option<&'a Branch> {
+    let head = branches.iter().find(|branch| branch.is_head);
+    let Some(filter) = filter else {
+        return head;
+    };
+    let tracks = |branch: &&Branch| branch.upstream.as_ref().is_some_and(|upstream| upstream.ref_name == *filter);
+    branches
+        .iter()
+        .find(|branch| branch.ref_name == *filter && !branch.is_remote())
+        .or_else(|| head.filter(tracks))
+        .or_else(|| branches.iter().find(tracks))
+}
+
+fn update_tooltip(branch: Option<&Branch>, filter: Option<&SharedString>, rebasing: bool) -> String {
+    match (branch, filter) {
+        _ if rebasing => "Finish the rebase first".to_string(),
+        (Some(branch), _) if branch.is_head => format!("Update {} (Pull with Rebase)", branch.name()),
+        (Some(branch), _) => format!("Update {} (Fast-Forward)", branch.name()),
+        (None, Some(filter)) => format!("No local branch tracks {}", branch_filter_label(filter)),
+        (None, None) => "No branch is checked out".to_string(),
+    }
+}
+
 /// The widths of the graph, description, author, date and commit columns. A file history has no graph.
 const fn default_column_fractions(is_path_history: bool) -> &'static [f32] {
     if is_path_history { &[0.65, 0.13, 0.15, 0.07] } else { &[0.10, 0.57, 0.12, 0.14, 0.07] }
@@ -2702,7 +2727,7 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
-    /// IntelliJ's Update: a pull that rebases the checked-out branch.
+    /// IntelliJ's Update, of the branch the log is limited to or else the checked-out one.
     fn render_update_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let panel = self.workspace.upgrade().and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx));
         let updating = panel.is_some_and(|panel| panel.read(cx).has_pending_remote_operation());
@@ -2714,21 +2739,25 @@ impl GitGraph {
                 .child(Icon::new(IconName::ArrowCircle).color(Color::Muted).with_rotate_animation(2))
                 .into_any_element();
         }
-        let (branch, rebasing) = self.get_repository(cx).map_or((None, false), |repo| {
+        let filter = self.branch_filter.as_ref();
+        let repository = self.get_repository(cx);
+        let (branch, rebasing) = repository.as_ref().map_or((None, false), |repo| {
             let repo = repo.read(cx);
-            (repo.branch.as_ref().map(|branch| branch.name().to_string()), repo.merge.rebase_in_progress)
+            (update_target(filter, &repo.branch_list).cloned(), repo.merge.rebase_in_progress)
         });
-        let tooltip = match &branch {
-            Some(_) if rebasing => "Finish the rebase first".to_string(),
-            Some(branch) => format!("Update {branch} (Pull with Rebase)"),
-            None => "No branch is checked out".to_string(),
-        };
+        let tooltip = update_tooltip(branch.as_ref(), filter, rebasing);
+        let workspace = self.workspace.clone();
         IconButton::new("git-graph-update", IconName::ArrowDownLeft)
             .shape(ui::IconButtonShape::Square)
             .icon_color(Color::Accent)
             .disabled(branch.is_none() || rebasing)
             .tooltip(Tooltip::text(tooltip))
-            .on_click(|_, window, cx| window.dispatch_action(git::Pull.boxed_clone(), cx))
+            .on_click(move |_, window, cx| {
+                let panel = workspace.upgrade().and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx));
+                if let (Some(panel), Some(repository), Some(branch)) = (panel, repository.clone(), &branch) {
+                    panel.update(cx, |panel, cx| panel.update_branch(repository, &branch.ref_name, window, cx));
+                }
+            })
             .into_any_element()
     }
 
@@ -4055,6 +4084,40 @@ mod tests {
         assert_eq!(super::toggled_branch_filter(None, &main), Some(main.clone()));
         assert_eq!(super::toggled_branch_filter(Some(&other), &main), Some(main.clone()));
         assert_eq!(super::toggled_branch_filter(Some(&main), &main), None);
+    }
+
+    #[test]
+    fn test_update_target() {
+        let branch = |ref_name: &str, upstream: Option<&str>, is_head| Branch {
+            is_head,
+            ref_name: ref_name.to_string().into(),
+            upstream: upstream.map(|name| git::repository::Upstream {
+                ref_name: name.to_string().into(),
+                tracking: git::repository::UpstreamTracking::Gone,
+            }),
+            most_recent_commit: None,
+        };
+        let branches = [
+            branch("refs/heads/copy", Some("refs/remotes/origin/master"), false),
+            branch("refs/heads/fix", Some("refs/remotes/origin/hotfix"), false),
+            branch("refs/heads/master", Some("refs/remotes/origin/master"), true),
+            branch("refs/remotes/origin/hotfix", None, false),
+            branch("refs/remotes/origin/master", None, false),
+            branch("refs/remotes/origin/other", None, false),
+        ];
+        let target = |filter: Option<&str>| {
+            let filter = filter.map(|filter| SharedString::from(filter.to_string()));
+            let target = super::update_target(filter.as_ref(), &branches);
+            (target.map(Branch::name), super::update_tooltip(target, filter.as_ref(), false))
+        };
+        assert_eq!(target(None), (Some("master"), "Update master (Pull with Rebase)".into()));
+        assert_eq!(target(Some("refs/heads/fix")), (Some("fix"), "Update fix (Fast-Forward)".into()));
+        assert_eq!(target(Some("refs/remotes/origin/hotfix")).0, Some("fix"));
+        assert_eq!(target(Some("refs/remotes/origin/master")).0, Some("master"));
+        assert_eq!(target(Some("refs/remotes/origin/other")), (None, "No local branch tracks origin/other".into()));
+        assert!(super::update_target(None, &branches[..2]).is_none());
+        assert_eq!(super::update_tooltip(None, None, false), "No branch is checked out");
+        assert_eq!(super::update_tooltip(None, None, true), "Finish the rebase first");
     }
 
     #[test]

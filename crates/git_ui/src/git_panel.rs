@@ -54,6 +54,7 @@ use git::ToggleStaged;
 use git::UnstageAll;
 use git::ViewFile;
 use git::commit::ParsedCommitMessage;
+use git::repository::BranchBeforePull;
 use git::repository::CommitDetails;
 use git::repository::CommitOptions;
 use git::repository::FetchOptions;
@@ -581,6 +582,29 @@ pub(crate) enum RemoteOperationKind {
     Pull,
     Rebase,
     Push,
+}
+
+/// Opens a log tab of what `upstream` brought to a branch, if anything, and tells how many commits.
+async fn show_new_commits(
+    repo: &Entity<Repository>,
+    workspace: &WeakEntity<Workspace>,
+    before: BranchBeforePull,
+    upstream: &str,
+    cx: &mut AsyncWindowContext,
+) -> Option<usize> {
+    let commits = repo.read_with(cx, |repo, cx| repo.commits_between(before.head, upstream.to_string(), cx));
+    let commits = commits.await.log_err()?;
+    if let Some(newer) = commits.first() {
+        let range = LogSource::Range { older: before.head, newer: *newer };
+        let title = remote_output::update_title(upstream, before.updated_at);
+        let repo_id = repo.read_with(cx, |repo, _| repo.id);
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                open_update_graph(workspace, repo_id, range, title.into(), window, cx);
+            })
+            .ok();
+    }
+    Some(commits.len())
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -3527,12 +3551,15 @@ impl GitPanel {
     }
 
     pub(crate) fn pull(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repository.clone() {
+            self.pull_repository(repo, window, cx);
+        }
+    }
+
+    fn pull_repository(&mut self, repo: Entity<Repository>, window: &Window, cx: &mut Context<Self>) {
         if !self.can_push_and_pull(cx) {
             return;
         }
-        let Some(repo) = self.active_repository.clone() else {
-            return;
-        };
         let Some(branch) = repo.read(cx).branch.clone() else {
             return;
         };
@@ -3540,7 +3567,7 @@ impl GitPanel {
             return;
         }
 
-        let remote = self.get_remote(false, false, window, cx);
+        let remote = self.get_remote(repo.clone(), Some(branch.name().to_string()), false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
                 this.clear_remote_operation(cx);
@@ -3582,20 +3609,7 @@ impl GitPanel {
             let in_conflict = show_conflicts(&repo, &workspace, cx).await;
             let mut nothing_new = false;
             if let Some(before) = before.filter(|_| remote_message.is_ok() || in_conflict) {
-                let commits = repo.read_with(cx, |repo, cx| repo.commits_between(before.head, upstream.clone(), cx));
-                if let Some(commits) = commits.await.log_err() {
-                    nothing_new = commits.is_empty();
-                    if let Some(newer) = commits.first() {
-                        let commits = LogSource::Range { older: before.head, newer: *newer };
-                        let title = remote_output::update_title(&upstream, before.updated_at);
-                        let repo_id = repo.read_with(cx, |repo, _| repo.id);
-                        workspace
-                            .update_in(cx, |workspace, window, cx| {
-                                open_update_graph(workspace, repo_id, commits, title.into(), window, cx);
-                            })
-                            .ok();
-                    }
-                }
+                nothing_new = show_new_commits(&repo, &workspace, before, &upstream, cx).await == Some(0);
             }
             let action = RemoteAction::Pull(remote);
             this.update(cx, |this, cx| match remote_message {
@@ -3612,6 +3626,61 @@ impl GitPanel {
             })
             .ok();
 
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// IntelliJ's Update on any local branch: a pull for the checked-out one, a fast-forward for others.
+    pub(crate) fn update_branch(
+        &mut self,
+        repo: Entity<Repository>,
+        ref_name: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(branch) = repo.read(cx).branch_list.iter().find(|branch| branch.ref_name == ref_name).cloned() else {
+            return;
+        };
+        if branch.is_head {
+            self.pull_repository(repo, window, cx);
+            return;
+        }
+        if !self.can_push_and_pull(cx) || !self.start_remote_operation(RemoteOperationKind::Pull, cx) {
+            return;
+        }
+
+        let remote = self.get_remote(repo.clone(), Some(branch.name().to_string()), false, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
+                this.clear_remote_operation(cx);
+            });
+            let workspace = this.read_with(cx, |this, _| this.workspace.clone())?;
+            let update = async {
+                let Some(remote) = remote.await? else {
+                    return anyhow::Ok(());
+                };
+                let name = branch.name().to_string();
+                let upstream = remote_output::upstream_name(&branch, &remote);
+                let before =
+                    repo.read_with(cx, |repo, cx| repo.branch_before_pull(name.clone(), upstream.clone(), cx)).await?;
+                let output = repo
+                    .update(cx, |repo, _| repo.update_branch(name.clone(), remote.name.clone(), upstream.clone()))
+                    .await??;
+                let new_commits = show_new_commits(&repo, &workspace, before, &upstream, cx).await;
+                this.update(cx, |this, cx| {
+                    if new_commits == Some(0) {
+                        this.show_nothing_new_toast(&upstream, cx);
+                    } else {
+                        let action = RemoteAction::Update { branch: name.into(), upstream: upstream.into() };
+                        this.show_remote_output(action, output, cx);
+                    }
+                })
+            };
+            if let Err(error) = update.await {
+                log::error!("Error while updating {}: {error:?}", branch.name());
+                this.update(cx, |this, cx| this.show_error_toast("update", error, cx))?;
+            }
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
@@ -3639,7 +3708,8 @@ impl GitPanel {
                 _ => None,
             }
         };
-        let remote = self.get_remote(select_remote, true, window, cx);
+        let remote_branch = (!select_remote).then(|| branch.name().to_string());
+        let remote = self.get_remote(repo.clone(), remote_branch, true, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
@@ -3799,30 +3869,21 @@ impl GitPanel {
         cx.notify();
     }
 
+    /// The remote of `branch`, or one the user picks without a branch or a remote of its own.
     fn get_remote(
         &self,
-        always_select: bool,
+        repo: Entity<Repository>,
+        branch: Option<String>,
         is_push: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl Future<Output = anyhow::Result<Option<Remote>>> + use<> {
-        let repo = self.active_repository.clone();
         let workspace = self.workspace.clone();
         let mut cx = window.to_async(cx);
 
         async move {
-            let repo = repo.context("No active repository")?;
-            let current_remotes: Vec<Remote> = repo
-                .update(&mut cx, |repo, _| {
-                    let current_branch = if always_select {
-                        None
-                    } else {
-                        let current_branch = repo.branch.as_ref().context("No active branch")?;
-                        Some(current_branch.name().to_string())
-                    };
-                    anyhow::Ok(repo.get_remotes(current_branch, is_push))
-                })?
-                .await??;
+            let current_remotes: Vec<Remote> =
+                repo.update(&mut cx, |repo, _| repo.get_remotes(branch, is_push)).await??;
 
             let current_remotes: Vec<_> = current_remotes.into_iter().map(|remotes| remotes.name).collect();
             let selection = cx
@@ -4571,7 +4632,7 @@ impl GitPanel {
             return;
         };
         workspace.update(cx, |workspace, cx| {
-            let toast = StatusToast::new(format!("Nothing new from {upstream}"), cx, |toast, _| {
+            let toast = StatusToast::new(remote_output::nothing_new_message(upstream), cx, |toast, _| {
                 toast
                     .icon(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Muted))
                     .duration(NOTHING_NEW_TOAST_DURATION)

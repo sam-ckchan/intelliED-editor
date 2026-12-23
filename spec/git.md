@@ -138,6 +138,12 @@ repository's `$PATH`; if none is found, the repository is not opened.
   it wasn't.
 - A pull that brought in nothing shows "Nothing new from origin/main" for 5
   seconds.
+- Update works on any local branch. One that isn't checked out is fast-forwarded to its upstream without a
+  checkout (`GitRepository::update_branch`), with the same tab and message. It fails, changing nothing, when
+  the branch has commits of its own and the upstream has new ones, or is checked out in another worktree.
+- The tab and the message name the upstream of the branch that was updated, not of the checked-out one, and
+  by its name on the remote when the local one differs. Without an upstream, the branch of the same name on
+  the remote is used; when there is none, the update fails with git's message.
 
 ### Resolving conflicts
 
@@ -518,13 +524,15 @@ them.
 - Right-clicking a branch (or "HEAD (Current Branch)") in that tree opens the
   same branch menu as the commit menu's "Branch 'name'" submenu (see Commit
   context menu). The checked-out branch's menu starts with Update
-  (`git::Pull`) and Push… (`git::Push`), the panel's own pull and push. Local
-  branches also get Rename… (`branch -m`, prefilled), in this menu and in the
+  (`git::Pull`) and Push… (`git::Push`), the panel's own pull and push. Other
+  local branches get Update too (a fast-forward), and all local ones Rename… (`branch -m`, prefilled), in this menu and in the
   commit menu's submenu.
 - A toolbar row sits above the log (the commit sidebar only describes the
   selected commit, so controls that change what the log shows live here):
-  Update (`git::Pull`, the pull with rebase of the checked-out branch; spins
-  while a remote operation runs, disabled mid-rebase; not in a file history),
+  Update (of the branch the log is limited to, for a remote branch the local one
+  that tracks it, or else the checked-out one, as its tooltip says; spins
+  while a remote operation runs, disabled mid-rebase and for a remote branch
+  nothing tracks; not in a file history),
   the "Text or hash" search field, the branch filter, and Refresh at the right end.
   It uses the pane toolbar metrics (`ui-layout.md`).
 - The log has no header row. Columns are the graph, the subject, the author,

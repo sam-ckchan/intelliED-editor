@@ -4542,6 +4542,20 @@ impl Repository {
         })
     }
 
+    /// See `GitRepository::update_branch`.
+    pub fn update_branch(
+        &mut self,
+        branch: String,
+        remote: SharedString,
+        upstream: String,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        let status = format!("git fetch {remote} ({branch} from {upstream})");
+        self.send_job(Some(status.into()), move |git_repo, _| async move {
+            let RepositoryState { backend, environment, .. } = git_repo;
+            backend.update_branch(branch, remote.to_string(), upstream, environment).await
+        })
+    }
+
     pub fn rebase(&mut self, action: RebaseAction) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
         self.send_job(Some(format!("git rebase {}", action.flag()).into()), move |git_repo, _| async move {
             {

@@ -723,7 +723,7 @@ pub struct BranchBeforePull {
     pub updated_at: Option<i64>,
 }
 
-/// The time of the newest pull or merge of `upstream` in a branch's reflog, newest entry first,
+/// The time of the newest pull, fetch or merge of `upstream` in a branch's reflog, newest entry first,
 /// or else of its oldest entry. Lines are `branch@{<unix time>}`, NUL, subject.
 fn parse_last_update(reflog: &str, upstream: &str) -> Option<i64> {
     let merge = format!("merge {upstream}:");
@@ -734,7 +734,8 @@ fn parse_last_update(reflog: &str, upstream: &str) -> Option<i64> {
             Some((time.parse::<i64>().ok()?, subject))
         })
     };
-    let is_update = |subject: &str| subject.starts_with("pull") || subject.starts_with(&merge);
+    let is_update =
+        |subject: &str| subject.starts_with("pull") || subject.starts_with("fetch") || subject.starts_with(&merge);
     entries().find(|(_, subject)| is_update(subject)).or_else(|| entries().next_back()).map(|(time, _)| time)
 }
 
@@ -744,6 +745,38 @@ async fn load_branch_before_pull(git: &GitBinary, branch: &str, upstream: &str) 
     // A repository can have reflogs turned off.
     let reflog = git.run(&["reflog", "show", "--date=unix", "--format=%gd%x00%gs", &branch, "--"]).await;
     Ok(BranchBeforePull { head, updated_at: reflog.ok().and_then(|reflog| parse_last_update(&reflog, upstream)) })
+}
+
+/// Fetches the upstream of a branch that isn't checked out and fast-forwards the branch to it.
+/// Commits of its own are no obstacle while the upstream has nothing new.
+async fn update_branch(
+    git: GitBinary,
+    env: Arc<FxHashMap<String, String>>,
+    branch: &str,
+    remote: &str,
+    upstream: &str,
+) -> Result<RemoteCommandOutput> {
+    let local_ref = format!("refs/heads/{branch}");
+    let on_remote = git.run(&["config", "--get", &format!("branch.{branch}.merge")]).await;
+    let on_remote = on_remote.map_or_else(|_| local_ref.clone(), |merge| merge.trim().to_string());
+    let fetch = |from: &str, refspec: &str| {
+        let mut command = git.build_command(&["fetch", from, refspec]);
+        command.disclaim().envs(env.iter()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        run_git_command(git.clone(), env.clone(), command)
+    };
+    let output = fetch(remote, &on_remote).await?;
+
+    let is_ancestor =
+        async |older: &str, newer: &str| git.run(&["merge-base", "--is-ancestor", older, newer]).await.is_ok();
+    if is_ancestor(upstream, &local_ref).await {
+        return Ok(output);
+    }
+    anyhow::ensure!(
+        is_ancestor(&local_ref, upstream).await,
+        "'{branch}' has commits that are not in {upstream}. Check it out to update it."
+    );
+    // Unlike `update-ref`, this leaves a branch checked out in another worktree alone.
+    fetch(".", &format!("{upstream}:{local_ref}")).await
 }
 
 /// The commits `newer` has and `older` doesn't, `newer` itself first.
@@ -1142,6 +1175,15 @@ pub trait GitRepository: Send + Sync {
         // This method takes an AsyncApp to ensure it's invoked on the main thread,
         // otherwise git-credentials-manager won't work.
         cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
+
+    /// Fast-forwards a branch that isn't checked out to its upstream (`origin/main`), fetched first.
+    fn update_branch(
+        &self,
+        branch: String,
+        remote: String,
+        upstream: String,
+        env: Arc<FxHashMap<String, String>>,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
 
     fn rebase(
@@ -2674,6 +2716,17 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
+    fn update_branch(
+        &self,
+        branch: String,
+        remote: String,
+        upstream: String,
+        env: Arc<FxHashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        let git = GitBinary::new(self.git_binary_path.clone(), self.command_directory());
+        async move { update_branch(git, env, &branch, &remote, &upstream).await }.boxed()
+    }
+
     fn rebase(
         &self,
         action: RebaseAction,
@@ -3252,6 +3305,7 @@ fn apply_patch_args(reverse: bool) -> Vec<&'static str> {
     args
 }
 
+#[derive(Clone)]
 pub(crate) struct GitBinary {
     git_binary_path: PathBuf,
     working_directory: PathBuf,
@@ -3635,6 +3689,8 @@ mod tests {
         assert_eq!(super::parse_last_update(reflog, "origin/main"), Some(40));
         let merged = "main@{30}\0merge topic: Fast-forward\nmain@{20}\0merge origin/main: Fast-forward\n";
         assert_eq!(super::parse_last_update(merged, "origin/main"), Some(20));
+        let fetched = "main@{30}\0fetch . origin/main:main: fast-forward\nmain@{20}\0pull: Fast-forward\n";
+        assert_eq!(super::parse_last_update(fetched, "origin/main"), Some(30));
         // Never updated: since it was created.
         assert_eq!(super::parse_last_update("main@{50}\0commit: x\nmain@{10}\0clone: from u\n", "o/m"), Some(10));
         assert_eq!(super::parse_last_update("", "origin/main"), None);
@@ -3653,6 +3709,46 @@ mod tests {
         assert_eq!(between("main").iter().map(ToString::to_string).collect::<Vec<_>>(), expected);
         assert_eq!(between("other"), []);
         block_on(super::load_branch_before_pull(&repo.binary(), "missing", "main")).unwrap_err();
+    }
+
+    #[test]
+    fn update_branch_fast_forwards_to_the_upstream_of_another_name() {
+        let remote = TestRepo::new();
+        let repo = TestRepo::new();
+        repo.git(&["remote", "add", "origin", &remote.dir.path().to_string_lossy()]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "hotfix", "origin/other"]);
+        repo.git(&["branch", "-q", "--set-upstream-to=origin/other", "hotfix"]);
+        repo.git(&["switch", "-q", "main"]);
+        let update = |branch: &str, upstream: &str| {
+            block_on(super::update_branch(repo.binary(), super::Arc::default(), branch, "origin", upstream))
+        };
+        let sha = |repo: &TestRepo, revision: &str| repo.git(&["rev-parse", revision]);
+        let main = sha(&repo, "main");
+
+        remote.commit("remote", "d.txt", "5\n");
+        update("hotfix", "origin/other").unwrap();
+        assert_eq!(sha(&repo, "hotfix"), sha(&remote, "other"));
+        assert_eq!(sha(&repo, "main"), main);
+        let before = block_on(super::load_branch_before_pull(&repo.binary(), "hotfix", "origin/other")).unwrap();
+        assert!(before.updated_at.is_some());
+
+        // Ahead only: nothing new, and its own commit stays.
+        repo.git(&["switch", "-q", "hotfix"]);
+        repo.commit("local", "e.txt", "6\n");
+        repo.git(&["switch", "-q", "main"]);
+        let local = sha(&repo, "hotfix");
+        update("hotfix", "origin/other").unwrap();
+        assert_eq!(sha(&repo, "hotfix"), local);
+
+        remote.commit("remote 2", "d.txt", "7\n");
+        let error = update("hotfix", "origin/other").unwrap_err().to_string();
+        assert!(error.contains("'hotfix' has commits that are not in origin/other"), "{error}");
+        assert_eq!(sha(&repo, "hotfix"), local);
+
+        // No upstream, and no branch of that name on the remote.
+        repo.git(&["branch", "local-only"]);
+        update("local-only", "origin/local-only").unwrap_err();
     }
 
     #[test]
