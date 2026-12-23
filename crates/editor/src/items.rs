@@ -521,7 +521,11 @@ impl ProjectItem for Editor {
             let (top_row, offset) = restoration_data.scroll_position;
             let anchor = multibuffer_snapshot.anchor_before(Point::new(top_row, 0));
             editor.set_scroll_anchor(ScrollAnchor { anchor, offset }, window, cx);
+        } else {
+            editor.fold_imports_when_parsed = true;
         }
+        // A buffer that is open elsewhere is parsed already.
+        editor.update_import_creases(window, cx);
 
         editor
     }

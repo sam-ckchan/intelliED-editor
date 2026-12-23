@@ -14,6 +14,7 @@ mod buffer;
 mod diagnostic;
 mod diagnostic_set;
 mod fallback_highlight;
+mod imports;
 mod language_registry;
 
 pub mod language_settings;
@@ -56,6 +57,7 @@ use gpui::AsyncApp;
 use gpui::Entity;
 use gpui::EntityId;
 use gpui::SharedString;
+pub use imports::import_blocks;
 pub use language_core::BlockCommentConfig;
 pub use language_core::BracketPair;
 pub use language_core::BracketPairConfig;

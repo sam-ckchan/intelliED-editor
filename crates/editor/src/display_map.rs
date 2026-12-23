@@ -897,6 +897,19 @@ impl DisplayMap {
         }
     }
 
+    /// Replaces the creases `old_ids` by ones that fold `ranges`, without folding them.
+    pub(super) fn replace_creases(
+        &mut self,
+        old_ids: Vec<CreaseId>,
+        ranges: impl IntoIterator<Item = Range<Anchor>>,
+        cx: &Context<Self>,
+    ) -> Vec<CreaseId> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        self.crease_map.remove(old_ids, &snapshot);
+        let placeholder = self.fold_placeholder.clone();
+        self.crease_map.insert(ranges.into_iter().map(|range| Crease::simple(range, placeholder.clone())), &snapshot)
+    }
+
     /// Removes all LSP folding-range creases for a single buffer.
     pub(super) fn clear_lsp_folding_ranges(&mut self, buffer_id: BufferId, cx: &Context<Self>) {
         if let Some(old_ids) = self.lsp_folding_crease_ids.remove(&buffer_id) {

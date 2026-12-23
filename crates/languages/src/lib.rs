@@ -219,6 +219,46 @@ mod tests {
         result
     }
 
+    /// What is left of the imports of `source` once they are folded, a line per block.
+    fn folded_imports(grammar: tree_sitter::Language, source: &str) -> Vec<String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).expect("grammar loads");
+        let tree = parser.parse(source, None).expect("source parses");
+        language::import_blocks(tree.root_node())
+            .into_iter()
+            .map(|block| {
+                let line_start = source[..block.start].rfind('\n').map_or(0, |newline| newline + 1);
+                let line_end = source[block.end..].find('\n').map_or(source.len(), |newline| block.end + newline);
+                format!("{}⋯{}", &source[line_start..block.start], &source[block.end..line_end])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn imports_fold_to_their_first_keyword() {
+        let java = "package a;\n\nimport b.C;\n// kept inside\nimport static d.E.*;\n\n/** F */\nclass F {}\n";
+        assert_eq!(folded_imports(tree_sitter_java::LANGUAGE.into(), java), ["import ⋯"]);
+        assert_eq!(folded_imports(tree_sitter_java::LANGUAGE.into(), "import b.C;\nclass F {}\n"), [""; 0]);
+
+        let go = "package a\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc f() {}\n";
+        assert_eq!(folded_imports(tree_sitter_go::LANGUAGE.into(), go), ["import ⋯"]);
+
+        let python = "\"\"\"Doc.\"\"\"\nfrom __future__ import x\nimport os\n\nfrom a import (\n  b,\n)\n\nf()\n";
+        assert_eq!(folded_imports(tree_sitter_python::LANGUAGE.into(), python), ["from ⋯"]);
+
+        let rust = "mod a;\npub use a::B;\n#[cfg(test)]\nuse c::D;\nmod e;\nuse f::{\n    G,\n};\nfn h() {}\n";
+        assert_eq!(folded_imports(tree_sitter_rust::LANGUAGE.into(), rust), ["pub use ⋯", "use ⋯"]);
+
+        let script =
+            "'use client';\nimport a from 'a';\nimport { b } from 'b';\nimport './c.css';\nexport * from 'd';\n";
+        for (dir, grammar) in typescript::grammars() {
+            assert_eq!(folded_imports(grammar, script), ["import ⋯"], "{dir}");
+        }
+
+        let css = "@import 'a';\n@import 'b';\n";
+        assert_eq!(folded_imports(tree_sitter_css::LANGUAGE.into(), css), [""; 0]);
+    }
+
     #[test]
     fn typescript_types_are_highlighted_by_part_not_as_whole_annotations() {
         let source = "const f = (a: Foo<string>): void => { return; };\nfunction g(this: Bar): this {}\n";

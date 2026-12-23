@@ -1351,6 +1351,10 @@ pub struct Editor {
     colors: Option<LspColorData>,
     post_scroll_update: Task<()>,
     use_document_folding_ranges: bool,
+    /// Makes the import blocks foldable; see `update_import_creases`.
+    import_creases: Vec<display_map::CreaseId>,
+    /// The file was just opened: fold its imports once it is parsed.
+    fold_imports_when_parsed: bool,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
@@ -2202,6 +2206,8 @@ impl Editor {
             offscreen_lsp_data_tasks: FxHashMap::default(),
             colors: None,
             use_document_folding_ranges: false,
+            import_creases: Vec::new(),
+            fold_imports_when_parsed: false,
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
@@ -7130,6 +7136,7 @@ impl Editor {
                 cx.emit(EditorEvent::BuffersEdited { buffer_ids: buffer_ids.clone() });
             }
             multi_buffer::Event::Reparsed(buffer_id) => {
+                self.update_import_creases(window, cx);
                 self.refresh_runnables(Some(*buffer_id), window, cx);
                 self.refresh_selected_text_highlights(&self.display_snapshot(cx), true, window, cx);
                 self.refresh_spell_check(cx);

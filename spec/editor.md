@@ -34,6 +34,11 @@
   line files).
   The gutter right-click menu has a matching "Copy File Location" entry with
   the same row/selection behaviour.
+- The imports of a file fold to `import ⋯` when it opens, as in IntelliJ (Java, Go, Rust, Python,
+  JavaScript and TypeScript; `language::import_blocks` finds them in the syntax tree, so no language
+  server is needed). A block on one line stays, as does one the cursor is sent to. It happens once per
+  file and pane: reopening the file restores the folds it was left with. The gutter arrow folds and
+  unfolds the block at any time.
 - No vertical scrollbar: the minimap is the vertical scroll widget. The
   markers the scrollbar used to carry are drawn on the minimap, aligned with
   the minimap row of their line (so clicking a marker lands on it): cursor

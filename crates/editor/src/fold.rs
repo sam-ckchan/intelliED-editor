@@ -1,4 +1,5 @@
 use std::any::TypeId;
+use std::mem;
 
 use gpui::IntoElement;
 use ui::font;
@@ -522,6 +523,38 @@ impl Editor {
         self.inlay_hint_visibility_changed(cx);
     }
 
+    /// Makes the blocks of imports foldable as they are after a parse, and folds them in a file that
+    /// was just opened, as IntelliJ does. A block the cursor was sent to stays open.
+    pub(super) fn update_import_creases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mode.is_full() {
+            return;
+        }
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let Some(buffer) = snapshot.as_singleton() else {
+            return;
+        };
+        let is_parsed = buffer.syntax_layers().next().is_some();
+        let blocks: Vec<_> = buffer
+            .import_blocks()
+            .into_iter()
+            .map(|block| MultiBufferOffset(block.start)..MultiBufferOffset(block.end))
+            .collect();
+
+        if !blocks.is_empty() || !self.import_creases.is_empty() {
+            let old_creases = mem::take(&mut self.import_creases);
+            let ranges =
+                blocks.iter().map(|block| snapshot.anchor_after(block.start)..snapshot.anchor_before(block.end));
+            self.import_creases =
+                self.display_map.update(cx, |display_map, cx| display_map.replace_creases(old_creases, ranges, cx));
+        }
+
+        if is_parsed && mem::take(&mut self.fold_imports_when_parsed) {
+            let selections = self.selections.all::<MultiBufferOffset>(&self.display_snapshot(cx));
+            let selections: Vec<_> = selections.into_iter().map(|selection| selection.range()).collect();
+            self.fold_ranges(ranges_without_selections(blocks, &selections), false, window, cx);
+        }
+    }
+
     /// Removes any folds whose ranges intersect any of the given ranges.
     pub fn unfold_ranges<T: ToOffset + Clone>(
         &mut self,
@@ -784,6 +817,13 @@ impl Editor {
     }
 }
 
+fn ranges_without_selections<T: PartialOrd>(mut ranges: Vec<Range<T>>, selections: &[Range<T>]) -> Vec<Range<T>> {
+    ranges.retain(|range| {
+        !selections.iter().any(|selection| selection.start <= range.end && selection.end >= range.start)
+    });
+    ranges
+}
+
 fn all_buffers_folded(mut buffer_ids: impl Iterator<Item = BufferId>, folded: &FxHashSet<BufferId>) -> bool {
     let mut any = false;
     buffer_ids.all(|buffer_id| {
@@ -799,6 +839,14 @@ mod tests {
     use super::BufferId;
     use super::FxHashSet;
     use super::all_buffers_folded;
+
+    #[test]
+    fn test_ranges_without_selections() {
+        let keep = |selection| super::ranges_without_selections(vec![7..20, 30..40], &[selection]);
+        assert_eq!(keep(0..0), [7..20, 30..40]);
+        assert_eq!(keep(7..7), [30..40]);
+        assert_eq!(keep(15..35), []);
+    }
 
     #[test]
     fn test_all_buffers_folded() {
