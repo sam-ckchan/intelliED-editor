@@ -1,4 +1,5 @@
 use std::mem;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +16,10 @@ use gpui::Anchor;
 use gpui::AnyElement;
 use gpui::App;
 use gpui::AppContext as _;
+use gpui::ClickEvent;
 use gpui::ClipboardItem;
 use gpui::DismissEvent;
+use gpui::DragMoveEvent;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::Focusable;
@@ -109,6 +112,61 @@ const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 const MAX_RANGE_COMMIT_ROWS: usize = 10;
 /// Branches and tags shown before "Show N more".
 const MAX_REF_LABELS: usize = 4;
+
+/// What the divider leaves of the changed files, and of the commit under them.
+const MIN_FILES_HEIGHT: Pixels = px(90.);
+const MIN_DETAILS_HEIGHT: Pixels = px(60.);
+const DIVIDER_HANDLE_HEIGHT: Pixels = px(7.);
+
+/// The height the divider was dragged to, for every commit and kept across restarts. Unset, the
+/// commit takes what its text needs, up to half.
+#[derive(Default)]
+struct DetailsHeight {
+    height: Option<Pixels>,
+    _save: Option<Task<()>>,
+}
+
+impl gpui::Global for DetailsHeight {}
+
+impl DetailsHeight {
+    fn get(cx: &App) -> Option<Pixels> {
+        cx.try_global::<Self>().and_then(|details| details.height)
+    }
+
+    fn set(height: Option<Pixels>, cx: &mut App) {
+        let timer = cx.background_executor().timer(DETAILS_HEIGHT_SAVE_DELAY);
+        let save = cx.background_spawn(async move {
+            timer.await;
+            let contents = height.map(|height| f32::from(height).to_string()).unwrap_or_default();
+            std::fs::write(details_height_file(), contents).log_err();
+        });
+        cx.set_global(Self { height, _save: Some(save) });
+        cx.refresh_windows();
+    }
+}
+
+/// Written once a drag pauses, not with every move of it.
+const DETAILS_HEIGHT_SAVE_DELAY: Duration = Duration::from_millis(200);
+
+fn details_height_file() -> PathBuf {
+    paths::data_dir().join("commit-details-height")
+}
+
+fn parse_details_height(contents: &str) -> Option<Pixels> {
+    contents.trim().parse().ok().filter(|height: &f32| height.is_finite() && *height > 0.).map(px)
+}
+
+pub(crate) fn init(cx: &mut App) {
+    let saved = std::fs::read_to_string(details_height_file()).ok();
+    cx.set_global(DetailsHeight { height: saved.as_deref().and_then(parse_details_height), _save: None });
+}
+
+#[derive(Clone)]
+struct DraggedDetailsDivider;
+
+fn clamp_details_height(height: Pixels, available: Pixels) -> Pixels {
+    height.min(available - MIN_FILES_HEIGHT).max(MIN_DETAILS_HEIGHT)
+}
 
 pub enum CommitDetailsEvent {
     /// A changed file was clicked.
@@ -878,6 +936,7 @@ impl CommitDetailsPanel {
         v_flex()
             .min_w_0()
             .flex_1()
+            .min_h(MIN_FILES_HEIGHT)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -980,16 +1039,40 @@ impl Render for CommitDetailsPanel {
 
         v_flex()
             .size_full()
+            .on_drag_move(|event: &DragMoveEvent<DraggedDetailsDivider>, _, cx| {
+                let height = event.bounds.bottom() - event.event.position.y;
+                DetailsHeight::set(Some(clamp_details_height(height, event.bounds.size.height)), cx);
+            })
             // IntelliJ's order: the changed files on top, the commit under them.
             .child(self.render_changed_files(window, cx))
-            .child(Divider::horizontal())
-            // At most half the height, scrolling, so a short tool window still lists the files.
+            .child(
+                div().relative().flex_none().w_full().child(Divider::horizontal()).child(
+                    div()
+                        .id("commit-details-resize-handle")
+                        .absolute()
+                        .top(-DIVIDER_HANDLE_HEIGHT / 2.)
+                        .left_0()
+                        .w_full()
+                        .h(DIVIDER_HANDLE_HEIGHT)
+                        .cursor_row_resize()
+                        .on_click(|event: &ClickEvent, _, cx| {
+                            if event.click_count() == 2 {
+                                DetailsHeight::set(None, cx);
+                            }
+                        })
+                        .on_drag(DraggedDetailsDivider, |_, _, _, cx| cx.new(|_| gpui::Empty)),
+                ),
+            )
             .child(
                 v_flex()
                     .id("commit-details")
-                    .flex_none()
                     .w_full()
-                    .max_h(relative(0.5))
+                    .map(|this| match DetailsHeight::get(cx) {
+                        // Gives way in a shorter tool window than it was dragged in.
+                        Some(height) => this.h(height).min_h(MIN_DETAILS_HEIGHT).flex_shrink(1.),
+                        // At most half the height, so a short tool window still lists the files.
+                        None => this.flex_none().max_h(relative(0.5)),
+                    })
                     .overflow_y_scroll()
                     .track_scroll(&self.details_scroll_handle)
                     .map(|this| {
@@ -1348,6 +1431,8 @@ mod tests {
     use super::CommitFileStatus;
     use super::FileStatus;
     use super::FxHashMap;
+    use super::MIN_DETAILS_HEIGHT;
+    use super::MIN_FILES_HEIGHT;
     use super::MarkdownStyle;
     use super::Modules;
     use super::RepoPath;
@@ -1357,9 +1442,11 @@ mod tests {
     use super::ancestor_dirs;
     use super::build_changed_file_tree_entries;
     use super::changed_file_row_indent;
+    use super::clamp_details_height;
     use super::commit_message_style;
     use super::compute_diff_stats;
     use super::directory_paths;
+    use super::parse_details_height;
     use super::px;
     use super::revealed_entry_index;
 
@@ -1409,6 +1496,24 @@ mod tests {
         assert_eq!(range.label(newer), "1111111 ↔ 2222222");
         assert_eq!(range.revision(newer), format!("{older}..{newer}"));
         assert_eq!(range.summary(), "Comparing 2 commits");
+    }
+
+    #[test]
+    fn test_clamp_details_height() {
+        assert_eq!(clamp_details_height(px(200.), px(600.)), px(200.));
+        assert_eq!(clamp_details_height(px(590.), px(600.)), px(600.) - MIN_FILES_HEIGHT);
+        assert_eq!(clamp_details_height(px(5.), px(600.)), MIN_DETAILS_HEIGHT);
+        // Too short for both: the commit keeps its minimum.
+        assert_eq!(clamp_details_height(px(200.), px(100.)), MIN_DETAILS_HEIGHT);
+    }
+
+    #[test]
+    fn test_parse_details_height() {
+        assert_eq!(parse_details_height("212.5\n"), Some(px(212.5)));
+        // Empty after a reset to the default.
+        assert_eq!(parse_details_height(""), None);
+        assert_eq!(parse_details_height("-3"), None);
+        assert_eq!(parse_details_height("NaN"), None);
     }
 
     #[test]

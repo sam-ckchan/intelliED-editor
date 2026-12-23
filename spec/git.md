@@ -366,6 +366,10 @@ points below say Git History "is shown", read: has focus.
   loaded (graph reopened) or arrive later (unless a specific commit is being
   selected, e.g. "Show in Git History"), so the sidebar is always shown except
   for an empty history. One rule (`select_newest_if_unselected`) serves both.
+- The line between the changed files and the commit under them can be dragged. The height is one for every commit
+  and kept across restarts (`<data dir>/commit-details-height`); a double click goes back to the default, what
+  the commit's text needs, up to half. Both sides keep a minimum height, and in a tool window too short for the
+  saved height the commit gives way first.
 - Its changed files rows match the git panel's (row height, padding, tree
   indent and guides, icon gap, default-size labels), sharing the git panel's
   constants, so the list reads the same in Editor and Git History mode.

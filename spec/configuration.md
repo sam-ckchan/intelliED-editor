@@ -41,7 +41,7 @@ migrator, or Vim/Helix mode.
   window deactivates, formatting on save; closing a dirty, autosavable buffer
   saves it instead of prompting. Reopening a file in the same pane restores
   its selections, folds and scroll position.
-- Not persisted: panel sizes, window bounds (every new window, restored
+- Not persisted: panel sizes (except the commit details' height, see `git.md`), window bounds (every new window, restored
   ones included, is created filling the visible area of its display so all
   windows match; not zoomed, since macOS zooms a not-yet-shown window against
   the wrong screen. The display is ed's frontmost window's, which works even

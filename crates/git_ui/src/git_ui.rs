@@ -126,6 +126,7 @@ pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
     commit_view::init(cx);
     file_grouping::init(cx);
+    commit_details_panel::init(cx);
     git_graph::init(cx);
 
     git_ui_core::set_branch_picker_builder(
