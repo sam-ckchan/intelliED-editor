@@ -93,9 +93,54 @@ an upstream commit not taken. Only its test fix was ported.
   idle cost and memory were already low and stay so. Launch time is the same
   (0.3 s; the old build's first 2.6 s was a cold start).
 
+## Second pass: owned swap chain (2026-12-23)
+
+`upstream/main` from `f9087186` to `ce4fbcd4`. A big architecture change: how the
+app puts frames on screen (`accbc2d4`; design in `spec/platform.md`).
+
+- GPUI is still there: upstream has not replaced it with a native crate. What
+  became native is the layer under it, in two steps: the runtime (GCD instead of
+  smol, first pass) and now the presentation.
+- Before: `CAMetalLayer` owned the drawables. macOS grew the pool to 5
+  window-sized ones, never shrank it, and scheduled frames about 41 ms ahead
+  (upstream's measurement).
+- Now: Metal draws into `IOSurface`s the renderer owns (at most 3, allocated on
+  demand, freed on resize), set as the contents of a plain `CALayer` and paced by
+  the view's `CADisplayLink`, all through `objc2`.
+- Trade-off: buffer reuse, resize and frame pacing are now this project's code,
+  not Apple's.
+
+| upstream | intelliED | what it brings |
+|---|---|---|
+| `accbc2d4` | `f097601b` | the swap chain above, and `edctl resize` to test it |
+| `8cd452d4` | `1c3ec9bd` | per-window glyph cache |
+| `93101663` | `5e97d666` | no sprites for glyphs without ink (spaces); font metrics stored |
+| `4e6f1dc0` | `1f95c691` | no mouse move listeners for clicks and cursors that don't need them |
+| `73e879df` | `58a9b51d` | a list's scroll deltas summed between paints |
+| `cab7bf4d` | `f5b267ac` | terminal: quadratic background merge and redundant draws fixed |
+| `15756757` | `dbb699d0` | children no longer inherit another command's pipe, which could leave a git scan waiting forever; process starts are serial |
+| `9764520a`, `3ce165ce` | `538b7762`, `f3bc9ca9` | images, SVGs and glyphs sampled only inside their atlas tile |
+| `80d57275` | `a57738ea` | glyph bounds measured with the font used for drawing |
+| `87a8064d`, `7ca66184`, `b334e265` | `86a5ae62`, `4a97b9ba`, `094a8d12` | input methods: composition ends on mouse down, pointer hides, Option shortcuts work |
+| `fc3a6d3d`, `f9ac40a0`, `c3b55d70` | `7400c83d`, `67049afe`, `6cab6a30` | scroll clamping, clicks surviving a key press, traffic lights hover area |
+
+Measured in the foreground, dev builds (`opt-level = 3`), old = `8c3f8af2`, new =
+the whole pass, four alternated runs each, scrolling `editor.rs` (mean, range):
+
+| | old | new | change |
+|---|---|---|---|
+| memory, idle | 224 MB (216-230) | 178 MB (164-200) | about -21% |
+| memory, after scrolling | 243 MB (238-252) | 185 MB (169-205) | about -24% |
+| of it `IOSurface` | 111 MB | 66 MB (92 in one run) | |
+| process CPU | 1.47 s (1.36-1.58) | 1.39 s (1.25-1.46) | about -5%, ranges overlap |
+
+Frame draw time is within the noise. Presenting takes longer on the main thread
+(about 0.2 to 0.4 ms a frame). Input latency was not measured.
+
 ## Next pass
 
 - Upstream commits after `8e1663aa` touching gpui were only taken where listed
   above; `upstream/main` has more (Taffy 0.16, sum-tree list simplification, ...).
-  Start the next review from `f9087186` for macOS / performance changes.
+  Reviewed to `ce4fbcd4` on 2026-12-23: see the second pass
+  above. Start the next review from `ce4fbcd4`.
 - `neo` still mirrors `upstream/neo`, which upstream no longer updates.

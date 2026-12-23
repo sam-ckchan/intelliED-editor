@@ -28,6 +28,15 @@
     the whitespace setting), Vue/Emmet completions, capability strings
     allocation, upstream's lexer, lint, module-split and feature commits.
 
+- 2026-12-23, `upstream/main` from `f9087186` to `ce4fbcd4` (v2.34.0, 130 commits). `neo` has no new commits.
+  - macOS / GPUI optimization, including the new presentation layer (a big architecture change): see
+    `research/macos-upgrade.md`.
+  - also taken: Git History commit ranges (`dbf3809a`, `894cd8e6`), git scans that
+    never finished because a child inherited another command's pipe (`15756757`), ranged edit queries,
+    fragment ids, on-demand terminal selection text, and fixes to auto-indent, uncomment and soft wrap.
+  - deferred: `16fad57e` (needs the row cache of `3641f202`), `a06f8981` (line endings and unstaging; worth a look),
+    list reveal (`862141ef`, `f149fb8a`), image decode limit (`e7e3d092`), SVG raster (`96e7c443`).
+
 ## How to sync
 
 - `git fetch upstream`, then fast-forward `neo` to `upstream/neo` (`neo` is a read-only mirror) and merge `neo` into
