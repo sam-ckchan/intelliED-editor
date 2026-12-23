@@ -102,6 +102,7 @@ pub mod commit_view;
 mod conflict_view;
 pub(crate) mod conflicts_modal;
 mod diff_multibuffer;
+mod file_grouping;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_view_options;
@@ -125,6 +126,7 @@ pub mod unstaged_diff;
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
     commit_view::init(cx);
+    file_grouping::init(cx);
     git_graph::init(cx);
 
     git_ui_core::set_branch_picker_builder(

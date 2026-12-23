@@ -64,6 +64,7 @@ use ui::DiffStat;
 use ui::Disclosure;
 use ui::Divider;
 use ui::IndentGuideColors;
+use ui::PopoverMenu;
 use ui::Tooltip;
 use ui::WithScrollbar;
 use ui::prelude::ActiveTheme;
@@ -76,16 +77,20 @@ use ui::prelude::ElementId;
 use ui::prelude::Icon;
 use ui::prelude::IconButton;
 use ui::prelude::IconName;
+use ui::prelude::IconPosition;
 use ui::prelude::IconSize;
 use ui::prelude::Label;
 use ui::prelude::LabelCommon;
 use ui::prelude::LabelSize;
-use ui::prelude::Toggleable;
 use ui::prelude::div;
 use ui::prelude::h_flex;
 use ui::prelude::v_flex;
 use util::ResultExt;
 
+use crate::file_grouping::FileGrouping;
+use crate::file_grouping::Modules;
+use crate::file_grouping::find_modules;
+use crate::file_grouping::module_of;
 use crate::git_graph;
 use crate::git_graph::ToggleChangedFilesView;
 use crate::git_graph::format_timestamp;
@@ -191,7 +196,8 @@ pub struct CommitDetailsPanel {
     search_highlight: Option<(String, bool)>,
     files_scroll_handle: UniformListScrollHandle,
     range_scroll_handle: UniformListScrollHandle,
-    view_mode: ChangedFilesViewMode,
+    /// The modules of `files`, once looked up.
+    modules: Option<Modules>,
     expanded_dirs: FxHashMap<RepoPath, bool>,
     /// The file whose revision is open in the active tab.
     revealed_path: Option<RepoPath>,
@@ -201,6 +207,7 @@ pub struct CommitDetailsPanel {
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     _message_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
+    _modules_task: Option<Task<()>>,
     _nearest_branch_task: Option<Task<()>>,
     _branches_task: Option<Task<()>>,
 }
@@ -225,7 +232,7 @@ impl CommitDetailsPanel {
             search_highlight: None,
             files_scroll_handle: UniformListScrollHandle::new(),
             range_scroll_handle: UniformListScrollHandle::new(),
-            view_mode: ChangedFilesViewMode::default(),
+            modules: None,
             expanded_dirs: FxHashMap::default(),
             revealed_path: None,
             scroll_to_revealed: false,
@@ -234,6 +241,7 @@ impl CommitDetailsPanel {
             context_menu: None,
             _message_task: None,
             _diff_task: None,
+            _modules_task: None,
             _nearest_branch_task: None,
             _branches_task: None,
         }
@@ -286,6 +294,7 @@ impl CommitDetailsPanel {
         self.sha = Some(sha);
         self.range = range;
         self.files = None;
+        self.modules = None;
         self.diff = None;
         self.diff_stats = (0, 0);
         self.message = None;
@@ -295,6 +304,7 @@ impl CommitDetailsPanel {
         self.revealed_path = None;
         self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self._diff_task = None;
+        self._modules_task = None;
         self._message_task = None;
         self._nearest_branch_task = None;
         self._branches_task = None;
@@ -421,8 +431,29 @@ impl CommitDetailsPanel {
     pub fn set_diff(&mut self, diff: Arc<CommitDiff>, cx: &mut Context<Self>) {
         self.files = Some(diff.files.iter().map(ChangedFileEntry::from_commit_file).collect());
         self.diff_stats = compute_diff_stats(&diff);
+        self.load_modules(&diff, cx);
         self.diff = Some(diff);
         cx.notify();
+    }
+
+    fn load_modules(&mut self, diff: &Arc<CommitDiff>, cx: &Context<Self>) {
+        let Some(repository) = self.repository.upgrade() else {
+            self.modules = Some(Modules::new());
+            return;
+        };
+        let work_dir = repository.read(cx).work_directory_abs_path.clone();
+        let diff = diff.clone();
+        let modules = cx.background_spawn(async move {
+            find_modules(diff.files.iter().map(|file| file.path.as_unix_str()), &work_dir)
+        });
+        self._modules_task = Some(cx.spawn(async move |this, cx| {
+            let modules = modules.await;
+            this.update(cx, |this, cx| {
+                this.modules = Some(modules);
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// The repository of the shown commit, while it is still open.
@@ -441,6 +472,10 @@ impl CommitDetailsPanel {
         for dir in ancestor_dirs(repo_path) {
             self.expanded_dirs.insert(dir, true);
         }
+        // The repository's own module.
+        if let Ok(root) = RepoPath::new("") {
+            self.expanded_dirs.insert(root, true);
+        }
         self.revealed_path = Some(repo_path.clone());
         self.scroll_to_revealed = true;
         cx.notify();
@@ -452,8 +487,8 @@ impl CommitDetailsPanel {
         self.apply_search_highlight(cx);
     }
 
-    pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        self.view_mode = self.view_mode.toggled();
+    pub(crate) fn set_grouping(&self, grouping: FileGrouping, cx: &mut Context<Self>) {
+        grouping.set(cx);
         self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -777,21 +812,26 @@ impl CommitDetailsPanel {
     }
 
     fn render_changed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut files = self.files.clone().unwrap_or_default();
-        let changed_files_count = files.len();
+        let grouping = FileGrouping::get(cx);
+        let changed_files_count = self.files.as_ref().map_or(0, Vec::len);
+        // Shown once the modules are known, not in another grouping first.
+        let is_loaded = self.files.is_some() && (self.modules.is_some() || grouping != FileGrouping::Module);
+        let mut files = self.files.clone().filter(|_| is_loaded).unwrap_or_default();
         let (lines_added, lines_removed) = self.diff_stats;
-        let is_tree_view = self.view_mode.is_tree();
+        let is_tree_view = grouping != FileGrouping::Flat;
         if !is_tree_view {
             files.sort_by_key(|file| file.commit_status);
         }
         let flat_entries = Rc::new(files);
         let tree_entries: Rc<Vec<ChangedFileTreeEntry>> = if is_tree_view {
-            Rc::new(build_changed_file_tree_entries(flat_entries.as_ref().clone(), &self.expanded_dirs))
+            let no_modules = Modules::new();
+            let modules = self.modules.as_ref().filter(|_| grouping == FileGrouping::Module).unwrap_or(&no_modules);
+            Rc::new(build_changed_file_tree_entries(flat_entries.as_ref().clone(), modules, &self.expanded_dirs))
         } else {
             Rc::default()
         };
         // Keep a pending reveal until the changed files have loaded.
-        if self.files.is_some()
+        if is_loaded
             && mem::take(&mut self.scroll_to_revealed)
             && let Some(ix) = self
                 .revealed_path
@@ -802,14 +842,29 @@ impl CommitDetailsPanel {
         }
         let revealed_path = self.revealed_path.clone();
 
-        let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
-            .icon_size(IconSize::Small)
-            .toggle_state(is_tree_view)
-            .tooltip({
-                let tooltip = if is_tree_view { "Show Flat View" } else { "Show Tree View" };
-                move |_, cx| Tooltip::for_action(tooltip, &ToggleChangedFilesView, cx)
+        let panel = cx.weak_entity();
+        let grouping_menu = PopoverMenu::new("changed-files-grouping-menu")
+            .menu(move |window, cx| {
+                let panel = panel.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    FileGrouping::ALL.into_iter().fold(menu.header("Group Files By"), |menu, option| {
+                        let panel = panel.clone();
+                        menu.toggleable_entry(
+                            option.label(),
+                            option == grouping,
+                            IconPosition::End,
+                            None,
+                            move |_, cx| {
+                                panel.update(cx, |panel, cx| panel.set_grouping(option, cx)).ok();
+                            },
+                        )
+                    })
+                }))
             })
-            .on_click(cx.listener(|this, _, _window, cx| this.toggle_view_mode(cx)));
+            .trigger_with_tooltip(
+                IconButton::new("changed-files-grouping", IconName::ListTree).icon_size(IconSize::Small),
+                |_, cx| Tooltip::for_action("Group Files", &ToggleChangedFilesView, cx),
+            );
 
         v_flex()
             .min_w_0()
@@ -836,7 +891,7 @@ impl CommitDetailsPanel {
                                 .color(Color::Muted),
                             )
                             .child(Divider::vertical())
-                            .child(view_toggle),
+                            .child(grouping_menu),
                     )
                     .child(DiffStat::new("commit-diff-stat", lines_added, lines_removed)),
             )
@@ -1131,32 +1186,14 @@ struct ChangedFileTreeStatusEntry {
     depth: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ChangedFilesViewMode {
-    Flat,
-    #[default]
-    Tree,
-}
-
-impl ChangedFilesViewMode {
-    const fn toggled(self) -> Self {
-        match self {
-            Self::Flat => Self::Tree,
-            Self::Tree => Self::Flat,
-        }
-    }
-
-    const fn is_tree(self) -> bool {
-        matches!(self, Self::Tree)
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct ChangedFileDirectoryEntry {
     path: RepoPath,
     name: SharedString,
     depth: usize,
     expanded: bool,
+    file_count: usize,
+    is_module: bool,
 }
 
 impl ChangedFileDirectoryEntry {
@@ -1170,9 +1207,16 @@ impl ChangedFileDirectoryEntry {
                 Icon::new(icon).size(IconSize::Small).color(Color::Muted)
             });
 
+        let name = Label::new(self.name.clone()).single_line();
+        // The end of a module's name tells it from the others.
+        let name = if self.is_module { name.truncate_start() } else { name.color(Color::Muted).truncate() };
         let content = [
             folder_icon.into_any_element(),
-            Label::new(self.name.clone()).single_line().color(Color::Muted).truncate().into_any_element(),
+            div().min_w_0().child(name).into_any_element(),
+            div()
+                .flex_none()
+                .child(Label::new(file_count_label(self.file_count)).size(LabelSize::Small).color(Color::Muted))
+                .into_any_element(),
         ];
         changed_file_row(("changed-file-dir", ix), self.depth, false, content, cx)
             .tooltip({
@@ -1216,6 +1260,10 @@ pub(crate) fn changed_file_row(
         .active(|style| style.bg(colors.ghost_element_active))
 }
 
+fn file_count_label(count: usize) -> String {
+    if count == 1 { "1 file".to_string() } else { format!("{count} files") }
+}
+
 fn changed_file_row_indent(depth: usize) -> Pixels {
     px(depth as f32 * TREE_INDENT)
 }
@@ -1256,47 +1304,76 @@ fn revealed_entry_index(
     }
 }
 
+/// The rows of the files grouped by folder, or by module first where `modules` has any.
 fn build_changed_file_tree_entries(
     mut files: Vec<ChangedFileEntry>,
+    modules: &Modules,
     expanded_dirs: &FxHashMap<RepoPath, bool>,
 ) -> Vec<ChangedFileTreeEntry> {
     files.sort_by(|a, b| a.repo_path.cmp(&b.repo_path));
-
-    let mut root = ChangedFileTreeNode::default();
-    for file in files {
-        let components: Vec<&str> = file.repo_path.components().collect();
-        if components.is_empty() {
-            root.files.push(file);
-            continue;
-        }
-
-        let mut current = &mut root;
-        let mut current_path = String::new();
-
-        for (ix, component) in components.iter().enumerate() {
-            if ix == components.len() - 1 {
-                current.files.push(file.clone());
-            } else {
-                if !current_path.is_empty() {
-                    current_path.push('/');
-                }
-                current_path.push_str(component);
-
-                let Ok(dir_path) = RepoPath::new(&current_path) else {
-                    continue;
-                };
-                let component = SharedString::from(component.to_string());
-
-                current = current.children.entry(component.clone()).or_insert_with(|| ChangedFileTreeNode {
-                    name: component,
-                    path: Some(dir_path),
-                    ..Default::default()
-                });
-            }
-        }
+    if modules.is_empty() {
+        return flatten_changed_file_tree(&changed_file_tree(files, ""), 0, expanded_dirs);
     }
 
-    flatten_changed_file_tree(&root, 0, expanded_dirs)
+    let mut files_by_module: BTreeMap<String, Vec<ChangedFileEntry>> = BTreeMap::new();
+    for file in files {
+        let module = module_of(file.repo_path.as_unix_str(), modules).unwrap_or_default().to_string();
+        files_by_module.entry(module).or_default().push(file);
+    }
+    let mut entries = Vec::new();
+    for (module, files) in files_by_module {
+        let Ok(path) = RepoPath::new(&module) else {
+            continue;
+        };
+        let expanded = *expanded_dirs.get(&path).unwrap_or(&true);
+        entries.push(ChangedFileTreeEntry::Directory(ChangedFileDirectoryEntry {
+            path,
+            name: modules.get(&module).cloned().unwrap_or_default(),
+            depth: 0,
+            expanded,
+            file_count: files.len(),
+            is_module: true,
+        }));
+        if expanded {
+            entries.extend(flatten_changed_file_tree(&changed_file_tree(files, &module), 1, expanded_dirs));
+        }
+    }
+    entries
+}
+
+/// The folders of `files`, which are all in `base`, from there on.
+fn changed_file_tree(files: Vec<ChangedFileEntry>, base: &str) -> ChangedFileTreeNode {
+    let mut root = ChangedFileTreeNode::default();
+    let base_depth = base.split('/').filter(|part| !part.is_empty()).count();
+    for file in files {
+        let components: Vec<String> = file.repo_path.components().skip(base_depth).map(String::from).collect();
+        let mut current = &mut root;
+        let mut current_path = base.to_string();
+        for component in &components[..components.len().saturating_sub(1)] {
+            if !current_path.is_empty() {
+                current_path.push('/');
+            }
+            current_path.push_str(component);
+
+            let Ok(dir_path) = RepoPath::new(&current_path) else {
+                continue;
+            };
+            let component = SharedString::from(component.clone());
+            current = current.children.entry(component.clone()).or_insert_with(|| ChangedFileTreeNode {
+                name: component,
+                path: Some(dir_path),
+                ..Default::default()
+            });
+        }
+        current.files.push(file);
+    }
+    root
+}
+
+impl ChangedFileTreeNode {
+    fn file_count(&self) -> usize {
+        self.files.len() + self.children.values().map(Self::file_count).sum::<usize>()
+    }
 }
 
 fn flatten_changed_file_tree(
@@ -1312,12 +1389,17 @@ fn flatten_changed_file_tree(
             continue;
         };
         let expanded = *expanded_dirs.get(&path).unwrap_or(&true);
-        let child_entries = flatten_changed_file_tree(terminal, depth + 1, expanded_dirs);
-
-        entries.push(ChangedFileTreeEntry::Directory(ChangedFileDirectoryEntry { path, name, depth, expanded }));
+        entries.push(ChangedFileTreeEntry::Directory(ChangedFileDirectoryEntry {
+            path,
+            name,
+            depth,
+            expanded,
+            file_count: terminal.file_count(),
+            is_module: false,
+        }));
 
         if expanded {
-            entries.extend(child_entries);
+            entries.extend(flatten_changed_file_tree(terminal, depth + 1, expanded_dirs));
         }
     }
 
@@ -1347,13 +1429,13 @@ mod tests {
 
     use super::ChangedFileEntry;
     use super::ChangedFileTreeEntry;
-    use super::ChangedFilesViewMode;
     use super::CommitDiff;
     use super::CommitFile;
     use super::CommitFileStatus;
     use super::FileStatus;
     use super::FxHashMap;
     use super::MarkdownStyle;
+    use super::Modules;
     use super::RepoPath;
     use super::StatusCode;
     use super::TREE_INDENT;
@@ -1383,7 +1465,9 @@ mod tests {
         entries
             .iter()
             .map(|entry| match entry {
-                ChangedFileTreeEntry::Directory(dir) => format!("{}dir {}", "  ".repeat(dir.depth), dir.name),
+                ChangedFileTreeEntry::Directory(dir) => {
+                    format!("{}dir {} {}", "  ".repeat(dir.depth), dir.name, dir.file_count)
+                }
                 ChangedFileTreeEntry::File(file) => {
                     format!("{}file {}", "  ".repeat(file.depth), file.entry.file_name)
                 }
@@ -1437,8 +1521,8 @@ mod tests {
         let path = RepoPath::new("src/a.rs").unwrap();
         assert_eq!(revealed_entry_index(false, &files, &[], &path), Some(1));
 
-        let tree = build_changed_file_tree_entries(files.clone(), &FxHashMap::default());
-        assert_eq!(describe(&tree), ["dir src", "  file a.rs", "file b.rs"]);
+        let tree = build_changed_file_tree_entries(files.clone(), &Modules::new(), &FxHashMap::default());
+        assert_eq!(describe(&tree), ["dir src 1", "  file a.rs", "file b.rs"]);
         assert_eq!(revealed_entry_index(true, &files, &tree, &path), Some(1));
         assert_eq!(revealed_entry_index(true, &files, &tree, &RepoPath::new("missing.rs").unwrap()), None);
     }
@@ -1470,16 +1554,16 @@ mod tests {
     fn test_build_changed_file_tree_entries() {
         let files = vec![entry("src/b.rs"), entry("README.md"), entry("src/a.rs"), entry("crates/ui/src/lib.rs")];
 
-        let tree = build_changed_file_tree_entries(files.clone(), &FxHashMap::default());
+        let tree = build_changed_file_tree_entries(files.clone(), &Modules::new(), &FxHashMap::default());
         assert_eq!(
             describe(&tree),
-            ["dir crates/ui/src", "  file lib.rs", "dir src", "  file a.rs", "  file b.rs", "file README.md"]
+            ["dir crates/ui/src 1", "  file lib.rs", "dir src 2", "  file a.rs", "  file b.rs", "file README.md"]
         );
 
         let mut collapsed = FxHashMap::default();
         collapsed.insert(RepoPath::new("src").unwrap(), false);
-        let tree = build_changed_file_tree_entries(files, &collapsed);
-        assert_eq!(describe(&tree), ["dir crates/ui/src", "  file lib.rs", "dir src", "file README.md"]);
+        let tree = build_changed_file_tree_entries(files, &Modules::new(), &collapsed);
+        assert_eq!(describe(&tree), ["dir crates/ui/src 1", "  file lib.rs", "dir src 2", "file README.md"]);
     }
 
     #[test]
@@ -1496,11 +1580,46 @@ mod tests {
     }
 
     #[test]
-    fn test_changed_files_view_mode_toggled() {
-        assert_eq!(ChangedFilesViewMode::default(), ChangedFilesViewMode::Tree);
-        assert!(ChangedFilesViewMode::Tree.is_tree());
-        assert_eq!(ChangedFilesViewMode::Tree.toggled(), ChangedFilesViewMode::Flat);
-        assert_eq!(ChangedFilesViewMode::Flat.toggled(), ChangedFilesViewMode::Tree);
+    fn test_changed_files_by_module() {
+        let files = vec![
+            entry("backend/pay/src/main/java/app/A.java"),
+            entry("backend/pay/src/main/java/app/B.java"),
+            entry("backend/pay/build.gradle"),
+            entry("web/index.ts"),
+        ];
+        let modules = Modules::from([
+            (String::new(), "shop".into()),
+            ("backend/pay".to_string(), "shop.pay".into()),
+            ("backend/pay/src/main".to_string(), "shop.pay.main".into()),
+        ]);
+        let tree = build_changed_file_tree_entries(files.clone(), &modules, &FxHashMap::default());
+        assert_eq!(
+            describe(&tree),
+            [
+                "dir shop 1",
+                "  dir web 1",
+                "    file index.ts",
+                "dir shop.pay 1",
+                "  file build.gradle",
+                "dir shop.pay.main 2",
+                "  dir java/app 2",
+                "    file A.java",
+                "    file B.java",
+            ]
+        );
+
+        let collapsed = ["", "backend/pay/src/main/java/app"].map(|dir| (RepoPath::new(dir).unwrap(), false));
+        let tree = build_changed_file_tree_entries(files, &modules, &collapsed.into_iter().collect());
+        assert_eq!(
+            describe(&tree),
+            ["dir shop 1", "dir shop.pay 1", "  file build.gradle", "dir shop.pay.main 2", "  dir java/app 2"]
+        );
+    }
+
+    #[test]
+    fn test_file_count_label() {
+        assert_eq!(super::file_count_label(1), "1 file");
+        assert_eq!(super::file_count_label(2), "2 files");
     }
 
     #[test]

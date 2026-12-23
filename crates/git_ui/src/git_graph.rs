@@ -182,6 +182,7 @@ use crate::commit_view::CommitView;
 use crate::commit_view::InitialFile;
 use crate::commit_view::open_file_in_project;
 use crate::create_tag_at_commit;
+use crate::file_grouping::FileGrouping;
 use crate::git_panel::GitPanel;
 use crate::ref_labels::RefContext;
 
@@ -370,7 +371,7 @@ actions!(
         ScrollUp,
         /// Selects a commit half a page below the current selection.
         ScrollDown,
-        /// Toggles the selected commit's changed files between flat and tree views.
+        /// Groups the selected commit's changed files by module, by folder or not at all, in turn.
         ToggleChangedFilesView,
         /// Rereads the repository's refs and reloads the commits.
         Refresh,
@@ -2022,7 +2023,7 @@ impl GitGraph {
     }
 
     fn toggle_changed_files_view(&mut self, _: &ToggleChangedFilesView, _window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_details.update(cx, |details, cx| details.toggle_view_mode(cx));
+        self.commit_details.update(cx, |details, cx| details.set_grouping(FileGrouping::get(cx).next(), cx));
         cx.notify();
     }
 

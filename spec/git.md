@@ -333,6 +333,12 @@ points below say Git History "is shown", read: has focus.
 - Its changed files rows match the git panel's (row height, padding, tree
   indent and guides, icon gap, default-size labels), sharing the git panel's
   constants, so the list reads the same in Editor and Git History mode.
+- The list is grouped by module and then folder (the default, as in IntelliJ), by folder, or not at all
+  (`file_grouping`); every group shows its number of files. The button beside "N Changed Files" picks one,
+  for every list and across restarts (`<data dir>/changed-files-grouping`). A module is a folder with a Gradle,
+  Maven, Cargo or Go build file on disk, its `src/<source set>` a module of its own, named
+  `project.backend.shop.main`; a removed module is still told by its `src/<source set>/java`. Without
+  modules the list is grouped by folder. A long module name is cut at its start, as its end tells it apart.
 - In a file history graph (View History / File History), the sidebar reveals
   that file in each selected commit's changed files (folders expanded, row
   highlighted, scrolled into view once the files load).

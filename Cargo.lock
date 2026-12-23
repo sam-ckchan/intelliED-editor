@@ -1349,6 +1349,7 @@ dependencies = [
  "menu",
  "multi_buffer",
  "notifications",
+ "paths",
  "picker",
  "project",
  "rustc-hash",
