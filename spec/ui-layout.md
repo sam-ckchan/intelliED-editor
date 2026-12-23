@@ -43,8 +43,11 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (light) wash.
 - Syntax follows IntelliJ's schemes, which colour declarations and literals,
   not uses (types, variables, operators and punctuation stay plain text). Each
-  variant has its own scheme from the token block (`--fg-editor`, `--syn-*`);
-  Islands Light italicises comments (`--syn-comment-style`).
+  variant has its own scheme from the token block (`--fg-editor`, `--syn-*`).
+- Comments (line, block and doc comments, Python docstrings) step back from code in every variant and
+  language: italic, duller than IntelliJ's own grey and green, and drawn at 90% size. The font's own italic is
+  used. Only the drawing is smaller (`small_glyphs`): a character keeps the width it has in code, so columns,
+  aligned block comments, line height, wrapping, cursor, selection and clicks are the same as at full size.
 - File status colours follow IntelliJ: added green, modified and renamed blue,
   ignored orange, deleted gray, conflicting red (per-variant shades).
 - Project colours (`--project-color-N`) are the same in every variant.

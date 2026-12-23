@@ -136,7 +136,7 @@ mod tests {
     use super::merge_highlight_backgrounds;
 
     fn run(len: usize, color: Hsla) -> TextRun {
-        TextRun { len, font: font("Helvetica"), color, background_color: None, underline: None, strikethrough: None }
+        TextRun { len, font: font("Helvetica"), color, ..Default::default() }
     }
 
     #[test]

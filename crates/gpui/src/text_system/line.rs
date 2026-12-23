@@ -58,6 +58,18 @@ pub struct DecorationRun {
 
     /// The strikethrough style for this run.
     pub strikethrough: Option<StrikethroughStyle>,
+
+    /// Whether this run's glyphs are drawn slightly smaller.
+    pub small_glyphs: bool,
+}
+
+/// The size of small glyphs, as a part of the line's font size.
+const SMALL_GLYPHS_SCALE: f32 = 0.9;
+
+impl DecorationRun {
+    fn glyph_size(&self, font_size: Pixels) -> Pixels {
+        if self.small_glyphs { font_size * SMALL_GLYPHS_SCALE } else { font_size }
+    }
 }
 
 /// A line of text that has been shaped and decorated.
@@ -257,6 +269,7 @@ impl ShapedLine {
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
+                    small_glyphs: decoration.small_glyphs,
                 });
                 right_decorations.push(DecorationRun {
                     len: right_len,
@@ -264,6 +277,7 @@ impl ShapedLine {
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
+                    small_glyphs: decoration.small_glyphs,
                 });
             }
 
@@ -444,6 +458,7 @@ fn paint_line(
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
         let mut color = black();
+        let mut glyph_size = layout.font_size;
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let text_system = Arc::clone(cx.text_system());
@@ -570,6 +585,7 @@ fn paint_line(
 
                         run_end += style_run.len as usize;
                         color = style_run.color;
+                        glyph_size = style_run.glyph_size(layout.font_size);
                     } else {
                         run_end = layout.len;
                         finished_underline = current_underline.take();
@@ -611,14 +627,14 @@ fn paint_line(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
-                            layout.font_size,
+                            glyph_size,
                         )?;
                     } else {
                         window.paint_glyph(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
-                            layout.font_size,
+                            glyph_size,
                             color,
                         )?;
                     }
@@ -881,7 +897,21 @@ mod tests {
     }
 
     fn run(len: u32, color: Hsla) -> DecorationRun {
-        DecorationRun { len, color, background_color: None, underline: None, strikethrough: None }
+        DecorationRun { len, color, background_color: None, underline: None, strikethrough: None, small_glyphs: false }
+    }
+
+    #[test]
+    fn small_glyphs_change_the_size_drawn_only() {
+        let small = DecorationRun { small_glyphs: true, ..run(2, red()) };
+        assert_eq!(small.glyph_size(px(10.)), px(9.));
+        assert_eq!(run(2, red()).glyph_size(px(10.)), px(10.));
+
+        // A line split inside such a run keeps it small on both sides.
+        let (left, right) = monospace_line("a //b", vec![run(2, red()), DecorationRun { len: 3, ..small }]).split_at(3);
+        let sizes = |line: &ShapedLine| -> Vec<(u32, bool)> {
+            line.decoration_runs.iter().map(|run| (run.len, run.small_glyphs)).collect()
+        };
+        assert_eq!((sizes(&left), sizes(&right)), (vec![(2, false), (1, true)], vec![(2, true)]));
     }
 
     fn monospace_line(text: &'static str, runs: Vec<DecorationRun>) -> ShapedLine {

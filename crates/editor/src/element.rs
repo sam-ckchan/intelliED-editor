@@ -4859,6 +4859,7 @@ impl LineWithInvisibles {
                             background_color: text_style.background_color,
                             underline: text_style.underline,
                             strikethrough: text_style.strikethrough,
+                            small_glyphs: text_style.small_glyphs,
                         };
 
                         let line_layout = shape_editor_line(x, font_size, &[run], editor_mode, window)
@@ -4938,6 +4939,7 @@ impl LineWithInvisibles {
                             background_color: text_style.background_color,
                             underline: text_style.underline,
                             strikethrough: text_style.strikethrough,
+                            small_glyphs: text_style.small_glyphs,
                         });
 
                         if let Some(severity) = highlighted_chunk.diagnostic_underline_severity {

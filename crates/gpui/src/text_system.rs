@@ -433,6 +433,7 @@ impl WindowTextSystem {
                     && last_run.underline == run.underline
                     && last_run.strikethrough == run.strikethrough
                     && last_run.background_color == run.background_color
+                    && last_run.small_glyphs == run.small_glyphs
                 {
                     last_run.len += run_len_within_line as u32;
                     false
@@ -443,6 +444,7 @@ impl WindowTextSystem {
                         background_color: run.background_color,
                         underline: run.underline,
                         strikethrough: run.strikethrough,
+                        small_glyphs: run.small_glyphs,
                     });
                     true
                 };
@@ -591,6 +593,7 @@ fn decoration_runs(runs: &[TextRun]) -> SmallVec<[DecorationRun; 1]> {
             && last_run.underline == run.underline
             && last_run.strikethrough == run.strikethrough
             && last_run.background_color == run.background_color
+            && last_run.small_glyphs == run.small_glyphs
         {
             last_run.len += run.len as u32;
             continue;
@@ -601,6 +604,7 @@ fn decoration_runs(runs: &[TextRun]) -> SmallVec<[DecorationRun; 1]> {
             background_color: run.background_color,
             underline: run.underline,
             strikethrough: run.strikethrough,
+            small_glyphs: run.small_glyphs,
         });
     }
     decoration_runs
@@ -756,6 +760,9 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any).
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Whether glyphs are drawn slightly smaller, on the same baseline and in the space they have at full
+    /// size: the layout is the same either way, so columns, wrapping and line height don't change.
+    pub small_glyphs: bool,
 }
 
 /// An identifier for a specific glyph, as returned by [`WindowTextSystem::layout_line`].
@@ -944,6 +951,10 @@ mod tests {
         let merged = super::decoration_runs(&runs);
         let spans: Vec<_> = merged.iter().map(|run| (run.len, run.color, run.background_color)).collect();
         assert_eq!(spans, [(5, red, None), (1, red, Some(red)), (4, crate::black(), None)]);
+
+        let small = TextRun { small_glyphs: true, ..run(2, red, None) };
+        let merged = super::decoration_runs(&[small.clone(), small, run(1, red, None)]);
+        assert_eq!(merged.iter().map(|run| (run.len, run.small_glyphs)).collect::<Vec<_>>(), [(4, true), (1, false)]);
 
         // One run, the terminal's case, stays inline, and the line stays cheap to move.
         assert!(!super::decoration_runs(&runs[..2]).spilled());

@@ -389,6 +389,35 @@ fn convert_token(
                 SemanticTokenColorOverride::Replace(c) => Some(c.into()),
             },
         },);
+
+        highlight.small_glyphs = style.and_then(|style| style.small_glyphs).or(highlight.small_glyphs);
     }
     Some(highlight)
+}
+
+#[cfg(test)]
+mod tests {
+    use settings::SemanticTokenRules;
+
+    use super::*;
+
+    #[test]
+    fn test_comment_tokens_look_like_highlighted_comments() {
+        let rule = |token_type: &str, style: &str| SemanticTokenRule {
+            token_type: Some(token_type.into()),
+            style: vec![style.into()],
+            ..Default::default()
+        };
+        let rules = SemanticTokenRules { rules: vec![rule("comment", "comment"), rule("keyword", "keyword")] };
+        let legend = lsp::SemanticTokensLegend {
+            token_types: vec!["comment".into(), "keyword".into()],
+            token_modifiers: Vec::new(),
+        };
+        let stylizer = SemanticTokenStylizer::new(LanguageServerId(0), &legend, &rules);
+        let theme = theme::built_in::theme().syntax();
+        let style = |index| convert_token(&stylizer, theme, TokenType(index), 0).unwrap();
+        assert_eq!(Some(style(0)), theme.style_for_name("comment"));
+        assert_eq!(style(0).small_glyphs, Some(true));
+        assert_eq!(style(1).small_glyphs, None);
+    }
 }

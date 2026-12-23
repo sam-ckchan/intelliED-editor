@@ -440,6 +440,9 @@ pub struct TextStyle {
     /// The strikethrough style of the text.
     pub strikethrough: Option<StrikethroughStyle>,
 
+    /// Whether glyphs are drawn slightly smaller, see [`TextRun::small_glyphs`].
+    pub small_glyphs: bool,
+
     /// How to handle whitespace in the text.
     pub white_space: WhiteSpace,
 
@@ -467,6 +470,7 @@ impl Default for TextStyle {
             background_color: None,
             underline: None,
             strikethrough: None,
+            small_glyphs: false,
             white_space: WhiteSpace::Normal,
             text_overflow: None,
             text_align: TextAlign::default(),
@@ -506,6 +510,10 @@ impl TextStyle {
             self.strikethrough = Some(strikethrough);
         }
 
+        if let Some(small_glyphs) = style.small_glyphs {
+            self.small_glyphs = small_glyphs;
+        }
+
         self
     }
 
@@ -540,6 +548,7 @@ impl TextStyle {
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            small_glyphs: self.small_glyphs,
         }
     }
 }
@@ -568,6 +577,9 @@ pub struct HighlightStyle {
 
     /// Similar to the CSS `opacity` property, this will cause the text to be less vibrant.
     pub fade_out: Option<f32>,
+
+    /// Whether glyphs are drawn slightly smaller, see [`TextRun::small_glyphs`].
+    pub small_glyphs: Option<bool>,
 }
 
 impl Eq for HighlightStyle {}
@@ -581,6 +593,7 @@ impl Hash for HighlightStyle {
         self.underline.hash(state);
         self.strikethrough.hash(state);
         state.write_u32(u32::from_be_bytes(self.fade_out.map_or_default(f32::to_be_bytes)));
+        self.small_glyphs.hash(state);
     }
 }
 
@@ -810,6 +823,7 @@ impl From<&TextStyle> for HighlightStyle {
             underline: other.underline,
             strikethrough: other.strikethrough,
             fade_out: None,
+            small_glyphs: Some(other.small_glyphs),
         }
     }
 }
@@ -839,6 +853,7 @@ impl HighlightStyle {
                     self.fade_out.map_or(source_fade, |dest_fade| (dest_fade * (1. + source_fade)).clamp(0., 1.))
                 })
                 .or(self.fade_out),
+            small_glyphs: other.small_glyphs.or(self.small_glyphs),
         }
     }
 }

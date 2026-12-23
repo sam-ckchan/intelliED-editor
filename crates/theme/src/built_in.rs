@@ -132,8 +132,6 @@ pub struct Palette {
     pub syn_number: u32,
     pub syn_comment: u32,
     pub syn_doc_comment: u32,
-    /// `--syn-comment-style`: Islands Light shows comments in italics.
-    pub italic_comments: bool,
     pub syn_function: u32,
     pub syn_constant: u32,
     pub syn_annotation: u32,
@@ -200,9 +198,8 @@ pub const DARK: Palette = Palette {
     syn_keyword: 0xcc7832,
     syn_string: 0x6a8759,
     syn_number: 0x6897bb,
-    syn_comment: 0x808080,
-    syn_doc_comment: 0x629755,
-    italic_comments: false,
+    syn_comment: 0x787878,
+    syn_doc_comment: 0x5a8450,
     syn_function: 0xffc66d,
     syn_constant: 0x9876aa,
     syn_annotation: 0xbbb529,
@@ -267,9 +264,8 @@ pub const LIGHT: Palette = Palette {
     syn_keyword: 0x0033b3,
     syn_string: 0x067d17,
     syn_number: 0x1750eb,
-    syn_comment: 0x8c8c8c,
-    syn_doc_comment: 0x8c8c8c,
-    italic_comments: true,
+    syn_comment: 0x949494,
+    syn_doc_comment: 0x949494,
     syn_function: 0x00627a,
     syn_constant: 0x871094,
     syn_annotation: 0x9e880d,
@@ -334,9 +330,8 @@ pub const DARK_HIGH_CONTRAST: Palette = Palette {
     syn_keyword: 0xe8a885,
     syn_string: 0x8ccc94,
     syn_number: 0x4fd0dc,
-    syn_comment: 0xa5a9b0,
-    syn_doc_comment: 0x8fb89c,
-    italic_comments: false,
+    syn_comment: 0x989ca3,
+    syn_doc_comment: 0x83a98f,
     syn_function: 0x7cc0ff,
     syn_constant: 0xe0a0d6,
     syn_annotation: 0xd6d17a,
@@ -588,7 +583,8 @@ pub fn system_colors() -> SystemColors {
 pub fn syntax_theme(p: &Palette) -> SyntaxTheme {
     let italic = |hex| HighlightStyle { font_style: Some(FontStyle::Italic), ..fg(hex) };
     let bold = |hex| HighlightStyle { font_weight: Some(FontWeight::BOLD), ..fg(hex) };
-    let comment = |hex| if p.italic_comments { italic(hex) } else { fg(hex) };
+    // Told from code by more than colour: italic, and slightly smaller in the same columns.
+    let comment = |hex| HighlightStyle { small_glyphs: Some(true), ..italic(hex) };
     let text = p.fg_editor;
     SyntaxTheme::new(
         [
@@ -623,6 +619,8 @@ pub fn syntax_theme(p: &Palette) -> SyntaxTheme {
             ("punctuation.list_marker", fg(p.syn_keyword)),
             ("punctuation.special", fg(p.syn_keyword)),
             ("string", fg(p.syn_string)),
+            // Python docstrings.
+            ("string.doc", comment(p.syn_doc_comment)),
             ("string.escape", fg(p.syn_keyword)),
             ("string.regex", fg(p.syn_regexp)),
             ("string.special", fg(p.syn_string)),
@@ -829,7 +827,6 @@ mod tests {
         assert_eq!(syntax.style_for_name("type").and_then(|style| style.color), Some(color(DARK.fg_editor)));
         assert_eq!(syntax.style_for_name("title").and_then(|style| style.font_weight), Some(FontWeight::BOLD));
         assert_eq!(syntax.style_for_name("variant").and_then(|style| style.font_style), Some(FontStyle::Italic));
-        assert_eq!(syntax.style_for_name("comment").and_then(|style| style.font_style), None);
         assert!(syntax.highlight_id("string.escape").is_some());
         assert!(syntax.style_for_name("missing").is_none());
     }
@@ -839,8 +836,26 @@ mod tests {
         let syntax = syntax_theme(&LIGHT);
         assert_eq!(syntax.style_for_name("keyword").and_then(|style| style.color), Some(color(0x0033b3)));
         assert_eq!(syntax.style_for_name("type").and_then(|style| style.color), Some(color(0x080808)));
-        assert_eq!(syntax.style_for_name("comment").and_then(|style| style.font_style), Some(FontStyle::Italic));
-        assert_eq!(syntax.style_for_name("comment.doc").and_then(|style| style.font_style), Some(FontStyle::Italic));
+    }
+
+    #[test]
+    fn test_comments_are_italic_small_and_readable() {
+        for palette in [&DARK, &LIGHT, &DARK_HIGH_CONTRAST] {
+            let syntax = syntax_theme(palette);
+            for (name, hex) in [
+                ("comment", palette.syn_comment),
+                ("comment.doc", palette.syn_doc_comment),
+                ("string.doc", palette.syn_doc_comment),
+            ] {
+                let style = syntax.style_for_name(name).unwrap();
+                assert_eq!(style.font_style, Some(FontStyle::Italic));
+                assert_eq!(style.small_glyphs, Some(true));
+                assert_eq!(style.color, Some(color(hex)));
+            }
+            // Only comments are smaller.
+            let is_small = |name| syntax.style_for_name(name).unwrap().small_glyphs.is_some();
+            assert!(!is_small("keyword") && !is_small("string") && !is_small("variant"));
+        }
     }
 
     #[test]

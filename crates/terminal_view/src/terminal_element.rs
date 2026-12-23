@@ -785,6 +785,7 @@ impl TerminalElement {
             font: Font { weight, style, ..text_style.font() },
             underline,
             strikethrough,
+            small_glyphs: false,
         };
 
         if let Some((style, range)) = hyperlink
@@ -993,6 +994,7 @@ impl Element for TerminalElement {
                 }),
                 strikethrough: None,
                 fade_out: None,
+                small_glyphs: None,
             };
 
             let text_style = TextStyle {
