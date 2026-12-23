@@ -359,9 +359,10 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `SplitRight` / `SplitDown` icons stay in the icon set. The remaining
   buttons come from one shared `pane::render_tab_bar_pane_buttons`, so every
   tab bar behaves the same. There is no search button: search is opened with
-  `cmd-f`, the menu or the action. Left of Zoom, an eye button opens the Markdown, SVG or
+  `cmd-f`, the menu or the action. Left of Zoom, an eye button opens the SVG or
   tabular data preview of the active file (Option-click opens it in a split),
-  shown only for files that have one. Center (editor) panes and the terminal
+  shown only for files that have one. A Markdown file has IntelliJ's three
+  buttons there instead: Source, Source and Preview, Preview (see below). Center (editor) panes and the terminal
   panel put a "+" before them: `workspace::NewFile` and
   `NewTerminal`.
 - New File (the "+", `cmd-n`, the empty pane's hint, the File menu) asks for the
@@ -378,7 +379,11 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   while its active item has a preview, so the shortcut falls through elsewhere
   and menus just check whether the action is available. An editor's language
   change updates its tab, so the button appears once a new file's language is
-  detected. Following previews (`markdown::OpenFollowingPreview`,
+  detected. A provider can also show its preview in the file's own tab
+  (`InTabPreview`), as Markdown does; `preview::OpenPreview` then switches
+  that tab between source and preview, and `preview::ShowSource`,
+  `preview::ShowSourceAndPreview` and `preview::ShowPreview` (unbound) pick a
+  mode. Following previews (`markdown::OpenFollowingPreview`,
   `svg::OpenFollowingPreview`) stay type-specific.
   Zoom stays rightmost. Multibuffers other than diffs have no collapse/expand all files button:
   that is `editor::ToggleFoldAll` (cmd-shift-enter in search bars) or View >

@@ -102,6 +102,7 @@ use super::TextStyleRefinement;
 use super::Tooltip;
 use super::UTF16Selection;
 use super::Window;
+use super::block_for_source_index;
 use super::canvas;
 use super::img;
 use super::point;
@@ -161,6 +162,10 @@ struct ListSync {
     /// The blocks the list's items were last synced to.
     blocks: Arc<[RenderBlock]>,
     layout_key: Option<ListLayoutKey>,
+    /// The source position to put at the top once it is parsed.
+    scroll_top_request: Option<usize>,
+    /// Where the last request put the list, `None` until it is laid out there.
+    requested_scroll_top: Option<ListOffset>,
 }
 
 /// What every block's height depends on, besides its own contents and the
@@ -173,7 +178,65 @@ impl MarkdownListState {
             list: ListState::new(0, ListAlignment::Top, px(1000.)),
             blocks: Arc::default(),
             layout_key: None,
+            scroll_top_request: None,
+            requested_scroll_top: None,
         })))
+    }
+
+    /// Scrolls so `source_index` is roughly at the top.
+    pub fn request_scroll_top(&self, source_index: usize) {
+        self.0.borrow_mut().scroll_top_request = Some(source_index);
+    }
+
+    /// Roughly the source position at the top, if the list was scrolled since the last
+    /// [`Self::request_scroll_top`].
+    pub fn source_index_at_changed_top(&self) -> Option<usize> {
+        let this = self.0.borrow();
+        let top = this.list.logical_scroll_top();
+        let requested = this.requested_scroll_top?;
+        if (top.item_ix, top.offset_in_item) == (requested.item_ix, requested.offset_in_item) {
+            return None;
+        }
+        let block = this.blocks.get(top.item_ix)?;
+        let height = this.list.bounds_for_item(top.item_ix)?.size.height;
+        Some(block.source_index_at(top.offset_in_item / height.max(px(1.))))
+    }
+
+    /// Scrolls to the block holding the requested source position. Returns the
+    /// request, to place the position within the block once its height is known.
+    fn start_scroll_top_request(&self) -> Option<usize> {
+        let this = &mut *self.0.borrow_mut();
+        let source_index = this.scroll_top_request.take()?;
+        this.requested_scroll_top = None;
+        let item_ix = block_for_source_index(&this.blocks, source_index)?;
+        this.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+        Some(source_index)
+    }
+
+    /// Drops the request for a jump made at the same time, which counts as scrolling away from it.
+    fn cancel_scroll_top_request(&self) {
+        let this = &mut *self.0.borrow_mut();
+        if this.scroll_top_request.take().is_some() {
+            this.requested_scroll_top = Some(ListOffset::default());
+        }
+    }
+
+    /// Returns whether another frame is needed to show the position.
+    fn finish_scroll_top_request(&self, source_index: Option<usize>) -> bool {
+        let this = &mut *self.0.borrow_mut();
+        let Some(source_index) = source_index else {
+            if this.requested_scroll_top.is_none() {
+                this.requested_scroll_top = Some(this.list.logical_scroll_top());
+            }
+            return false;
+        };
+        if let Some(item_ix) = block_for_source_index(&this.blocks, source_index)
+            && let Some(bounds) = this.list.bounds_for_item(item_ix)
+        {
+            let offset_in_item = bounds.size.height * this.blocks[item_ix].fraction_at(source_index);
+            this.list.scroll_to(ListOffset { item_ix, offset_in_item });
+        }
+        true
     }
 
     /// The underlying list, for scrolling and scrollbars.
@@ -1685,9 +1748,16 @@ impl Element for MarkdownElement {
             markdown.autoscroll_request.and_then(|index| markdown.parsed_markdown.block_for_source_index(index))
         };
         if let Some(block_index) = target_block {
+            list_state.cancel_scroll_top_request();
             reveal_block(&list_state.list(), block_index);
         }
+        let scroll_top_request =
+            if markdown.read(cx).is_parsing() { None } else { list_state.start_scroll_top_request() };
         layout.element.prepaint(window, cx);
+        if list_state.finish_scroll_top_request(scroll_top_request) {
+            let view = window.current_view();
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
         // A target its block couldn't place (it has no text) is dropped.
         markdown.update(cx, |markdown, _| markdown.autoscroll_request = None);
         hitbox

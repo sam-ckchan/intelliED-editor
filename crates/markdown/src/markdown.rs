@@ -809,6 +809,28 @@ struct RenderBlock {
     after_footnote_definition: bool,
 }
 
+impl RenderBlock {
+    /// How far into the block's source `source_index` is, from 0 to 1.
+    fn fraction_at(&self, source_index: usize) -> f32 {
+        let offset = source_index.saturating_sub(self.source_range.start);
+        (offset as f32 / self.source_range.len().max(1) as f32).min(1.)
+    }
+
+    /// The inverse of [`Self::fraction_at`].
+    fn source_index_at(&self, fraction: f32) -> usize {
+        self.source_range.start + (self.source_range.len() as f32 * fraction.clamp(0., 1.)) as usize
+    }
+}
+
+/// The index into `blocks` of the block containing `source_index`.
+fn block_for_source_index(blocks: &[RenderBlock], source_index: usize) -> Option<usize> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let partition = blocks.partition_point(|block| block.source_range.start <= source_index);
+    Some(partition.saturating_sub(1))
+}
+
 /// Splits the events at each root block start. Events outside root blocks join
 /// the block before them (or the first one), so block `i` is root block `i`.
 fn render_blocks(source: &str, events: &[(Range<usize>, MarkdownEvent)]) -> Vec<RenderBlock> {
@@ -1006,11 +1028,7 @@ impl ParsedMarkdown {
 
     /// The index into [`Self::blocks`] of the block containing `source_index`.
     fn block_for_source_index(&self, source_index: usize) -> Option<usize> {
-        if self.blocks.is_empty() {
-            return None;
-        }
-        let partition = self.blocks.partition_point(|block| block.source_range.start <= source_index);
-        Some(partition.saturating_sub(1))
+        block_for_source_index(&self.blocks, source_index)
     }
 
     pub fn root_block_for_source_index(&self, source_index: usize) -> Option<usize> {
@@ -1150,6 +1168,17 @@ mod tests {
         assert_eq!(parsed.block_for_source_index(0), Some(0));
         assert_eq!(parsed.block_for_source_index(12), Some(1));
         assert_eq!(parsed.block_for_source_index(100), Some(2));
+    }
+
+    #[test]
+    fn positions_within_a_block() {
+        let block = &parse("# Title\n\n0123456789\n").blocks[1];
+        assert_eq!(block.source_range, 9..20);
+        assert_eq!(block.fraction_at(3), 0.);
+        assert_eq!(block.fraction_at(9), 0.);
+        assert_eq!(block.fraction_at(100), 1.);
+        assert_eq!(block.source_index_at(block.fraction_at(15)), 15);
+        assert_eq!(block.source_index_at(2.), 20);
     }
 
     #[test]

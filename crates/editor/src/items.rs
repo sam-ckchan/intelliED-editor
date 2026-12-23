@@ -419,8 +419,11 @@ impl Item for Editor {
         })
     }
 
-    fn as_searchable(&self, handle: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
-        Some(Box::new(handle.clone()))
+    fn as_searchable(&self, handle: &Entity<Self>, cx: &App) -> Option<Box<dyn SearchableItemHandle>> {
+        match self.preview_in_place() {
+            Some(preview) => preview.item.to_searchable_item_handle(cx),
+            None => Some(Box::new(handle.clone())),
+        }
     }
 
     fn pixel_position_of_cursor(&self, _: &App) -> Option<gpui::Point<Pixels>> {

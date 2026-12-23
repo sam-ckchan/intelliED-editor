@@ -11,6 +11,20 @@
   diagrams (cache, Preview/Code tabs), plugged in through that hook.
 - Only markdown files are previewed; HTML files are opened in the browser.
   Files never auto-open in the preview.
+- A Markdown file's tab shows its source, its preview, or both side by side
+  (the divider drags, a double click centers it). The tab stays the editor, so
+  unsaved edits, undo, the cursor and the tab's place are the same in every
+  mode. A mode lasts until the tab is closed and isn't restored. Only plain
+  editor tabs do this, not diffs.
+  - Switching keeps about the same part of the file at the top; the source
+    isn't scrolled unless the preview was.
+  - Instead of the source, the preview takes the focus and `cmd-f`, and
+    clicking it leaves the source's cursor alone. Beside the source, search
+    stays with the source, a click moves the cursor there, and the preview
+    follows the source's cursor and scrolling, not the other way round.
+  - A link to another Markdown file opens that file's own tab as a preview.
+  - The editor owns this preview, so it holds the editor weakly; the separate
+    "Preview" tab (Option-click, the project panel) keeps its source alive.
 - HTML is not rendered anywhere: HTML blocks and inline tags show as their
   raw source text, except that HTML comments are hidden and `<code>` spans
   render as inline code.

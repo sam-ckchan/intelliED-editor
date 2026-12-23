@@ -33,6 +33,7 @@ pub mod hover_links;
 pub mod hover_popover;
 mod indent_guides;
 mod inlays;
+mod inline_preview;
 pub mod items;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
@@ -1228,6 +1229,7 @@ pub struct Editor {
     delegate_expand_excerpts: bool,
     delegate_open_excerpts: bool,
     side_card: Option<gpui::AnyView>,
+    inline_preview: Option<inline_preview::InlinePreview>,
     enable_lsp_data: bool,
     needs_initial_data_update: bool,
     enable_runnables: bool,
@@ -2114,6 +2116,7 @@ impl Editor {
             delegate_expand_excerpts: false,
             delegate_open_excerpts: false,
             side_card: None,
+            inline_preview: None,
             enable_lsp_data: full_mode,
             needs_initial_data_update: full_mode,
             enable_runnables: full_mode,
@@ -8594,13 +8597,17 @@ impl EventEmitter<EditorEvent> for Editor {}
 
 impl Focusable for Editor {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        match self.preview_in_place() {
+            Some(preview) => preview.focus_handle.clone(),
+            None => self.focus_handle.clone(),
+        }
     }
 }
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let source = EditorElement::new(&cx.entity(), self.create_style(cx));
+        self.render_with_inline_preview(source, cx)
     }
 }
 

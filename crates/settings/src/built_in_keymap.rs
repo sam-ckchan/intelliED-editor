@@ -869,6 +869,8 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("cmd-up", "markdown::ScrollToTop"),
             KeyBindingSpec::new("cmd-down", "markdown::ScrollToBottom"),
             KeyBindingSpec::new("cmd-shift-v", "markdown::CloseAndReturnToEditor"),
+            // Only handled in the file's own tab; a separate preview tab falls through to the binding above.
+            KeyBindingSpec::new("cmd-shift-v", "preview::OpenPreview"),
             KeyBindingSpec::new("cmd-f", "buffer_search::Deploy"),
         ],
     );

@@ -22,4 +22,5 @@ pub(crate) const PROVIDER: PreviewProvider = PreviewProvider {
             TabularDataPreviewPane::open_preview_in_pane(editor, pane, window, cx);
         }
     },
+    in_tab: None,
 };

@@ -131,6 +131,7 @@ use crate::item::WeakItemHandle;
 use crate::move_item;
 use crate::notifications::NotifyResultExt;
 use crate::preview;
+use crate::preview::PreviewMode;
 use crate::toolbar::Toolbar;
 
 /// A selected entry in e.g. project panel.
@@ -2022,6 +2023,20 @@ impl Pane {
         });
     }
 
+    fn show_preview_mode(&self, mode: PreviewMode, window: &Window, cx: &mut Context<Pane>) {
+        let Some(item) = self.active_item() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    preview::set_preview_mode(workspace, item.as_ref(), mode, window, cx);
+                })
+                .ok();
+        });
+    }
+
     pub const fn toolbar(&self) -> &Entity<Toolbar> {
         &self.toolbar
     }
@@ -2359,6 +2374,10 @@ impl Pane {
             let menu_context = menu_context.clone();
             let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
             let has_preview = preview::has_preview(item_handle.as_ref(), cx);
+            let preview_label = match preview::preview_mode(item_handle.as_ref(), cx) {
+                Some(PreviewMode::Preview) => "Show Source",
+                _ => "Open Preview",
+            };
             let item_handle = item_handle.boxed_clone();
             ContextMenu::build(window, cx, move |mut menu, window, cx| {
                 let close_active_item_action = CloseActiveItem { save_intent: None, close_pinned: true };
@@ -2565,7 +2584,7 @@ impl Pane {
                 if has_preview && let Some(pane) = pane.upgrade() {
                     let item_handle = item_handle.boxed_clone();
                     menu = menu.entry(
-                        "Open Preview",
+                        preview_label,
                         Some(Box::new(preview::OpenPreview)),
                         window.handler_for(&pane, move |pane, window, cx| {
                             pane.open_preview(item_handle.boxed_clone(), false, window, cx);
@@ -3037,10 +3056,10 @@ pub fn top_row_icon_button(id: impl Into<ElementId>, icon: IconName) -> IconButt
 }
 
 /// The preview and Zoom buttons, shared by every pane tab bar so they look and
-/// behave the same everywhere. Zoom stays rightmost, so a hidden preview button
-/// doesn't move it. There are no split buttons: panes split by dragging a tab to an edge.
+/// behave the same everywhere. Zoom stays rightmost, so hidden preview buttons
+/// don't move it. There are no split buttons: panes split by dragging a tab to an edge.
 pub fn render_tab_bar_pane_buttons(pane: &Pane, cx: &mut Context<Pane>) -> Vec<AnyElement> {
-    let mut buttons: Vec<AnyElement> = preview::render_tab_bar_preview_button(pane, cx).into_iter().collect();
+    let mut buttons = preview::render_tab_bar_preview_buttons(pane, cx);
     buttons.push(render_tab_bar_zoom_button(pane, cx));
     buttons
 }
@@ -3143,6 +3162,8 @@ impl Render for Pane {
         }
 
         let has_preview = self.active_item().is_some_and(|item| preview::has_preview(item.as_ref(), cx));
+        let has_preview_modes =
+            self.active_item().is_some_and(|item| preview::preview_mode(item.as_ref(), cx).is_some());
 
         v_flex()
             .key_context(key_context)
@@ -3160,6 +3181,17 @@ impl Render for Pane {
                     if let Some(item) = pane.active_item() {
                         pane.open_preview(item, true, window, cx);
                     }
+                }))
+            })
+            .when(has_preview_modes, |this| {
+                this.on_action(cx.listener(|pane, _: &preview::ShowSource, window, cx| {
+                    pane.show_preview_mode(PreviewMode::Source, window, cx);
+                }))
+                .on_action(cx.listener(|pane, _: &preview::ShowSourceAndPreview, window, cx| {
+                    pane.show_preview_mode(PreviewMode::SideBySide, window, cx);
+                }))
+                .on_action(cx.listener(|pane, _: &preview::ShowPreview, window, cx| {
+                    pane.show_preview_mode(PreviewMode::Preview, window, cx);
                 }))
             })
             .on_action(cx.listener(|pane, split: &SplitLeft, _, cx| pane.split(SplitDirection::Left, split.mode, cx)))

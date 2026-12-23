@@ -21,4 +21,5 @@ pub(crate) const PROVIDER: PreviewProvider = PreviewProvider {
             SvgPreviewView::open_preview_in_pane(workspace, buffer, pane, window, cx);
         }
     },
+    in_tab: None,
 };
