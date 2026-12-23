@@ -5,6 +5,7 @@ use gpui::Div;
 use gpui::Empty;
 use gpui::InteractiveElement;
 use gpui::ListAlignment;
+use gpui::ListOffset;
 use gpui::ListSizingBehavior;
 use gpui::ListState;
 use gpui::Refineable;
@@ -215,6 +216,38 @@ impl MarkdownListState {
         }
         this.list.clone()
     }
+}
+
+/// Scrolls just far enough to show the block, or puts it at the top when the
+/// blocks before it aren't measured, so how far that is isn't known.
+fn reveal_block(list: &ListState, block_index: usize) {
+    if list.item_is_above_viewport(block_index) == Some(false)
+        && list.item_is_below_viewport(block_index) == Some(false)
+    {
+        return;
+    }
+    let top = list.logical_scroll_top().item_ix;
+    let heights = (top..=block_index).rev().map(|ix| list.bounds_for_item(ix).map(|bounds| bounds.size.height));
+    if fills_viewport(heights, list.viewport_bounds().size.height) {
+        list.scroll_to_reveal_item(block_index);
+    } else {
+        list.scroll_to(ListOffset { item_ix: block_index, offset_in_item: px(0.) });
+    }
+}
+
+/// Whether every block needed to fill the viewport, from the last one up, is measured.
+fn fills_viewport(heights: impl Iterator<Item = Option<Pixels>>, viewport_height: Pixels) -> bool {
+    let mut filled = px(0.);
+    for height in heights {
+        let Some(height) = height else {
+            return false;
+        };
+        filled += height;
+        if filled >= viewport_height {
+            break;
+        }
+    }
+    true
 }
 
 impl Default for MarkdownListState {
@@ -1652,12 +1685,7 @@ impl Element for MarkdownElement {
             markdown.autoscroll_request.and_then(|index| markdown.parsed_markdown.block_for_source_index(index))
         };
         if let Some(block_index) = target_block {
-            let list = list_state.list();
-            if list.item_is_above_viewport(block_index) != Some(false)
-                || list.item_is_below_viewport(block_index) != Some(false)
-            {
-                list.scroll_to_reveal_item(block_index);
-            }
+            reveal_block(&list_state.list(), block_index);
         }
         layout.element.prepaint(window, cx);
         // A target its block couldn't place (it has no text) is dropped.
@@ -2043,6 +2071,7 @@ mod tests {
     use super::MarkdownListState;
     use super::RenderBlock;
     use super::SharedString;
+    use super::fills_viewport;
 
     fn blocks(hashes: &[u64]) -> Arc<[RenderBlock]> {
         hashes
@@ -2061,5 +2090,17 @@ mod tests {
         assert_eq!(count(&[1, 1]), 2);
         assert_eq!(count(&[1]), 1);
         assert_eq!(count(&[]), 0);
+    }
+
+    #[test]
+    fn unmeasured_blocks_leave_the_viewport_unfilled() {
+        let fills = |heights: &[Option<f32>]| fills_viewport(heights.iter().map(|height| height.map(px)), px(100.));
+        assert!(fills(&[Some(60.), Some(40.), None]));
+        assert!(!fills(&[Some(60.), None, Some(40.)]));
+        assert!(!fills(&[None]));
+        assert!(fills(&[Some(10.)]));
+        assert!(fills(&[]));
+        // Before the first layout.
+        assert!(!fills_viewport([None].into_iter(), px(0.)));
     }
 }
