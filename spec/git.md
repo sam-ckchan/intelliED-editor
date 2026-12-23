@@ -192,6 +192,8 @@ repository's `$PATH`; if none is found, the repository is not opened.
   secondary-click opens the single-file diff. The commit editor starts
   expanded. `git init` falls back to `main` when git has no
   `init.defaultBranch`. Untracked files are not folded in the project diff.
+- Everything under a changelist (or another group's header) is one step in from it, in the tree and in the
+  flat list.
 - View options (tree/list, sort by path/name, group by
   changelist/none/status/staging) are session-wide state shared by every git
   panel and project diff, not persisted; each launch starts in tree view

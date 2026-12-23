@@ -851,6 +851,14 @@ enum RowMark {
     Directory(TreeKey),
 }
 
+/// How deep files start in the list: one step in from the headers, when there are any.
+const fn files_depth(group_by: GitPanelGroupBy) -> usize {
+    match group_by {
+        GitPanelGroupBy::None => 0,
+        GitPanelGroupBy::Changelist | GitPanelGroupBy::Status | GitPanelGroupBy::Staging => 1,
+    }
+}
+
 /// Identifies whether the current operation targets one file, one directory, or
 /// multiple marked entries.
 #[derive(Copy, Clone, PartialEq)]
@@ -953,6 +961,7 @@ impl TreeViewState {
     fn build_tree_entries(
         &mut self,
         section: Section,
+        depth: usize,
         mut entries: Vec<GitStatusEntry>,
         seen_directories: &mut FxHashSet<TreeKey>,
     ) -> Vec<(GitListEntry, bool)> {
@@ -994,7 +1003,7 @@ impl TreeViewState {
             }
         }
 
-        let (flattened, _) = self.flatten_tree(&root, section, 0, seen_directories);
+        let (flattened, _) = self.flatten_tree(&root, section, depth, seen_directories);
         flattened
     }
 
@@ -4110,6 +4119,7 @@ impl GitPanel {
         let group_by_file_status = group_by == GitPanelGroupBy::Status;
         let group_by_staging_state = group_by == GitPanelGroupBy::Staging;
         let group_by_changelist = group_by == GitPanelGroupBy::Changelist;
+        let files_depth = files_depth(group_by);
         let is_tree_view = matches!(self.view_mode, GitPanelViewMode::Tree(_));
 
         if let Some(active_repo) = self.active_repository.as_ref()
@@ -4359,7 +4369,9 @@ impl GitPanel {
                         );
                     }
 
-                    for (entry, is_visible) in tree_state.build_tree_entries(section, entries, &mut seen_directories) {
+                    for (entry, is_visible) in
+                        tree_state.build_tree_entries(section, files_depth, entries, &mut seen_directories)
+                    {
                         push_entry(
                             self,
                             entry,
@@ -5490,6 +5502,7 @@ impl GitPanel {
             GitPanelViewMode::Flat => (false, self.visible_flat_entry_indices().len()),
         };
         let repo = repo.downgrade();
+        let flat_depth = files_depth(GitPanelViewOptions::get(cx).group_by);
 
         v_flex().flex_1().size_full().overflow_hidden().relative().child(
             h_flex()
@@ -5519,7 +5532,7 @@ impl GitPanel {
                             }) {
                                 match &this.entries.get(ix) {
                                     Some(GitListEntry::Status(entry)) => {
-                                        items.push(this.render_status_entry(ix, entry, 0, repo, window, cx));
+                                        items.push(this.render_status_entry(ix, entry, flat_depth, repo, window, cx));
                                     }
                                     Some(GitListEntry::TreeStatus(entry)) => {
                                         items.push(this.render_status_entry(
@@ -5718,6 +5731,7 @@ impl GitPanel {
             .pl_2p5()
             .pr_1()
             .opacity(0.8)
+            .child(div().w(px(TREE_INDENT)).flex_none())
             .child(Label::new(message).color(Color::Placeholder).size(LabelSize::Small))
             .into_any_element()
     }
@@ -5969,9 +5983,10 @@ impl GitPanel {
             (cx.theme().colors().ghost_element_hover, cx.theme().colors().ghost_element_active)
         };
 
-        let name_row = h_flex().min_w_0().flex_1().gap_1().child(git_status_icon(status)).map(|this| {
+        let indent = px(depth as f32 * TREE_INDENT);
+        let name_row = h_flex().min_w_0().flex_1().gap_1().pl(indent).child(git_status_icon(status)).map(|this| {
             if tree_view {
-                this.pl(px(depth as f32 * TREE_INDENT)).child(
+                this.child(
                     self.entry_label(display_name, label_color)
                         .when(status.is_deleted(), Label::strikethrough)
                         .truncate(),
@@ -7358,9 +7373,46 @@ fn bulk_revert_prompt(tracked_count: usize, untracked_count: usize) -> Option<(S
 #[cfg(test)]
 mod tests {
 
-    use super::SelectionTargetKind;
-    use super::bulk_revert_prompt;
-    use super::restore_title;
+    use super::*;
+
+    fn entry(path: &str) -> GitStatusEntry {
+        GitStatusEntry {
+            repo_path: RepoPath::new(path).unwrap(),
+            status: FileStatus::Untracked,
+            staging: StageStatus::Unstaged,
+            diff_stat: None,
+        }
+    }
+
+    /// Every row that shows, indented by its depth.
+    fn describe(rows: &[(GitListEntry, bool)]) -> Vec<String> {
+        rows.iter()
+            .filter(|(_, is_visible)| *is_visible)
+            .map(|(entry, _)| {
+                let name = match entry {
+                    GitListEntry::Directory(directory) => format!("{}/", directory.name),
+                    entry => entry.status_entry().unwrap().display_name(),
+                };
+                format!("{}{name}", "  ".repeat(entry.depth()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_files_are_indented_under_a_header() {
+        for group_by in [GitPanelGroupBy::Changelist, GitPanelGroupBy::Status, GitPanelGroupBy::Staging] {
+            assert_eq!(files_depth(group_by), 1);
+        }
+        assert_eq!(files_depth(GitPanelGroupBy::None), 0);
+
+        let files = vec![entry("tool/python/a.py"), entry("b.txt")];
+        let rows = |depth| {
+            let mut seen = FxHashSet::default();
+            TreeViewState::default().build_tree_entries(Section::Unversioned, depth, files.clone(), &mut seen)
+        };
+        assert_eq!(describe(&rows(1)), ["  tool/python/", "    a.py", "  b.txt"]);
+        assert_eq!(describe(&rows(0)), ["tool/python/", "  a.py", "b.txt"]);
+    }
 
     #[test]
     fn test_restore_title() {
