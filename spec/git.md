@@ -64,6 +64,11 @@ repository's `$PATH`; if none is found, the repository is not opened.
   as it is often an agent's and only to be looked at) or to switch this window
   to it. A second checkout is never forced (`branch_worktree`). When that
   worktree's folder is gone, git's error shows, naming what to prune.
+- Open in New Worktree (a branch's menu) checks the branch out in a new
+  worktree in the usual place, in a folder named after it (`agent/task` is
+  `agent-task`, numbered if taken), and opens that in a new window; this window
+  stays as it is. A remote branch means its local branch, as for Checkout,
+  created to track it if there is none. Nothing is fetched.
 - Opening a worktree in a new window brings forward the window that already
   shows it, if any: two windows on one worktree would overwrite each other's
   changelists.
@@ -431,6 +436,7 @@ the selected commit, so the shortcuts also work in the log:
   New Branch…, as in IntelliJ:
   - Checkout (not for the current branch; a remote branch goes through
     `git switch <name>`, which uses or creates the local tracking branch),
+    Open in New Worktree (not for the current branch; see Worktrees),
     New Branch from 'name'…, and for a local branch Checkout and Rebase onto
     'current' (`rebase <current> <branch>`).
   - Show Diff with Working Tree (the branch diff from it).

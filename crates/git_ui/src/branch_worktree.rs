@@ -4,9 +4,13 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use anyhow::Result;
 use ed_actions::SwitchWorktree;
+use git::repository::CreateWorktreeTarget;
 use git::repository::Worktree as GitWorktree;
+use git_ui_core::notifications::show_error_toast;
 use git_ui_core::worktree_service::handle_switch_worktree;
+use gpui::App;
 use gpui::AsyncWindowContext;
 use gpui::Context;
 use gpui::Entity;
@@ -19,6 +23,8 @@ use util::ResultExt as _;
 use workspace::OpenMode;
 use workspace::Workspace;
 use workspace::workspace_windows;
+
+use crate::commit_actions::BranchRef;
 
 /// The worktree that has the local branch `branch` checked out.
 fn worktree_on_branch<'a>(worktrees: &'a [GitWorktree], branch: &str) -> Option<&'a GitWorktree> {
@@ -34,7 +40,7 @@ pub(crate) fn open_worktree_window(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let shows_worktree = |workspace: &Workspace, cx: &gpui::App| {
+    let shows_worktree = |workspace: &Workspace, cx: &App| {
         workspace.project().read(cx).visible_worktrees(cx).any(|tree| *tree.read(cx).abs_path() == *path)
     };
     if shows_worktree(workspace, cx) {
@@ -103,6 +109,89 @@ pub(crate) async fn offer_worktree_on_branch(
     true
 }
 
+/// Open in New Worktree: checks `branch` out in a new worktree and opens that in its own window.
+pub(crate) fn open_in_new_worktree(
+    branch: &BranchRef,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &App,
+) {
+    let branch = branch.clone();
+    window
+        .spawn(cx, async move |cx| {
+            if offer_worktree_on_branch(branch.local_name(), &repo, &workspace, cx).await {
+                return;
+            }
+            // The toolbar shows it while git writes the files.
+            let started = workspace.update(cx, |workspace, cx| {
+                let idle = workspace.active_worktree_creation().label.is_none();
+                if idle {
+                    workspace.set_active_worktree_creation(Some(branch.local_name().to_string().into()), false, cx);
+                }
+                idle
+            });
+            if !started.unwrap_or(false) {
+                return;
+            }
+            let created = create_worktree(&branch, &repo, cx).await;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.set_active_worktree_creation(None, false, cx);
+                    match created {
+                        Ok(path) => open_worktree_window(workspace, path, window, cx),
+                        Err(error) => show_error_toast(cx.entity(), "worktree create", error, cx),
+                    }
+                })
+                .log_err();
+        })
+        .detach();
+}
+
+async fn create_worktree(
+    branch: &BranchRef,
+    repo: &Entity<Repository>,
+    cx: &mut AsyncWindowContext,
+) -> Result<PathBuf> {
+    let worktrees = repo.update(cx, |repo, _| repo.worktrees()).await??;
+    let (path, created) = repo.update(cx, |repo, _| {
+        let local_ref = format!("refs/heads/{}", branch.local_name());
+        let has_local = repo.branch_list.iter().any(|branch| branch.ref_name == local_ref);
+        let name = free_worktree_name(branch.local_name(), |name| {
+            repo.path_for_new_linked_worktree(name)
+                .is_ok_and(|path| path.exists() || worktrees.iter().any(|worktree| worktree.path == path))
+        });
+        let path = repo.path_for_new_linked_worktree(&name)?;
+        let created = repo.create_worktree(worktree_target(branch, has_local), path.clone());
+        anyhow::Ok((path, created))
+    })?;
+    created.await??;
+    Ok(path)
+}
+
+/// As for Checkout, a remote branch means its local branch, created to track it if there is none.
+fn worktree_target(branch: &BranchRef, has_local: bool) -> CreateWorktreeTarget {
+    let branch_name = branch.local_name().to_string();
+    match &branch.remote {
+        Some((remote, name)) if !has_local => {
+            CreateWorktreeTarget::NewBranch { branch_name, base_sha: Some(format!("refs/remotes/{remote}/{name}")) }
+        }
+        _ => CreateWorktreeTarget::ExistingBranch { branch_name },
+    }
+}
+
+/// The branch's name as one folder, numbered when `is_taken`.
+fn free_worktree_name(branch: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    let name = branch.replace('/', "-");
+    let mut free = name.clone();
+    let mut number = 2;
+    while is_taken(&free) {
+        free = format!("{name}-{number}");
+        number += 1;
+    }
+    free
+}
+
 fn worktree_detail(path: &Path) -> String {
     format!("It is checked out in {}. Git allows a branch in only one worktree at a time.", path.display())
 }
@@ -133,6 +222,32 @@ mod tests {
         assert_eq!(path("main"), Some("/repo".into()));
         assert_eq!(path("task"), None);
         assert_eq!(path("other"), None);
+    }
+
+    #[test]
+    fn test_worktree_target() {
+        let local = BranchRef { name: "a/b".into(), remote: None, is_current: false };
+        let remote =
+            BranchRef { name: "origin/a/b".into(), remote: Some(("origin".into(), "a/b".into())), is_current: false };
+        let existing = CreateWorktreeTarget::ExistingBranch { branch_name: "a/b".into() };
+        assert_eq!(worktree_target(&local, true), existing);
+        assert_eq!(worktree_target(&remote, true), existing);
+        assert_eq!(
+            worktree_target(&remote, false),
+            CreateWorktreeTarget::NewBranch {
+                branch_name: "a/b".into(),
+                base_sha: Some("refs/remotes/origin/a/b".into())
+            }
+        );
+    }
+
+    #[test]
+    fn test_free_worktree_name() {
+        assert_eq!(free_worktree_name("agent/task", |_| false), "agent-task");
+        assert_eq!(
+            free_worktree_name("agent/task", |name| ["agent-task", "agent-task-2"].contains(&name)),
+            "agent-task-3"
+        );
     }
 
     #[test]

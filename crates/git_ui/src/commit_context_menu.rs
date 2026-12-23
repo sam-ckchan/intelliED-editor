@@ -14,6 +14,7 @@ use ui::prelude::rems;
 use util::ResultExt as _;
 use workspace::Workspace;
 
+use crate::branch_worktree::open_in_new_worktree;
 use crate::commit_actions;
 use crate::commit_actions::BranchRef;
 
@@ -169,6 +170,7 @@ pub(crate) fn branch_menu(
     let mut menu = menu;
     if !branch.is_current {
         menu = entry(menu, "Checkout".into(), busy, Box::new(on(commit_actions::checkout_branch)));
+        menu = entry(menu, "Open in New Worktree".into(), false, Box::new(on(open_in_new_worktree)));
     }
     menu = entry(
         menu,
