@@ -10,6 +10,7 @@ use buffer_diff::DiffHunkStatus;
 use gpui::Action;
 use gpui::AnyElement;
 use gpui::AppContext as _;
+use gpui::ClickEvent;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::Focusable;
@@ -18,6 +19,7 @@ use gpui::Subscription;
 use gpui::WeakEntity;
 use gpui::canvas;
 use gpui::prelude::Context;
+use gpui::prelude::FluentBuilder as _;
 use gpui::prelude::InteractiveElement;
 use gpui::prelude::IntoElement;
 use gpui::prelude::ParentElement;
@@ -76,6 +78,8 @@ use crate::DiffHunkRenderer;
 use crate::Editor;
 use crate::EditorEvent;
 use crate::ToggleSoftWrap;
+use crate::actions::FoldAll;
+use crate::actions::UnfoldAll;
 use crate::display_map::Companion;
 use crate::display_map::CompanionExcerptPatch;
 use crate::element::SplitSide;
@@ -418,8 +422,9 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
-/// Unified/split diff view toggle buttons, shared by the toolbars of every
-/// diff view (project diff, branch diff, solo diff) so they can't drift apart.
+/// Unified/split diff view toggle buttons, and Expand All / Collapse All for a
+/// diff of several files, shared by the toolbars of every diff view (project
+/// diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
 pub struct DiffStyleControls {
     splittable_editor: Entity<SplittableEditor>,
@@ -444,6 +449,23 @@ impl DiffStyleControls {
             }
         });
     }
+
+    fn fold_files(&self, folded: bool) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let splittable_editor = self.splittable_editor.downgrade();
+        move |_, window, cx| {
+            splittable_editor
+                .update(cx, |editor, cx| {
+                    editor.rhs_editor.update(cx, |editor, cx| {
+                        if folded {
+                            editor.fold_all(&FoldAll, window, cx);
+                        } else {
+                            editor.unfold_all(&UnfoldAll, window, cx);
+                        }
+                    });
+                })
+                .ok();
+        }
+    }
 }
 
 impl RenderOnce for DiffStyleControls {
@@ -455,6 +477,8 @@ impl RenderOnce for DiffStyleControls {
         let min_columns = MINIMUM_SPLIT_DIFF_WIDTH as u32;
 
         let split_icon = if is_split_pending { IconName::DiffSplitAuto } else { IconName::DiffSplit };
+        // Without headers there is a single file, and nothing to fold it to.
+        let has_file_headers = editor.rhs_multibuffer.read(cx).snapshot(cx).show_headers();
 
         h_flex()
             .gap_1()
@@ -489,6 +513,20 @@ impl RenderOnce for DiffStyleControls {
                         }
                     }),
             )
+            .when(has_file_headers, |this| {
+                this.child(
+                    IconButton::new("diff-expand-all", IconName::ChevronUpDown)
+                        .shape(ui::IconButtonShape::Square)
+                        .tooltip(Tooltip::text("Expand All"))
+                        .on_click(self.fold_files(false)),
+                )
+                .child(
+                    IconButton::new("diff-collapse-all", IconName::ChevronDownUp)
+                        .shape(ui::IconButtonShape::Square)
+                        .tooltip(Tooltip::text("Collapse All"))
+                        .on_click(self.fold_files(true)),
+                )
+            })
     }
 }
 

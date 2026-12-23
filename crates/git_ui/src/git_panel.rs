@@ -213,6 +213,7 @@ use crate::file_grouping::FileGroup;
 use crate::file_grouping::FileGrouping;
 use crate::file_grouping::GlobalFileGrouping;
 use crate::file_grouping::Modules;
+use crate::file_grouping::expand_collapse_buttons;
 use crate::file_grouping::file_count_label;
 use crate::file_grouping::find_modules;
 use crate::file_grouping::group_files;
@@ -954,6 +955,12 @@ struct TreeViewState {
 }
 
 impl TreeViewState {
+    fn set_all_expanded(&mut self, expanded: bool) {
+        for is_expanded in self.expanded_dirs.values_mut() {
+            *is_expanded = expanded;
+        }
+    }
+
     /// The rows of a section's files, and whether each shows.
     fn build_tree_entries(
         &mut self,
@@ -3973,6 +3980,19 @@ impl GitPanel {
         }
     }
 
+    /// Expands everything, or collapses the folders and modules, leaving the changelists open.
+    fn set_all_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.view_mode.tree_state_mut() else {
+            return;
+        };
+        state.set_all_expanded(expanded);
+        self.expanded_dirs_by_grouping.insert(self.file_grouping, state.expanded_dirs.clone());
+        if expanded {
+            self.collapsed_sections.clear();
+        }
+        self.update_visible_entries(window, cx);
+    }
+
     fn schedule_update(&mut self, window: &Window, cx: &mut Context<Self>) {
         let handle = cx.entity().downgrade();
         let new_active_repository = self.project.read(cx).active_repository(cx);
@@ -4921,6 +4941,12 @@ impl GitPanel {
         self.active_repository.as_ref()?;
 
         let diff_stat_total = self.diff_stat_total;
+        let folder_buttons = self.view_mode.tree_state().is_some().then(|| {
+            let panel = cx.weak_entity();
+            expand_collapse_buttons(move |expand, window, cx| {
+                panel.update(cx, |panel, cx| panel.set_all_expanded(expand, window, cx)).ok();
+            })
+        });
 
         Some(
             h_flex()
@@ -4957,6 +4983,7 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .children(folder_buttons.into_iter().flatten())
                         .child(self.render_view_options_menu("view_options_menu"))
                         .child(self.render_git_changes_actions_button(cx)),
                 ),
@@ -7475,6 +7502,12 @@ mod tests {
         let shown = describe(&rows);
         assert!(!shown.contains(&"    build.gradle".to_string()) && shown.contains(&"      A.java".to_string()));
         assert_eq!(state.directory_descendants[&key("pay")].len(), 1);
+
+        state.set_all_expanded(false);
+        let shown = describe(&build(&mut state));
+        assert!(!shown.iter().any(|row| row.contains(".java")), "{shown:?}");
+        state.set_all_expanded(true);
+        assert_eq!(describe(&build(&mut state)).len(), rows.len());
 
         // Nothing is above a module, though its folder is in another's.
         let entries: Vec<GitListEntry> = rows.into_iter().map(|(entry, _)| entry).collect();

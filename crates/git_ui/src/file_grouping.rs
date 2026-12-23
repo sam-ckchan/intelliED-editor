@@ -4,11 +4,19 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use git::repository::RepoPath;
 use gpui::App;
 use gpui::AppContext as _;
 use gpui::SharedString;
+use gpui::Window;
+use ui::Tooltip;
+use ui::prelude::ButtonCommon as _;
+use ui::prelude::Clickable as _;
+use ui::prelude::IconButton;
+use ui::prelude::IconName;
+use ui::prelude::IconSize;
 use util::ResultExt as _;
 
 /// A folder with one of these is a module.
@@ -70,6 +78,22 @@ impl FileGrouping {
         cx.background_spawn(async move { std::fs::write(grouping_file(), self.name()).log_err() }).detach();
         cx.refresh_windows();
     }
+}
+
+/// IntelliJ's Expand All and Collapse All of a changed files tree; `on_click` gets whether to expand.
+pub(crate) fn expand_collapse_buttons(on_click: impl Fn(bool, &mut Window, &mut App) + 'static) -> [IconButton; 2] {
+    let on_click = Rc::new(on_click);
+    [
+        ("expand-all-folders", IconName::ChevronUpDown, "Expand All", true),
+        ("collapse-all-folders", IconName::ChevronDownUp, "Collapse All", false),
+    ]
+    .map(|(id, icon, tooltip, expand)| {
+        let on_click = on_click.clone();
+        IconButton::new(id, icon)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(move |_, window, cx| on_click(expand, window, cx))
+    })
 }
 
 fn grouping_file() -> PathBuf {

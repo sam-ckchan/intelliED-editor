@@ -375,6 +375,9 @@ points below say Git History "is shown", read: has focus.
   Maven, Cargo or Go build file on disk, its `src/<source set>` a module of its own, named
   `project.backend.shop.main`; a removed module is still told by its `src/<source set>/java`. Without
   modules the list is grouped by folder. A long module name is cut at its start, as its end tells it apart.
+- Expand All and Collapse All (IntelliJ's two buttons) are above the list and in the Commit window's header, for
+  the folders and modules. In the Commit window Collapse All leaves the changelists open; Expand All opens them
+  too. A flat list has no such buttons. Every diff tab of several files has the same two for its files.
 - In a file history graph (View History / File History), the sidebar reveals
   that file in each selected commit's changed files (folders expanded, row
   highlighted, scrolled into view once the files load).
@@ -382,8 +385,8 @@ points below say Git History "is shown", read: has focus.
 ## Commit view
 
 - The diff card has no header of its own; commit details are in the history
-  sidebar. The toolbar has the multibuffer diff controls (collapse/expand all
-  files, unified/split diff) on the left and the commit's +/- line counts and
+  sidebar. The toolbar has the multibuffer diff controls (unified/split diff,
+  Expand All and Collapse All, which folds every file to its header row) on the left and the commit's +/- line counts and
   "Show in Git History" on the right. Hunk navigation and
   staging buttons are left out: the diff is read-only.
 - "Show in Git History" opens the graph of the commit's own repository, not
