@@ -21,13 +21,10 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (`[data-theme="dark-hc"]`), built in Rust in `theme::built_in`. There is no
   theme JSON, no refinement or fallback derivation, and no `theme_settings`
   crate. To change colours, edit `theme::built_in` and rebuild.
-- The variant is chosen once at launch from macOS, as there is no settings UI:
-  light appearance → Islands Light; dark with Accessibility "Increase
-  contrast" on → High Contrast; otherwise Darcula. `ED_THEME=light|dark|
-  dark-hc` overrides the choice (for testing; an unknown value is logged and
-  ignored). The theme does not follow appearance or contrast changes while
-  running; a restart picks them up. Native window chrome is forced to the
-  chosen theme's appearance.
+- Darcula is always used, whatever the macOS appearance or contrast setting.
+  `ED_THEME=light|dark|dark-hc` overrides it (for testing; an unknown value is
+  logged and ignored). Native window chrome is forced to the theme's
+  appearance.
 - `theme::built_in` is the single origin of every colour: one `Palette` per
   variant (the only raw hex values, fields named after OpenIDEA's tokens:
   surfaces, text, accents, file status, the editor scheme, the terminal's ANSI

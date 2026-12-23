@@ -219,7 +219,7 @@ fn main() {
     });
 
     app.run(move |cx| {
-        init_theme(cx);
+        init_theme();
         menu::init();
         ed_actions::init();
 

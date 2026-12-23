@@ -25,9 +25,8 @@ pub const BUFFER_LINE_HEIGHT: f32 = 1.618;
 /// Opacity reduction applied to unnecessary (e.g. unused) code.
 pub const UNNECESSARY_CODE_FADE: f32 = 0.3;
 
-/// The three built-in themes, all on OpenIDEA's islands layout (rounded islands on a frame): Darcula
-/// for dark mode, OpenIDEA's Islands Light and High Contrast otherwise. One is chosen at launch and
-/// kept for the life of the process.
+/// The three built-in themes, all on OpenIDEA's islands layout (rounded islands on a frame): Darcula,
+/// always used, and OpenIDEA's Islands Light and High Contrast, reachable with `ED_THEME` only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     Dark,
@@ -36,16 +35,6 @@ pub enum Variant {
 }
 
 impl Variant {
-    /// The variant matching the macOS appearance: light mode is Islands Light, dark mode is
-    /// Darcula, or High Contrast when "Increase contrast" is on.
-    pub const fn for_system(appearance: Appearance, increase_contrast: bool) -> Self {
-        match (appearance, increase_contrast) {
-            (Appearance::Light, _) => Self::Light,
-            (Appearance::Dark, false) => Self::Dark,
-            (Appearance::Dark, true) => Self::DarkHighContrast,
-        }
-    }
-
     /// Parses OpenIDEA's theme ids, as used by the `ED_THEME` override.
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -738,15 +727,6 @@ mod tests {
         assert_eq!(shade(0x808080, -50), 0x404040);
         assert_eq!(shade(0xff8040, 20), 0xff994c);
         assert_eq!(shade(DARK.fg_strong, -100), 0x000000);
-    }
-
-    #[test]
-    fn test_variant_for_system() {
-        assert_eq!(Variant::for_system(Appearance::Light, false), Variant::Light);
-        // Increase contrast only has a dark high-contrast theme.
-        assert_eq!(Variant::for_system(Appearance::Light, true), Variant::Light);
-        assert_eq!(Variant::for_system(Appearance::Dark, false), Variant::Dark);
-        assert_eq!(Variant::for_system(Appearance::Dark, true), Variant::DarkHighContrast);
     }
 
     #[test]
