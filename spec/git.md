@@ -451,6 +451,18 @@ them.
   Commit actions (cherry-pick, reset, edit message…) act on one commit only, so
   neither the menu nor their shortcuts do anything on a range.
 
+## Blame
+
+- The gutter blames a file once at HEAD and keeps that (with HEAD's text) while
+  it is open; edits, saves and status changes only map it through a line diff
+  in memory, so git runs again only when HEAD moves. Changed lines show no
+  commit. A blank line or closing brace next to a change may be attributed
+  differently than by `git blame --contents`, as the diff algorithms differ.
+- `git blame --contents` still runs each time for files HEAD doesn't have as
+  text (new, renamed) and while merging, when git also blames the merged branch.
+- A tag added meanwhile shows in blame tooltips only after HEAD moves or the
+  gutter is reopened.
+
 ## Git graph
 
 - The repository graph (not file history) starts with IntelliJ's branches

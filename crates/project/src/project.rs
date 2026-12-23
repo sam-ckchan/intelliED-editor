@@ -40,6 +40,7 @@ use std::str::{self};
 use std::sync::Arc;
 
 use ::git::blame::Blame;
+use ::git::blame::CommittedBlame;
 use ::git::status::FileStatus;
 use anyhow::Context as _;
 use anyhow::Result;
@@ -2279,10 +2280,10 @@ impl Project {
     pub fn blame_buffer(
         &self,
         buffer: &Entity<Buffer>,
-        version: Option<clock::Global>,
+        committed: Option<Arc<CommittedBlame>>,
         cx: &mut App,
-    ) -> Task<Result<Option<Blame>>> {
-        self.git_store.update(cx, |git_store, cx| git_store.blame_buffer(buffer, version, cx))
+    ) -> Task<Result<(Blame, Option<Arc<CommittedBlame>>)>> {
+        self.git_store.update(cx, |git_store, cx| git_store.blame_buffer(buffer, committed, cx))
     }
 
     /// Iterator of all open buffers that have unsaved changes

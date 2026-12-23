@@ -7,6 +7,7 @@ use futures::future;
 use git::Oid;
 use git::blame::Blame;
 use git::blame::BlameEntry;
+use git::blame::CommittedBlame;
 use git::commit::ParsedCommitMessage;
 use git::repository::RepoPath;
 use gpui::AnyElement;
@@ -112,6 +113,8 @@ pub struct GitBlame {
     project: Entity<Project>,
     multi_buffer: WeakEntity<MultiBuffer>,
     buffers: FxHashMap<BufferId, GitBlameBuffer>,
+    /// Each file's blame at HEAD, kept so an edit doesn't run git again.
+    committed: FxHashMap<BufferId, Arc<CommittedBlame>>,
     task: Task<Result<()>>,
     focused: bool,
     changed_while_blurred: bool,
@@ -253,6 +256,7 @@ impl GitBlame {
             project,
             multi_buffer: multi_buffer.downgrade(),
             buffers: FxHashMap::default(),
+            committed: FxHashMap::default(),
             user_triggered,
             focused,
             changed_while_blurred: false,
@@ -289,6 +293,7 @@ impl GitBlame {
             project,
             multi_buffer: multi_buffer.downgrade(),
             buffers,
+            committed: FxHashMap::default(),
             task: Task::ready(Ok(())),
             focused: true,
             changed_while_blurred: false,
@@ -506,6 +511,7 @@ impl GitBlame {
             })
             .unwrap_or_default();
         let project = self.project.downgrade();
+        let committed = self.committed.clone();
 
         self.task = cx.spawn(async move |this, cx| {
             let mut all_results = Vec::new();
@@ -525,13 +531,18 @@ impl GitBlame {
                             let repository =
                                 project.read(cx).git_store().read(cx).repository_and_path_for_buffer_id(id, cx);
 
-                            let blame_buffer = if repository.is_some() {
-                                project.update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
-                            } else {
-                                Task::ready(Ok(None))
-                            };
+                            let committed = committed.get(&id).cloned();
+                            let blame_buffer = repository.is_some().then(|| {
+                                project.update(cx, |project, cx| project.blame_buffer(&buffer, committed, cx))
+                            });
 
-                            Ok(async move { (id, snapshot, buffer_edits, blame_buffer.await) })
+                            Ok(async move {
+                                let blame = match blame_buffer {
+                                    Some(blame) => blame.await.map(Some),
+                                    None => Ok(None),
+                                };
+                                (id, snapshot, buffer_edits, blame)
+                            })
                         })
                         .collect::<Result<Vec<_>>>()
                 })?;
@@ -543,7 +554,7 @@ impl GitBlame {
                             let mut errors = vec![];
                             for (id, snapshot, buffer_edits, blame) in blame {
                                 match blame {
-                                    Ok(Some(Blame { entries, messages, tag_names })) => {
+                                    Ok(Some((Blame { entries, messages, tag_names }, committed))) => {
                                         let entries = build_blame_entry_sum_tree(entries, snapshot.max_point().row);
                                         let (commit_details, commit_tag_names) =
                                             parse_commit_details(messages, tag_names);
@@ -554,6 +565,7 @@ impl GitBlame {
                                             Some(entries),
                                             commit_details,
                                             commit_tag_names,
+                                            committed,
                                         ));
                                     }
                                     Ok(None) => res.push((
@@ -563,6 +575,7 @@ impl GitBlame {
                                         None,
                                         FxHashMap::default(),
                                         FxHashMap::default(),
+                                        None,
                                     )),
                                     Err(e) => errors.push(e),
                                 }
@@ -577,10 +590,14 @@ impl GitBlame {
 
             this.update(cx, |this, cx| {
                 this.buffers.clear();
-                for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names) in all_results {
+                this.committed.clear();
+                for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names, committed) in all_results {
                     let Some(entries) = entries else {
                         continue;
                     };
+                    if let Some(committed) = committed {
+                        this.committed.insert(id, committed);
+                    }
                     this.buffers.insert(
                         id,
                         GitBlameBuffer {

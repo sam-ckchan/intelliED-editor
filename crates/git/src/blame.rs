@@ -72,6 +72,43 @@ impl Blame {
         entries.sort_unstable_by_key(|entry| entry.range.start);
         Ok(Self { entries, messages, tag_names })
     }
+
+    /// The blame of the same text after `hunks` (old rows and the rows that replaced them, in order).
+    /// Changed rows have no entry, as when git blames uncommitted lines.
+    pub fn after_changes(&self, hunks: &[(Range<u32>, Range<u32>)]) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut remaining = self.entries.as_slice();
+        let (mut old_start, mut new_start) = (0, 0);
+        let end = (u32::MAX..u32::MAX, u32::MAX..u32::MAX);
+        for (old, new) in hunks.iter().chain([&end]) {
+            // The rows from the last hunk to this one are unchanged.
+            while let Some(entry) = remaining.first() {
+                let range = entry.range.start.max(old_start)..entry.range.end.min(old.start);
+                if !range.is_empty() {
+                    entries.push(BlameEntry {
+                        range: range.start - old_start + new_start..range.end - old_start + new_start,
+                        original_line_number: entry.original_line_number + (range.start - entry.range.start),
+                        ..entry.clone()
+                    });
+                }
+                if entry.range.end > old.start {
+                    break;
+                }
+                remaining = &remaining[1..];
+            }
+            (old_start, new_start) = (old.end, new.end);
+        }
+        Self { entries, messages: self.messages.clone(), tag_names: self.tag_names.clone() }
+    }
+}
+
+/// A file's blame at a commit and its text there, enough to blame an edited version without running git.
+#[derive(Debug)]
+pub struct CommittedBlame {
+    pub revision: Oid,
+    pub path: RepoPath,
+    pub text: String,
+    pub blame: Blame,
 }
 
 const GIT_BLAME_NO_COMMIT_ERROR: &str = "fatal: no such ref: HEAD";
@@ -433,4 +470,37 @@ fn unquote_git_path(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blame(rows: &[(Range<u32>, u32)]) -> Blame {
+        let entries = rows
+            .iter()
+            .map(|(range, original_line_number)| BlameEntry {
+                range: range.clone(),
+                original_line_number: *original_line_number,
+                ..BlameEntry::new_from_blame_line("6ad46b5257ba16d12c5ca9f0d4900320959df7f4 1 1 1").unwrap()
+            })
+            .collect();
+        Blame { entries, ..Default::default() }
+    }
+
+    #[test]
+    fn test_blame_after_changes() {
+        let committed = blame(&[(0..3, 1), (3..4, 9), (4..8, 20)]);
+        assert_eq!(committed.after_changes(&[]), committed);
+        // A row inserted inside an entry splits it.
+        assert_eq!(committed.after_changes(&[(1..1, 1..2)]), blame(&[(0..1, 1), (2..4, 2), (4..5, 9), (5..9, 20)]));
+        // Replaced across entries, then deleted at the end.
+        assert_eq!(committed.after_changes(&[(2..5, 2..3), (7..8, 5..5)]), blame(&[(0..2, 1), (3..5, 21)]));
+        // Two changes in one entry.
+        assert_eq!(
+            committed.after_changes(&[(5..6, 5..6), (7..7, 7..9)]),
+            blame(&[(0..3, 1), (3..4, 9), (4..5, 20), (6..7, 22), (9..10, 23)])
+        );
+        assert_eq!(committed.after_changes(&[(0..8, 0..1)]), blame(&[]));
+    }
 }

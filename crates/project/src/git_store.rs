@@ -59,6 +59,7 @@ use futures::stream::FuturesOrdered;
 use futures::stream::FuturesUnordered;
 use git::Oid;
 use git::blame::Blame;
+use git::blame::CommittedBlame;
 use git::repository::Branch;
 use git::repository::BranchesScanResult;
 use git::repository::CommitData;
@@ -258,6 +259,19 @@ fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     let text = decode_text(bytes)?.text;
     anyhow::ensure!(!is_binary_content(text.as_bytes()), "Binary files are not supported");
     Ok(text)
+}
+
+/// `path`'s blame and text at `revision`; `None` when it isn't a text file there (e.g. it is new or
+/// was renamed since).
+async fn load_committed_blame(backend: &dyn GitRepository, revision: Oid, path: RepoPath) -> Option<CommittedBlame> {
+    let (mut contents, blame) = futures::try_join!(
+        backend.load_revisions(vec![format!("{revision}:{}", path.as_unix_str())]),
+        backend.blame_at_revision(path.clone(), revision),
+    )
+    .ok()?;
+    let mut text = decode_git_text(contents.pop()??).ok()?;
+    text::LineEnding::normalize(&mut text);
+    Some(CommittedBlame { revision, path, text, blame })
 }
 
 /// Index stages 1 to 3 of a file as text.
@@ -1655,35 +1669,47 @@ impl GitStore {
         Some(repo.read(cx).status_for_path(&repo_path)?.status)
     }
 
-    /// Blames a buffer.
+    /// Blames a buffer. The file is blamed once at HEAD and its edits are mapped onto that, so pass
+    /// back the returned `CommittedBlame` to blame the buffer again without running git.
     pub fn blame_buffer(
         &self,
         buffer: &Entity<Buffer>,
-        version: Option<clock::Global>,
+        committed: Option<Arc<CommittedBlame>>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Option<Blame>>> {
+    ) -> Task<Result<(Blame, Option<Arc<CommittedBlame>>)>> {
         let buffer = buffer.read(cx);
         let Some((repo, repo_path)) = self.repository_and_path_for_buffer_id(buffer.buffer_id(), cx) else {
             return Task::ready(Err(anyhow!("failed to find a git repository for buffer")));
         };
-        let content = match &version {
-            Some(version) => buffer.rope_for_version(version),
-            None => buffer.as_rope().clone(),
-        };
+        let content = buffer.as_rope().clone();
         let line_ending = buffer.line_ending();
+        let snapshot = &repo.read(cx).snapshot;
+        // During a merge, git also blames the lines of the merged branch.
+        let head = snapshot
+            .head_commit
+            .as_ref()
+            .filter(|_| snapshot.merge.merge_heads_by_conflicted_path.is_empty())
+            .and_then(|commit| commit.sha.parse::<Oid>().ok());
+        let repository_state = repo.read(cx).repository_state.clone();
 
-        let repo = repo.downgrade();
-        cx.spawn(async move |_, cx| {
-            let repository_state =
-                repo.update(cx, |repo, _| repo.repository_state.clone())?.await.map_err(|err| anyhow::anyhow!(err))?;
-            {
-                let RepositoryState { backend, .. } = repository_state;
-                backend
-                    .blame(repo_path.clone(), content, line_ending)
-                    .await
-                    .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))
-                    .map(Some)
+        cx.background_spawn(async move {
+            let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow!(err))?;
+            let committed = match (head, committed) {
+                (Some(head), Some(committed)) if committed.revision == head && committed.path == repo_path => {
+                    Some(committed)
+                }
+                (Some(head), _) => load_committed_blame(backend.as_ref(), head, repo_path.clone()).await.map(Arc::new),
+                (None, _) => None,
+            };
+            if let Some(committed) = committed {
+                let hunks = language::line_diff(&committed.text, &content.to_string());
+                return Ok((committed.blame.after_changes(&hunks), Some(committed)));
             }
+            let blame = backend
+                .blame(repo_path.clone(), content, line_ending)
+                .await
+                .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))?;
+            Ok((blame, None))
         })
     }
 
@@ -5664,5 +5690,88 @@ mod active_folder_tests {
         assert_eq!(find("/r/src"), Some(1));
         assert_eq!(find("/r/vendor/lib/x"), Some(2));
         assert_eq!(find("/scratch"), None);
+    }
+}
+
+#[cfg(test)]
+mod blame_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use git::blame::Blame;
+    use git::blame::BlameEntry;
+
+    #[allow(clippy::disallowed_methods, reason = "a test, so blocking is fine")]
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// `git blame`'s commit per row; `None` for uncommitted rows.
+    fn blamed_rows(output: &str) -> Vec<Option<git::Oid>> {
+        output
+            .lines()
+            .map(|line| line.split(' ').next()?.parse().ok().filter(|sha: &git::Oid| !sha.is_zero()))
+            .collect()
+    }
+
+    fn assert_matches_git(dir: &Path, revision: &str, path: &str, edited: &str) {
+        let committed = blamed_rows(&git(dir, &["blame", "-l", "-s", "--root", "--no-abbrev", revision, "--", path]));
+        let entries = committed.into_iter().zip(0..).filter_map(|(sha, row)| {
+            let entry = BlameEntry {
+                sha: sha?,
+                range: row..row + 1,
+                original_line_number: row + 1,
+                author: None,
+                author_mail: None,
+                author_time: None,
+                author_tz: None,
+                committer_name: None,
+                committer_email: None,
+                committer_time: None,
+                committer_tz: None,
+                summary: None,
+                previous: None,
+                filename: path.to_string(),
+                boundary: false,
+            };
+            Some(entry)
+        });
+        let blame = Blame { entries: entries.collect(), ..Default::default() };
+        let text = git(dir, &["show", &format!("{revision}:{path}")]);
+        let mapped = blame.after_changes(&language::line_diff(&text, edited));
+
+        let edited_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(edited_file.path(), edited).unwrap();
+        let contents = edited_file.path().to_str().unwrap();
+        let args = ["blame", "-l", "-s", "--root", "--no-abbrev", "--contents", contents, revision, "--", path];
+        let expected = blamed_rows(&git(dir, &args));
+        let mut rows = vec![None; expected.len()];
+        for entry in &mapped.entries {
+            rows[entry.range.start as usize..entry.range.end as usize].fill(Some(entry.sha));
+        }
+        let differing = rows.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "{path} at {revision}: {differing} of {} rows", rows.len());
+    }
+
+    #[test]
+    fn test_blame_after_edits_matches_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        for (message, text) in [("one", "a\nb\nc\nd\n"), ("two", "a\nB\nc\nd\ne\n"), ("three", "z\na\nB\nc\nd\ne\n")] {
+            std::fs::write(root.join("f.txt"), text).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", message]);
+        }
+        for edited in ["z\na\nB\nc\nd\ne\n", "a\nB\nnew\nc\nD\ne\nlast", "z\na\n\n\ne", "x\n", ""] {
+            assert_matches_git(root, "HEAD", "f.txt", edited);
+        }
     }
 }
