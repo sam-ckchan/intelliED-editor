@@ -3664,6 +3664,15 @@ impl Repository {
         })
     }
 
+    /// See `GitRepository::branches_containing`.
+    pub fn branches_containing(&self, commit: String, cx: &App) -> Task<Result<Vec<String>>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            backend.branches_containing(commit).await
+        })
+    }
+
     /// See `GitRepository::branch_before_pull`.
     pub fn branch_before_pull(&self, branch: String, upstream: String, cx: &App) -> Task<Result<BranchBeforePull>> {
         let repository_state = self.repository_state.clone();

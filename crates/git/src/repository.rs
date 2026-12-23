@@ -686,6 +686,30 @@ async fn load_nearest_branch(git: &GitBinary, commit: &str) -> Result<Option<Str
     Ok(output.status.success().then(|| parse_name_rev(&String::from_utf8_lossy(&output.stdout))).flatten())
 }
 
+/// `main`, then `origin/main`, from `for-each-ref`'s full names; `origin/HEAD` is no branch of its own.
+fn parse_branch_names(output: &str) -> Vec<String> {
+    let (local, remote): (Vec<_>, Vec<_>) = output.lines().partition(|name| name.starts_with("refs/heads/"));
+    let local = local.into_iter().filter_map(|name| name.strip_prefix("refs/heads/"));
+    let remote = remote
+        .into_iter()
+        .filter_map(|name| name.strip_prefix("refs/remotes/"))
+        .filter(|name| !name.ends_with("/HEAD"));
+    local.chain(remote).map(String::from).collect()
+}
+
+async fn load_branches_containing(git: &GitBinary, commit: &str) -> Result<Vec<String>> {
+    let output = git
+        .build_command(&["for-each-ref", "--format=%(refname)", "--contains", commit, "refs/heads", "refs/remotes"])
+        .stdin(Stdio::null())
+        // Without a commit graph this can take a while: stop when another commit is selected.
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("starting git for-each-ref process")?;
+    anyhow::ensure!(output.status.success(), "git for-each-ref failed: {}", String::from_utf8_lossy(&output.stderr));
+    Ok(parse_branch_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
 /// The commits `git rev-list` printed, in its order; lines that are no SHA are skipped.
 fn parse_rev_list(output: &str) -> Vec<Oid> {
     output.lines().filter_map(|line| line.trim().parse().ok()).collect()
@@ -1015,6 +1039,9 @@ pub trait GitRepository: Send + Sync {
 
     /// The branch `commit` is closest to, as `branch~N` (`git name-rev`); `None` when on no branch.
     fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>>;
+
+    /// The local and remote branches `commit` is on, local ones first.
+    fn branches_containing(&self, commit: String) -> BoxFuture<'_, Result<Vec<String>>>;
 
     /// `branch` as it is before a pull from `upstream` (`origin/main`).
     fn branch_before_pull(&self, branch: String, upstream: String) -> BoxFuture<'_, Result<BranchBeforePull>>;
@@ -1410,6 +1437,11 @@ impl GitRepository for RealGitRepository {
     fn nearest_branch(&self, commit: String) -> BoxFuture<'_, Result<Option<String>>> {
         let git = self.git_binary();
         self.executor.spawn(async move { load_nearest_branch(&git, &commit).await }).boxed()
+    }
+
+    fn branches_containing(&self, commit: String) -> BoxFuture<'_, Result<Vec<String>>> {
+        let git = self.git_binary();
+        self.executor.spawn(async move { load_branches_containing(&git, &commit).await }).boxed()
     }
 
     fn branch_before_pull(&self, branch: String, upstream: String) -> BoxFuture<'_, Result<BranchBeforePull>> {
@@ -3569,6 +3601,31 @@ mod tests {
         repo.git(&["switch", "-q", "--detach"]);
         repo.commit("detached", "d.txt", "5\n");
         assert_eq!(nearest("HEAD").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_branch_names_puts_local_branches_first() {
+        let refs = "refs/heads/a/b\nrefs/heads/main\nrefs/remotes/origin/HEAD\nrefs/remotes/origin/main\n";
+        assert_eq!(super::parse_branch_names(refs), ["a/b", "main", "origin/main"]);
+        assert!(super::parse_branch_names("").is_empty());
+    }
+
+    #[test]
+    fn load_branches_containing_lists_every_branch_a_commit_is_on() {
+        let repo = TestRepo::new();
+        let branches = |commit: &str| {
+            block_on(super::load_branches_containing(&repo.binary(), &repo.git(&["rev-parse", commit]))).unwrap()
+        };
+        repo.git(&["branch", "older", "main~1"]);
+        repo.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+        repo.git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        assert_eq!(branches("main"), ["main", "origin/main"]);
+        assert_eq!(branches("main~1"), ["main", "older", "origin/main"]);
+
+        repo.git(&["switch", "-q", "--detach"]);
+        repo.commit("detached", "d.txt", "5\n");
+        assert!(branches("HEAD").is_empty());
+        block_on(super::load_branches_containing(&repo.binary(), "missing")).unwrap_err();
     }
 
     #[test]

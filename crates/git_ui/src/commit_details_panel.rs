@@ -99,6 +99,8 @@ use crate::ref_labels::RefLabel;
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 /// Rows of a range's commit list before it scrolls.
 const MAX_RANGE_COMMIT_ROWS: usize = 10;
+/// Branches named before "Show all".
+const MAX_BRANCH_NAMES: usize = 4;
 
 pub enum CommitDetailsEvent {
     /// A changed file was clicked.
@@ -177,6 +179,9 @@ pub struct CommitDetailsPanel {
     /// Set when the panel shows the combined diff of a range ending at `sha`.
     range: Option<CommitRange>,
     ref_names: Vec<SharedString>,
+    /// The branches the commit is on, once loaded.
+    branches: Option<Vec<String>>,
+    shows_all_branches: bool,
     files: Option<Vec<ChangedFileEntry>>,
     /// Kept so opening a file in the commit view skips reloading it from git.
     diff: Option<Arc<CommitDiff>>,
@@ -197,6 +202,7 @@ pub struct CommitDetailsPanel {
     _message_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _nearest_branch_task: Option<Task<()>>,
+    _branches_task: Option<Task<()>>,
 }
 
 impl EventEmitter<CommitDetailsEvent> for CommitDetailsPanel {}
@@ -209,6 +215,8 @@ impl CommitDetailsPanel {
             sha: None,
             range: None,
             ref_names: Vec::new(),
+            branches: None,
+            shows_all_branches: false,
             files: None,
             diff: None,
             diff_stats: (0, 0),
@@ -227,6 +235,7 @@ impl CommitDetailsPanel {
             _message_task: None,
             _diff_task: None,
             _nearest_branch_task: None,
+            _branches_task: None,
         }
     }
 
@@ -245,10 +254,13 @@ impl CommitDetailsPanel {
     ) {
         self.ref_names = ref_names;
         if self.sha == Some(sha) && self.range.is_none() && self.repository == repository.downgrade() {
+            // The log was reloaded: its branches may have moved.
+            self.load_branches(sha, repository, cx);
             cx.notify();
             return;
         }
         self.reset(repository, sha, None);
+        self.load_branches(sha, repository, cx);
 
         match repository.update(cx, |repo, cx| repo.fetch_commit_data(sha, true, cx).clone()) {
             CommitDataState::Loaded(data) => self.set_message(data.message.clone(), cx),
@@ -277,12 +289,29 @@ impl CommitDetailsPanel {
         self.diff = None;
         self.diff_stats = (0, 0);
         self.message = None;
+        self.branches = None;
+        self.shows_all_branches = false;
         self.expanded_dirs.clear();
         self.revealed_path = None;
         self.files_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self._diff_task = None;
         self._message_task = None;
         self._nearest_branch_task = None;
+        self._branches_task = None;
+    }
+
+    fn load_branches(&mut self, sha: Oid, repository: &Entity<Repository>, cx: &Context<Self>) {
+        let branches = repository.read(cx).branches_containing(sha.to_string(), cx);
+        // Replaced with every commit, so a result always belongs to the commit shown.
+        self._branches_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(branches) = branches.await.log_err() {
+                this.update(cx, |this, cx| {
+                    this.branches = Some(branches);
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
     }
 
     /// Shows the combined diff of `range` up to `newer`, loading it from the repository.
@@ -587,6 +616,41 @@ impl CommitDetailsPanel {
             })
     }
 
+    /// "In 3 branches: …", as IntelliJ lists them: every branch the commit is on, not only those at it.
+    fn render_branches(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let branches = self.branches.as_ref()?;
+        let head = self
+            .repository
+            .upgrade()
+            .and_then(|repository| repository.read(cx).branch.as_ref().map(|branch| branch.name().to_string()));
+        let max_names = if self.shows_all_branches { usize::MAX } else { MAX_BRANCH_NAMES };
+        let (text, hidden) = branches_text(branches, head.as_deref(), max_names);
+        let has_toggle = branches.len() > MAX_BRANCH_NAMES;
+        Some(
+            v_flex()
+                .id("commit-branches")
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .px_2()
+                .pt_2()
+                .child(div().w_full().child(Label::new(text).size(LabelSize::Small)))
+                .when(has_toggle, |this| {
+                    let label = if hidden > 0 { format!("Show {hidden} more") } else { "Show less".to_string() };
+                    let toggle = Button::new("toggle-all-branches", label)
+                        .label_size(LabelSize::Small)
+                        .color(Color::Accent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shows_all_branches = !this.shows_all_branches;
+                            cx.notify();
+                        }));
+                    // The button's padding would set it off from the text.
+                    this.child(div().ml_neg_1().child(toggle))
+                })
+                .into_any_element(),
+        )
+    }
+
     /// The number of commits, then both ends with their branches and tags, newer first as in the log.
     fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &App) -> impl IntoElement {
         let ref_context = self.repository.upgrade().map(|repository| RefContext::new(repository.read(cx)));
@@ -863,6 +927,8 @@ impl Render for CommitDetailsPanel {
                             .child(Divider::horizontal())
                             .child(self.render_range_commits(&range, cx)),
                         None => this
+                            // First, to be seen without scrolling in a short tool window.
+                            .children(self.render_branches(cx))
                             .child(self.render_message(window, cx))
                             .child(Divider::horizontal())
                             .child(self.render_header(sha, window, cx)),
@@ -948,6 +1014,26 @@ pub(crate) fn render_ref_label(
         })
         .tooltip(move |_window, cx| Tooltip::simple(tooltip.clone(), cx))
         .into_any_element()
+}
+
+/// Names up to `max_names` branches, the checked-out one first, and tells how many are left out.
+fn branches_text(branches: &[String], head: Option<&str>, max_names: usize) -> (String, usize) {
+    let is_head = |name: &&String| head == Some(name.as_str());
+    let names: Vec<&str> = branches
+        .iter()
+        .filter(is_head)
+        .chain(branches.iter().filter(|name| !is_head(name)))
+        .map(String::as_str)
+        .collect();
+    let title = match names.len() {
+        0 => return ("In no branch".to_string(), 0),
+        1 => "In 1 branch".to_string(),
+        count => format!("In {count} branches"),
+    };
+    let shown = names.len().min(max_names);
+    let hidden = names.len() - shown;
+    let more = if hidden > 0 { ", …" } else { "" };
+    (format!("{title}: {}{more}", names[..shown].join(", ")), hidden)
 }
 
 /// Commit bodies are hard-wrapped, so single newlines must stay line breaks.
@@ -1324,6 +1410,16 @@ mod tests {
         assert_eq!(range.label(newer), "1111111 ↔ 2222222");
         assert_eq!(range.revision(newer), format!("{older}..{newer}"));
         assert_eq!(range.summary(), "Comparing 2 commits");
+    }
+
+    #[test]
+    fn test_branches_text() {
+        let branches = ["feature", "main", "origin/main"].map(String::from);
+        let text = |head, max| super::branches_text(&branches, head, max);
+        assert_eq!(text(None, 8), ("In 3 branches: feature, main, origin/main".to_string(), 0));
+        assert_eq!(text(Some("main"), 2), ("In 3 branches: main, feature, …".to_string(), 1));
+        assert_eq!(super::branches_text(&branches[..1], None, 8).0, "In 1 branch: feature");
+        assert_eq!(super::branches_text(&[], None, 8).0, "In no branch");
     }
 
     #[test]
