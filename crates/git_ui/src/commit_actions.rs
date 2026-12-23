@@ -22,6 +22,7 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::branch_diff::BranchDiff;
+use crate::conflicts_modal::show_conflicts;
 use crate::git_panel::show_error_toast;
 use crate::text_prompt;
 
@@ -116,15 +117,16 @@ fn message_file(repo: &Repository) -> PathBuf {
 }
 
 /// Runs git in `repo` and returns its stdout.
-async fn run_git(
+pub(crate) async fn run_git(
     repo: &Entity<Repository>,
-    status: &'static str,
+    status: impl Into<Option<&'static str>>,
     args: Vec<String>,
     extra_env: Vec<(String, String)>,
     cx: &mut AsyncWindowContext,
 ) -> Result<String> {
+    let status = status.into().map(Into::into);
     repo.update(cx, |repo, _| {
-        repo.send_job(Some(status.into()), move |state, _| async move {
+        repo.send_job(status, move |state, _| async move {
             state.backend.run_command(args, extra_env, state.environment).await
         })
     })
@@ -155,6 +157,7 @@ fn run_with_env(
     window
         .spawn(cx, async move |cx| {
             if let Err(error) = run_git(&repo, action, args, env, cx).await
+                && !show_conflicts(&repo, &workspace, cx).await
                 && let Some(workspace) = workspace.upgrade()
             {
                 cx.update(|_, cx| show_error_toast(workspace, action, error, cx)).ok();

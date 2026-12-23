@@ -206,6 +206,8 @@ use crate::clone;
 use crate::commit_tooltip;
 use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
+use crate::conflicts_modal::show_conflicts;
+use crate::conflicts_modal::show_remaining;
 use crate::git_graph;
 use crate::git_panel_view_options::GitPanelGroupBy;
 use crate::git_panel_view_options::GitPanelSortBy;
@@ -3567,12 +3569,17 @@ impl GitPanel {
 
             let remote_message = pull.await?;
 
+            // Conflicts stop the rebase, or are left by the autostash of a pull that succeeded.
+            let workspace = this.read_with(cx, |this, _| this.workspace.clone())?;
+            let in_conflict = show_conflicts(&repo, &workspace, cx).await;
             let action = RemoteAction::Pull(remote);
             this.update(cx, |this, cx| match remote_message {
                 Ok(remote_message) => this.show_remote_output(action, remote_message, cx),
                 Err(e) => {
                     log::error!("Error while pulling {:?}", e);
-                    this.show_error_toast(action.name(), e, cx)
+                    if !in_conflict {
+                        this.show_error_toast(action.name(), e, cx)
+                    }
                 }
             })
             .ok();
@@ -3703,7 +3710,7 @@ impl GitPanel {
         let Some(repo) = self.active_repository.clone() else {
             return;
         };
-        if !self.rebase_in_progress(cx) || (action == RebaseAction::Continue && self.has_unstaged_conflicts()) {
+        if !self.rebase_in_progress(cx) {
             return;
         }
         if !self.start_remote_operation(RemoteOperationKind::Rebase, cx) {
@@ -3722,8 +3729,12 @@ impl GitPanel {
             }
 
             let output = repo.update(cx, |repo, _| repo.rebase(action)).await?;
+            // The next commit may conflict too, or the uncommitted changes put back at the end.
+            let workspace = this.read_with(cx, |this, _| this.workspace.clone())?;
+            let in_conflict = show_conflicts(&repo, &workspace, cx).await;
             this.update(cx, |this, cx| match output {
                 Ok(output) => this.show_remote_output(RemoteAction::Rebase(action), output, cx),
+                Err(_) if in_conflict => {}
                 Err(e) => this.show_error_toast(action.name(), e, cx),
             })
             .ok();
@@ -3731,6 +3742,14 @@ impl GitPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn resolve_conflicts(&self, window: &Window, cx: &Context<Self>) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| show_remaining(&repo, &workspace, cx).await).detach_and_log_err(cx);
     }
 
     fn start_remote_operation(&mut self, kind: RemoteOperationKind, cx: &mut Context<Self>) -> bool {
@@ -3741,6 +3760,10 @@ impl GitPanel {
         self.pending_remote_operation = Some(kind);
         cx.notify();
         true
+    }
+
+    pub(crate) const fn has_pending_remote_operation(&self) -> bool {
+        self.pending_remote_operation.is_some()
     }
 
     fn clear_remote_operation(&mut self, cx: &mut Context<Self>) {
@@ -4901,20 +4924,23 @@ impl GitPanel {
                                     cx.listener(|this, _, window, cx| this.rebase(RebaseAction::Abort, window, cx)),
                                 ),
                         )
-                        .child(
+                        .child(if unresolved {
+                            Button::new("rebase-resolve", "Resolve…")
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .disabled(busy)
+                                .tooltip(Tooltip::text("Resolve the conflicts"))
+                                .on_click(cx.listener(|this, _, window, cx| this.resolve_conflicts(window, cx)))
+                        } else {
                             Button::new("rebase-continue", "Continue")
                                 .style(ButtonStyle::Filled)
                                 .label_size(LabelSize::Small)
-                                .disabled(busy || unresolved)
-                                .tooltip(Tooltip::text(if unresolved {
-                                    "Stage the resolved conflicts first"
-                                } else {
-                                    "git rebase --continue"
-                                }))
+                                .disabled(busy)
+                                .tooltip(Tooltip::text("git rebase --continue"))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.rebase(RebaseAction::Continue, window, cx)),
-                                ),
-                        ),
+                                )
+                        }),
                 )
                 .into_any_element(),
         )

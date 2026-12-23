@@ -92,21 +92,46 @@ repository's `$PATH`; if none is found, the repository is not opened.
     alone.
   - Git owns the stash, so a rebase that stops on conflicts keeps the
     uncommitted changes until `rebase --continue` / `--abort` reapplies them.
-    The stop is reported as an error with git's own hint.
+    The stop opens the Conflicts window (see Resolving conflicts).
   - While a rebase is stopped on conflicts (git's `rebase-merge` /
     `rebase-apply` state directory exists; `REBASE_HEAD` can go stale) the remote
     button row shows "Rebase in progress" with Abort and Continue
-    (`git::RebaseAbort` / `git::RebaseContinue`) instead. Continue is disabled
-    until every conflict is staged; both save dirty buffers first.
+    (`git::RebaseAbort` / `git::RebaseContinue`) instead; while files are in
+    conflict, Resolve… (`git::ResolveConflicts`) takes Continue's place. Abort
+    and Continue save dirty buffers first.
   - Actions that don't apply mid-rebase are disabled rather than left to
     fail or confuse: commit / amend, uncommit, fetch / pull / push and the
     stash entries. Staging, restoring and resolving stay available. Branch
     switching is not gated.
   - When the reapplied changes conflict with what was pulled, the pull still
-    succeeds: the toast says the changes are still in the stash, to be dropped
-    after resolving.
+    succeeds: the Conflicts window opens, and the toast says the changes are
+    still in the stash, to be dropped after resolving.
   - Trade-off: staged changes come back unstaged, and local merge commits are
     linearised.
+
+### Resolving conflicts
+
+- When a pull, a rebase (each time it stops), or a cherry-pick, revert, merge
+  or rebase from a commit or branch menu leaves files in conflict, IntelliJ's
+  Conflicts window opens instead of an error toast (`conflicts_modal`). It
+  lists the unmerged files (`git ls-files -u`) with Accept Yours, Accept
+  Theirs and Merge… (double-click); cmd and shift select several. A file one
+  side deleted says so and can only be accepted. Once all are resolved,
+  Continue Rebase (or enter) goes on; it is never automatic.
+- "Yours" is always the user's own work: in a rebase, and for changes coming
+  out of the stash, that is git's "theirs" (index stage 3), as in IntelliJ.
+- Merge… opens the merge editor as a tab (`merge_view`): yours, result and
+  theirs side by side. The result starts as the base and is a scratch buffer:
+  the file is only written, and staged, by Apply. Each change waits to be
+  accepted (») or ignored (×) from either side; accepting both sides of a
+  conflict appends the second. Non-conflicting changes are applied from the
+  toolbar, not on their own; "Resolve Simple Conflicts" merges conflicts whose
+  sides changed different words. Undo and redo also bring back what was
+  settled. The panes scroll together, matched change by change.
+- `merge_model` is the three-way merge: changes of the two sides that overlap
+  or touch are one conflict, as in git.
+- Not done: IntelliJ's compare and whitespace options, and binary files (they
+  can be accepted, not merged).
 
 - The Commit tool window has IntelliJ's two tabs, "Commit" and "Shelf", in
   its header in place of the title (`Panel::render_title`). There is no
@@ -444,8 +469,10 @@ them.
   branches also get Rename… (`branch -m`, prefilled), in this menu and in the
   commit menu's submenu.
 - A toolbar row sits above the log (the commit sidebar only describes the
-  selected commit, so controls that change what the log shows live here): the
-  "Text or hash" search field, the branch filter, and Refresh at the right end.
+  selected commit, so controls that change what the log shows live here):
+  Update (`git::Pull`, the pull with rebase of the checked-out branch; spins
+  while a remote operation runs, disabled mid-rebase; not in a file history),
+  the "Text or hash" search field, the branch filter, and Refresh at the right end.
   It uses the pane toolbar metrics (`ui-layout.md`).
 - The log has no header row. Columns are the graph, the subject, the author
   and the date; the commit hash column starts hidden (it is in the details).

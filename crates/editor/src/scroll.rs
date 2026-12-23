@@ -619,6 +619,17 @@ impl Editor {
         self.set_scroll_position_internal(position, true, false, window, cx)
     }
 
+    /// Scrolls along with another editor. Not reported as a local scroll, so that two editors
+    /// following each other don't go back and forth.
+    pub fn follow_scroll_position(
+        &mut self,
+        scroll_position: gpui::Point<ScrollOffset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_scroll_position_internal(scroll_position, false, false, window, cx);
+    }
+
     /// Scrolls so that `row` is at the top of the editor view.
     pub fn set_scroll_top_row(&mut self, row: DisplayRow, window: &mut Window, cx: &mut Context<Editor>) {
         let snapshot = self.snapshot(window, cx).display_snapshot;

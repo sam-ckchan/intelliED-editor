@@ -100,11 +100,14 @@ pub mod commit_details_panel;
 pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_view;
+pub(crate) mod conflicts_modal;
 mod diff_multibuffer;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_view_options;
 pub mod git_picker;
+pub(crate) mod merge_model;
+pub(crate) mod merge_view;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -237,6 +240,12 @@ pub fn init(cx: &mut App) {
                 return;
             };
             panel.update(cx, |panel, cx| panel.rebase(RebaseAction::Continue, window, cx));
+        });
+        workspace.register_action(|workspace, _: &git::ResolveConflicts, window, cx| {
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| panel.resolve_conflicts(window, cx));
         });
         workspace.register_action(|workspace, _: &git::RebaseAbort, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {

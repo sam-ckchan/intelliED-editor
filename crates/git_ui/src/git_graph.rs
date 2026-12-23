@@ -2704,6 +2704,36 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
+    /// IntelliJ's Update: a pull that rebases the checked-out branch.
+    fn render_update_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let panel = self.workspace.upgrade().and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx));
+        let updating = panel.is_some_and(|panel| panel.read(cx).has_pending_remote_operation());
+        if updating {
+            return h_flex()
+                .id("git-graph-updating")
+                .size(IconSize::Medium.square(window, cx))
+                .justify_center()
+                .child(Icon::new(IconName::ArrowCircle).color(Color::Muted).with_rotate_animation(2))
+                .into_any_element();
+        }
+        let (branch, rebasing) = self.get_repository(cx).map_or((None, false), |repo| {
+            let repo = repo.read(cx);
+            (repo.branch.as_ref().map(|branch| branch.name().to_string()), repo.merge.rebase_in_progress)
+        });
+        let tooltip = match &branch {
+            Some(_) if rebasing => "Finish the rebase first".to_string(),
+            Some(branch) => format!("Update {branch} (Pull with Rebase)"),
+            None => "No branch is checked out".to_string(),
+        };
+        IconButton::new("git-graph-update", IconName::ArrowDownLeft)
+            .shape(ui::IconButtonShape::Square)
+            .icon_color(Color::Accent)
+            .disabled(branch.is_none() || rebasing)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(|_, window, cx| window.dispatch_action(git::Pull.boxed_clone(), cx))
+            .into_any_element()
+    }
+
     fn render_search_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let color = cx.theme().colors();
         let query_focus_handle = self.search_state.editor.focus_handle(cx).tab_index(1).tab_stop(true);
@@ -2836,6 +2866,7 @@ impl GitGraph {
         let row = h_flex()
             .h_8()
             .gap_1()
+            .when(is_repository_graph(&self.log_source), |this| this.child(self.render_update_button(window, cx)))
             .child(self.render_search_bar(cx))
             .when(is_repository_graph(&self.log_source), |this| this.child(self.render_branch_filter(cx)))
             .child(div().flex_1())

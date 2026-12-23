@@ -260,6 +260,19 @@ fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     Ok(text)
 }
 
+/// Index stages 1 to 3 of a file as text.
+fn conflict_versions(stages: Vec<Option<Vec<u8>>>) -> Result<[String; 3]> {
+    let Ok([base, Some(ours), Some(theirs)]) = <[_; 3]>::try_from(stages) else {
+        anyhow::bail!("the file is not in conflict, or one side deleted it");
+    };
+    let text = |bytes| -> Result<String> {
+        let mut text = decode_git_text(bytes)?;
+        text::LineEnding::normalize(&mut text);
+        Ok(text)
+    };
+    Ok([text(base.unwrap_or_default())?, text(ours)?, text(theirs)?])
+}
+
 #[derive(Debug)]
 pub struct CommitDiff {
     pub files: Vec<CommitFile>,
@@ -4942,6 +4955,16 @@ impl Repository {
         cx.spawn(|_: &mut AsyncApp| async move { rx.await? })
     }
 
+    /// The versions of a file in conflict: base, ours and theirs, with `\n` line endings. The base
+    /// is empty when both sides added the file.
+    pub fn load_conflict_versions(&mut self, path: &RepoPath) -> oneshot::Receiver<Result<[String; 3]>> {
+        let revisions = [1, 2, 3].map(|stage| format!(":{stage}:{}", path.as_unix_str())).to_vec();
+        self.send_job(
+            None,
+            move |state, _| async move { conflict_versions(state.backend.load_revisions(revisions).await?) },
+        )
+    }
+
     pub fn load_commit_template_text(&mut self) -> oneshot::Receiver<Result<Option<GitCommitTemplate>>> {
         self.send_job(None, move |git_repo, _cx| async move {
             {
@@ -5531,6 +5554,23 @@ fn innermost_containing<Id, P: AsRef<Path>>(path: &Path, candidates: impl Iterat
         .filter(|(_, candidate)| path.starts_with(candidate.as_ref()))
         .max_by_key(|(_, candidate)| candidate.as_ref().as_os_str().len())
         .map(|(id, _)| id)
+}
+
+#[cfg(test)]
+mod conflict_versions_tests {
+    use super::conflict_versions;
+
+    #[test]
+    fn test_conflict_versions() {
+        let bytes = |text: &str| Some(text.as_bytes().to_vec());
+        let versions = conflict_versions(vec![bytes("a\r\n"), bytes("b\n"), bytes("c")]).unwrap();
+        assert_eq!(versions, ["a\n", "b\n", "c"]);
+        // Both sides added the file.
+        assert_eq!(conflict_versions(vec![None, bytes("b"), bytes("c")]).unwrap(), ["", "b", "c"]);
+        // One side deleted it, or it is binary.
+        conflict_versions(vec![bytes("a"), None, bytes("c")]).unwrap_err();
+        conflict_versions(vec![None, bytes("\0\0\u{1}"), bytes("c")]).unwrap_err();
+    }
 }
 
 #[cfg(test)]

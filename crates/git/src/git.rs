@@ -107,6 +107,8 @@ actions!(
         Pull,
         /// Continues a rebase that stopped on conflicts.
         RebaseContinue,
+        /// Opens the Conflicts window for the files in conflict.
+        ResolveConflicts,
         /// Aborts a rebase that stopped on conflicts, restoring the state before it.
         RebaseAbort,
         /// Fetches changes from the remote repository.
