@@ -36,6 +36,7 @@ use gpui::img;
 use ui::ContextMenu;
 use ui::Tooltip;
 use ui::prelude::*;
+use util::ResultExt as _;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 use workspace::dock::Panel;
@@ -93,8 +94,10 @@ fn source_in(mut source: DataSource, database: &str) -> DataSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Child {
     name: SharedString,
-    /// A column's type.
+    /// A column's type and default, or a table's size.
     detail: SharedString,
+    /// What a table's size is made of.
+    tooltip: SharedString,
     is_view: bool,
 }
 
@@ -106,12 +109,40 @@ enum Children {
 
 /// One visible row.
 enum Row {
-    Source { source: DataSource, expanded: bool },
-    Database { key: NodeKey, name: SharedString, expanded: bool },
-    Schema { depth: usize, key: NodeKey, name: SharedString, expanded: bool },
-    Table { depth: usize, key: NodeKey, name: SharedString, is_view: bool, expanded: bool },
-    Column { depth: usize, name: SharedString, detail: SharedString },
-    Status { depth: usize, text: SharedString, error: bool },
+    Source {
+        source: DataSource,
+        expanded: bool,
+    },
+    Database {
+        key: NodeKey,
+        name: SharedString,
+        expanded: bool,
+    },
+    Schema {
+        depth: usize,
+        key: NodeKey,
+        name: SharedString,
+        expanded: bool,
+    },
+    Table {
+        depth: usize,
+        key: NodeKey,
+        name: SharedString,
+        detail: SharedString,
+        tooltip: SharedString,
+        is_view: bool,
+        expanded: bool,
+    },
+    Column {
+        depth: usize,
+        name: SharedString,
+        detail: SharedString,
+    },
+    Status {
+        depth: usize,
+        text: SharedString,
+        error: bool,
+    },
 }
 
 pub struct DatabasePanel {
@@ -127,7 +158,7 @@ pub struct DatabasePanel {
 }
 
 /// Turns the rows of a listing query into children: the first column is the name; for tables the
-/// second says `view`; for columns it is the type.
+/// second says `view`; for columns it is the type and the third the default.
 fn children_from_result(key: &NodeKey, result: &QueryResult) -> Vec<Child> {
     result
         .rows
@@ -135,15 +166,53 @@ fn children_from_result(key: &NodeKey, result: &QueryResult) -> Vec<Child> {
         .filter_map(|row| {
             let name: SharedString = row.first()?.clone()?.into();
             let second = row.get(1).cloned().flatten().unwrap_or_default();
-            Some(match key {
-                NodeKey::Source(_) | NodeKey::Database(..) => {
-                    Child { name, detail: SharedString::default(), is_view: false }
-                }
-                NodeKey::Schema(..) => Child { name, detail: SharedString::default(), is_view: second == "view" },
-                NodeKey::Table(..) => Child { name, detail: second.into(), is_view: false },
-            })
+            let (detail, is_view) = match key {
+                NodeKey::Source(_) | NodeKey::Database(..) => (String::new(), false),
+                NodeKey::Schema(..) => (String::new(), second == "view"),
+                NodeKey::Table(..) => match row.get(2).cloned().flatten() {
+                    Some(default) => (format!("{second} = {default}"), false),
+                    None => (second, false),
+                },
+            };
+            Some(Child { name, detail: detail.into(), tooltip: SharedString::default(), is_view })
         })
         .collect()
+}
+
+/// Puts the sizes from [`driver::table_sizes_sql`] on their tables.
+fn set_table_sizes(tables: &mut [Child], sizes: &QueryResult) {
+    let sizes: HashMap<&str, (u64, Option<u64>)> = sizes
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let bytes = |ix: usize| row.get(ix)?.as_ref()?.parse::<u64>().ok();
+            Some((row.first()?.as_deref()?, (bytes(1)?, bytes(2))))
+        })
+        .collect();
+    for table in tables.iter_mut().filter(|table| !table.is_view) {
+        let Some((total, indexes)) = sizes.get(table.name.as_ref()) else {
+            continue;
+        };
+        table.detail = format_size(*total).into();
+        if let Some(indexes) = indexes {
+            let data = format_size(total.saturating_sub(*indexes));
+            table.tooltip = format!("Data {data}, indexes {}", format_size(*indexes)).into();
+        }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        // What would round up to 1024 already belongs to the next unit.
+        if size < 1023.95 {
+            break;
+        }
+        size /= 1024.;
+        unit = next;
+    }
+    if unit == "B" || size >= 100. { format!("{size:.0} {unit}") } else { format!("{size:.1} {unit}") }
 }
 
 impl DatabasePanel {
@@ -220,7 +289,15 @@ impl DatabasePanel {
                     rows.push(match child_key {
                         NodeKey::Database(..) => Row::Database { key, name, expanded },
                         NodeKey::Schema(..) => Row::Schema { depth, key, name, expanded },
-                        _ => Row::Table { depth, key, name, is_view: child.is_view, expanded },
+                        _ => Row::Table {
+                            depth,
+                            key,
+                            name,
+                            detail: child.detail.clone(),
+                            tooltip: child.tooltip.clone(),
+                            is_view: child.is_view,
+                            expanded,
+                        },
                     });
                     if expanded {
                         self.push_children(&child_key, kind, depth + 1, rows);
@@ -252,20 +329,38 @@ impl DatabasePanel {
             NodeKey::Schema(_, _, schema) => driver::tables_sql(source.kind, schema),
             NodeKey::Table(_, _, schema, table) => driver::columns_sql(source.kind, schema, table),
         };
+        let sizes_sql = match &key {
+            NodeKey::Schema(_, _, schema) => Some(driver::table_sizes_sql(source.kind, schema)),
+            _ => None,
+        };
         let source = source_in(source, key.database());
         self.children.insert(key.clone(), Children::Loading);
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let password = source::read_password(source.id.clone()).await;
-            let result = driver::run(source.kind, source.params(password), sql).await;
+            let params = source.params(password);
+            let result = driver::run(source.kind, params.clone(), sql).await;
+            // The tables show without waiting for their sizes.
+            let sizes_sql = sizes_sql.filter(|_| result.as_ref().is_ok_and(|result| !result.rows.is_empty()));
             this.update(cx, |this, cx| {
                 let children = match result {
                     Ok(result) => Children::Ready(children_from_result(&task_key, &result)),
                     Err(error) => Children::Error(format!("{error:#}").into()),
                 };
                 this.children.insert(task_key.clone(), children);
-                this.loads.remove(&task_key);
                 cx.notify();
+            })
+            .ok();
+            let sizes = match sizes_sql {
+                Some(sql) => driver::run(source.kind, params, sql).await.log_err(),
+                None => None,
+            };
+            this.update(cx, |this, cx| {
+                if let (Some(sizes), Some(Children::Ready(tables))) = (sizes, this.children.get_mut(&task_key)) {
+                    set_table_sizes(tables, &sizes);
+                    cx.notify();
+                }
+                this.loads.remove(&task_key);
             })
             .ok();
         });
@@ -453,9 +548,12 @@ impl DatabasePanel {
             ),
             Row::Database { name, .. } => (Some(tree_icon("database")), name.clone(), None, Color::Default),
             Row::Schema { name, .. } => (Some(tree_icon("schema")), name.clone(), None, Color::Default),
-            Row::Table { name, is_view, .. } => {
-                (Some(tree_icon(if *is_view { "view" } else { "table" })), name.clone(), None, Color::Default)
-            }
+            Row::Table { name, detail, is_view, .. } => (
+                Some(tree_icon(if *is_view { "view" } else { "table" })),
+                name.clone(),
+                Some(detail.clone()),
+                Color::Default,
+            ),
             Row::Column { name, detail, .. } => {
                 (Some(tree_icon("column")), name.clone(), Some(detail.clone()), Color::Default)
             }
@@ -496,6 +594,15 @@ impl DatabasePanel {
                     .overflow_hidden()
                     .child(Label::new(detail).color(Color::Muted).size(LabelSize::Small).single_line().truncate())
             }));
+        let tooltip = match row {
+            Row::Table { tooltip, .. } => tooltip.clone(),
+            // A long default is cut off in the row.
+            Row::Column { detail, .. } => detail.clone(),
+            _ => SharedString::default(),
+        };
+        if !tooltip.is_empty() {
+            element = element.tooltip(Tooltip::text(tooltip));
+        }
         if let Some(key) = key {
             let click_key = key.clone();
             let is_table = matches!(row, Row::Table { .. });
@@ -682,9 +789,54 @@ mod tests {
         assert!(tables[1].is_view);
         let table = NodeKey::Table("s".into(), "app".into(), "public".into(), "users".into());
         assert_eq!(children_from_result(&table, &result(&[["id", "integer"]]))[0].detail.as_ref(), "integer");
+        let with_defaults = QueryResult {
+            rows: vec![
+                vec![Some("status".into()), Some("varchar".into()), Some("'new'".into())],
+                vec![Some("note".into()), Some("text".into()), None],
+            ],
+            ..Default::default()
+        };
+        let columns = children_from_result(&table, &with_defaults);
+        assert_eq!(columns[0].detail.as_ref(), "varchar = 'new'");
+        assert_eq!(columns[1].detail.as_ref(), "text");
         // A NULL name is skipped.
         let with_null = QueryResult { rows: vec![vec![None, None]], ..result(&[]) };
         assert!(children_from_result(&source, &with_null).is_empty());
+    }
+
+    #[test]
+    fn test_set_table_sizes() {
+        let schema = NodeKey::Schema("s".into(), "app".into(), "public".into());
+        let mut tables =
+            children_from_result(&schema, &result(&[["users", "table"], ["active", "view"], ["new", "table"]]));
+        let row = |name: &str, total: &str, indexes: Option<&str>| {
+            vec![Some(name.to_string()), Some(total.to_string()), indexes.map(String::from)]
+        };
+        let sizes = QueryResult {
+            rows: vec![row("users", "3145728", Some("1048576")), row("active", "5", None)],
+            ..Default::default()
+        };
+        set_table_sizes(&mut tables, &sizes);
+        assert_eq!(tables[0].detail.as_ref(), "3.0 MB");
+        assert_eq!(tables[0].tooltip.as_ref(), "Data 2.0 MB, indexes 1.0 MB");
+        // Views and tables without a known size show none.
+        assert_eq!(tables[1].detail.as_ref(), "");
+        assert_eq!(tables[2].detail.as_ref(), "");
+        // ClickHouse gives only the total.
+        let clickhouse = QueryResult { rows: vec![vec![Some("new".into()), Some("10".into())]], ..Default::default() };
+        set_table_sizes(&mut tables, &clickhouse);
+        assert_eq!((tables[2].detail.as_ref(), tables[2].tooltip.as_ref()), ("10 B", ""));
+    }
+
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(16 * 1024), "16.0 KB");
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_size(300 * 1024 * 1024), "300 MB");
+        assert_eq!(format_size(5 << 40), "5.0 TB");
+        assert_eq!(format_size(5000 << 40), "5000 TB");
     }
 
     #[test]

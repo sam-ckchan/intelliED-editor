@@ -499,16 +499,44 @@ pub fn tables_sql(kind: DbKind, schema: &str) -> String {
     }
 }
 
-/// The SQL that lists a table's columns: name and type, in table order.
+/// The SQL that gives a schema's table sizes in bytes: name, total and, when known, the part taken by
+/// indexes. Apart from [`tables_sql`], as PostgreSQL waits for a table that is locked (e.g. by `ALTER TABLE`).
+pub fn table_sizes_sql(kind: DbKind, schema: &str) -> String {
+    let schema = quote_literal(kind, schema);
+    match kind {
+        DbKind::Postgres => format!(
+            "SELECT c.relname, pg_total_relation_size(c.oid), pg_indexes_size(c.oid) FROM pg_class c JOIN \
+             pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {schema} AND c.relkind = 'r' ORDER BY 1"
+        ),
+        DbKind::MySql => format!(
+            "SELECT table_name, data_length + index_length, index_length FROM information_schema.tables WHERE \
+             table_schema = {schema} AND table_type = 'BASE TABLE' ORDER BY 1"
+        ),
+        DbKind::ClickHouse => format!(
+            "SELECT name, total_bytes FROM system.tables WHERE database = {schema} AND total_bytes IS NOT NULL \
+             ORDER BY name"
+        ),
+    }
+}
+
+/// The SQL that lists a table's columns: name, type and default (NULL without one), in table order.
 pub fn columns_sql(kind: DbKind, schema: &str, table: &str) -> String {
     let (schema, table) = (quote_literal(kind, schema), quote_literal(kind, table));
     match kind {
-        DbKind::Postgres | DbKind::MySql => format!(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = {schema} AND \
-             table_name = {table} ORDER BY ordinal_position"
+        DbKind::Postgres => format!(
+            "SELECT column_name, data_type, column_default FROM information_schema.columns WHERE table_schema = \
+             {schema} AND table_name = {table} ORDER BY ordinal_position"
+        ),
+        // MySQL gives a literal default without its quotes, which would hide an empty string.
+        DbKind::MySql => format!(
+            "SELECT column_name, data_type, IF(column_default IS NULL OR numeric_precision IS NOT NULL OR extra LIKE \
+             '%DEFAULT_GENERATED%' OR column_default LIKE 'CURRENT_TIMESTAMP%', column_default, \
+             QUOTE(column_default)) FROM information_schema.columns WHERE table_schema = {schema} AND table_name = \
+             {table} ORDER BY ordinal_position"
         ),
         DbKind::ClickHouse => format!(
-            "SELECT name, type FROM system.columns WHERE database = {schema} AND table = {table} ORDER BY position"
+            "SELECT name, type, nullIf(default_expression, '') FROM system.columns WHERE database = {schema} AND \
+             table = {table} ORDER BY position"
         ),
     }
 }
@@ -789,6 +817,10 @@ mod tests {
         assert!(tables_sql(DbKind::Postgres, "o'brien").contains("table_schema = 'o''brien'"));
         assert!(tables_sql(DbKind::MySql, "a\\b").contains("table_schema = 'a\\\\b'"));
         assert!(columns_sql(DbKind::ClickHouse, "db", "t").contains("database = 'db' AND table = 't'"));
+        assert!(table_sizes_sql(DbKind::Postgres, "o'brien").contains("nspname = 'o''brien'"));
+        assert!(table_sizes_sql(DbKind::MySql, "app").contains("table_schema = 'app'"));
+        assert!(table_sizes_sql(DbKind::ClickHouse, "db").contains("database = 'db'"));
+        assert!(columns_sql(DbKind::Postgres, "public", "t").contains("column_default"));
         assert_eq!(
             preview_sql(DbKind::Postgres, "public", "we\"ird"),
             "SELECT * FROM \"public\".\"we\"\"ird\" LIMIT 500"

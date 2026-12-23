@@ -45,7 +45,11 @@ missing client is an error naming the `brew install` that provides it.
   or every expanded source), New Query Console.
 - The tree: data source → (PostgreSQL) the server's databases → schemas, or
   (MySQL, ClickHouse) databases; system ones hidden → tables and views →
-  columns with their types. As in IntelliJ, PostgreSQL lists every database
+  columns with their types and defaults (`varchar = 'new'`). Tables show their
+  size (with indexes; the tooltip splits it, except on ClickHouse), read by a
+  second query after the tables are listed: PostgreSQL waits for a locked table
+  there, which must not hold up the tree. A failure only leaves the sizes out.
+  As in IntelliJ, PostgreSQL lists every database
   the user may connect to (not templates, nor Cloud SQL's `cloudsqladmin` /
   RDS's `rdsadmin`), not just the source's own: a PostgreSQL connection is per
   database, so everything under a database node, its tables' data and its
