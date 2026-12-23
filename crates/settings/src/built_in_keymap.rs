@@ -952,6 +952,13 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
         true,
         [KeyBindingSpec::new("cmd-enter", "menu::Confirm")],
     );
+    // Its patterns are one per line: enter is a newline there, cmd-enter confirms.
+    add_bindings(
+        &mut keymap,
+        Some("TodoPresetsModal > Editor && mode == auto_height"),
+        true,
+        [KeyBindingSpec::new("enter", "editor::Newline"), KeyBindingSpec::new("cmd-enter", "menu::Confirm")],
+    );
     add_bindings(
         &mut keymap,
         Some("GitGraphSearchBar > Editor"),
@@ -1086,6 +1093,16 @@ mod tests {
         }
         assert_eq!(bound("Editor && mode == full", "alt-enter"), Some("editor::ToggleCodeActions"));
         assert_eq!(bound("Workspace && workspace_mode == git_history", "cmd-9"), Some("mode::Editor"));
+    }
+
+    #[test]
+    fn test_enter_in_todo_patterns_is_a_newline() {
+        let bound: Vec<_> = keymap()
+            .iter()
+            .filter(|binding| binding.context == Some("TodoPresetsModal > Editor && mode == auto_height"))
+            .map(|binding| (binding.keystrokes, binding.action))
+            .collect();
+        assert_eq!(bound, [("enter", Some("editor::Newline")), ("cmd-enter", Some("menu::Confirm"))]);
     }
 
     #[test]

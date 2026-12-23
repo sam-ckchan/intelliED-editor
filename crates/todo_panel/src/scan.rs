@@ -1,19 +1,20 @@
-//! Finds TODO comments: the lines of the project's files that match the pattern.
+//! Finds TODO comments: the lines of the project's files that match the filter.
 
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Result;
 use futures::future::join_all;
+use globset::GlobBuilder;
+use globset::GlobSet;
 use gpui::BackgroundExecutor;
 use project::ProjectPath;
 use regex::Regex;
 use regex::RegexBuilder;
-use util::paths::PathMatcher;
 use util::rel_path::RelPath;
 
-pub(crate) const DEFAULT_PATTERN: &str = r"\b(todo|fixme)\b.*";
+/// Any TODO, when no filter is chosen.
+const ANY_TODO: &str = r"\b(todo|fixme)\b.*";
 
 /// Larger files are generated or data.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -41,21 +42,46 @@ pub(crate) struct ScannedFile {
     pub(crate) items: Vec<TodoItem>,
 }
 
-/// The pattern's regex, ignoring case; an empty pattern is the default one.
-pub(crate) fn pattern_regex(pattern: &str) -> Result<Regex, regex::Error> {
-    let pattern = if pattern.trim().is_empty() { DEFAULT_PATTERN } else { pattern };
-    RegexBuilder::new(pattern).case_insensitive(true).build()
+/// Matches what any of `patterns` does, ignoring case; without patterns, any TODO.
+pub(crate) fn filter_regex(patterns: &[String]) -> Result<Regex, regex::Error> {
+    let build = |pattern: &str| RegexBuilder::new(pattern).case_insensitive(true).build();
+    // One by one first, so that an error is about the pattern as it was typed.
+    for pattern in patterns {
+        build(pattern)?;
+    }
+    let any = patterns.iter().map(|pattern| format!("(?:{pattern})")).collect::<Vec<_>>().join("|");
+    build(if patterns.is_empty() { ANY_TODO } else { &any })
 }
 
-/// The folders, files or globs of the comma-separated `filter`.
-pub(crate) fn path_filter(filter: &str) -> Result<PathMatcher> {
-    let globs = filter.split(',').map(|glob| glob.trim().trim_end_matches('/')).filter(|glob| !glob.is_empty());
-    Ok(PathMatcher::new(globs)?)
+/// The files to look into, given by lines like those of a `.gitignore`: a folder stands for all in it, a
+/// leading `/` is a project's root, and `!` excludes. Without includes, every file but the excluded ones.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PathScope {
+    included: GlobSet,
+    excluded: GlobSet,
 }
 
-/// Whether `path` or a folder it is in passes the filter; everything passes an empty one.
-pub(crate) fn passes_filter(filter: &PathMatcher, path: &RelPath) -> bool {
-    filter.sources().next().is_none() || path.ancestors().any(|path| !path.is_empty() && filter.is_match(path))
+impl PathScope {
+    pub(crate) fn new(patterns: &[String]) -> Result<Self, globset::Error> {
+        let (mut included, mut excluded) = (GlobSet::builder(), GlobSet::builder());
+        for pattern in patterns {
+            let (globs, pattern) = match pattern.strip_prefix('!') {
+                Some(pattern) => (&mut excluded, pattern.trim_start()),
+                None => (&mut included, pattern.as_str()),
+            };
+            let pattern = pattern.trim_end_matches('/');
+            let glob = pattern.strip_prefix('/').map_or_else(|| format!("**/{pattern}"), String::from);
+            globs.add(GlobBuilder::new(&glob).literal_separator(true).backslash_escape(true).build()?);
+        }
+        Ok(Self { included: included.build()?, excluded: excluded.build()? })
+    }
+
+    pub(crate) fn contains(&self, path: &RelPath) -> bool {
+        let is_in = |globs: &GlobSet| {
+            !globs.is_empty() && path.ancestors().any(|path| !path.is_empty() && globs.is_match(path.display()))
+        };
+        (self.included.is_empty() || is_in(&self.included)) && !is_in(&self.excluded)
+    }
 }
 
 pub(crate) fn find_todos(text: &str, regex: &Regex) -> Vec<TodoItem> {
@@ -86,20 +112,29 @@ fn read_text(path: &Path) -> Option<String> {
     (!bytes.contains(&0)).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Scans `files` on several threads. Every file comes back, also without items.
+/// The file with its items, if it is in `scope` and has any.
+fn scan_file(path: ProjectPath, abs_path: PathBuf, regex: &Regex, scope: &PathScope) -> Option<ScannedFile> {
+    if !scope.contains(&path.path) {
+        return None;
+    }
+    let items = find_todos(&read_text(&abs_path)?, regex);
+    (!items.is_empty()).then_some(ScannedFile { path, abs_path, items })
+}
+
+/// The files with items among those of `files` that are in `scope`, read on several threads.
 pub(crate) async fn scan_files(
     files: Vec<(ProjectPath, PathBuf)>,
     regex: Regex,
+    scope: PathScope,
     executor: BackgroundExecutor,
 ) -> Vec<ScannedFile> {
     let chunk_size = files.len().div_ceil(SCAN_TASKS).max(1);
     let scans = files.chunks(chunk_size).map(|chunk| {
-        let (chunk, regex) = (chunk.to_vec(), regex.clone());
+        let (chunk, regex, scope) = (chunk.to_vec(), regex.clone(), scope.clone());
         executor.spawn(async move {
             let mut scanned = Vec::with_capacity(chunk.len());
             for (path, abs_path) in chunk {
-                let items = read_text(&abs_path).map(|text| find_todos(&text, &regex)).unwrap_or_default();
-                scanned.push(ScannedFile { path, abs_path, items });
+                scanned.extend(scan_file(path, abs_path, &regex, &scope));
                 // Where a dropped scan stops.
                 async_macos::yield_now().await;
             }
@@ -114,7 +149,7 @@ mod tests {
     use super::*;
 
     fn default_todos(text: &str) -> Vec<TodoItem> {
-        find_todos(text, &pattern_regex("").unwrap())
+        find_todos(text, &filter_regex(&[]).unwrap())
     }
 
     #[test]
@@ -143,29 +178,68 @@ mod tests {
 
     #[test]
     fn test_find_todos_matching_trailing_spaces() {
-        let todo = &find_todos("abc  ", &pattern_regex(r"\s+$").unwrap())[0];
+        let todo = &find_todos("abc  ", &filter_regex(&[r"\s+$".into()]).unwrap())[0];
         assert_eq!((todo.text.as_str(), todo.matched.clone()), ("abc", 3..3));
     }
 
     #[test]
-    fn test_pattern_regex() {
-        assert!(pattern_regex(r"\bhack\b").unwrap().is_match("// HACK"));
-        assert!(pattern_regex("  ").unwrap().is_match("todo"));
-        pattern_regex("(").unwrap_err();
+    fn test_filter_regex() {
+        let regex = |patterns: &[&str]| filter_regex(&patterns.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert!(regex(&[r"\bhack\b", "xxx"]).unwrap().is_match("// HACK"));
+        assert!(regex(&["hack", "a|xxx"]).unwrap().is_match("XXX"));
+        assert!(!regex(&["hack"]).unwrap().is_match("todo"));
+        for text in ["todo", "FIXME: later", "// TODO sam"] {
+            assert!(regex(&[]).unwrap().is_match(text));
+        }
+        regex(&["hack", "("]).unwrap_err();
+        regex(&["(", ")"]).unwrap_err();
     }
 
     #[test]
-    fn test_path_filter() {
-        let passes = |filter: &str, path: &str| {
-            passes_filter(&path_filter(filter).unwrap(), RelPath::new(Path::new(path)).unwrap().as_ref())
+    fn test_path_scope() {
+        let contains = |patterns: &[&str], path: &str| {
+            let patterns: Vec<_> = patterns.iter().map(ToString::to_string).collect();
+            PathScope::new(&patterns).unwrap().contains(RelPath::new(Path::new(path)).unwrap().as_ref())
         };
-        assert!(passes("", "a.txt"));
-        assert!(passes("src/main", "src/main/java/A.java"));
-        assert!(passes("src/main/", "src/main/java/A.java"));
-        assert!(passes("java", "src/main/java/A.java"));
-        assert!(!passes("src/test", "src/main/java/A.java"));
-        assert!(passes("docs, *.java", "src/main/java/A.java"));
-        assert!(!passes("docs, *.kt", "src/main/java/A.java"));
+        let java = "src/main/java/A.java";
+        assert!(contains(&[], java));
+        assert!(contains(&["src/main/"], java));
+        assert!(contains(&["java"], java));
+        assert!(contains(&["docs", "*.java"], java));
+        assert!(!contains(&["docs", "*.kt"], java));
+        assert!(contains(&["/src"], java));
+        assert!(!contains(&["/java"], java));
+        assert!(contains(&["/src/**/java"], java));
+        assert!(!contains(&["/*.java"], java));
+        assert!(!contains(&["!java/"], java));
+        assert!(contains(&["!/java/"], java));
+        assert!(!contains(&["src", "!*.java"], java));
+        assert!(contains(&["src", "!*.java"], "src/main/a.kt"));
+        PathScope::new(&["a[".into()]).unwrap_err();
+    }
+
+    #[test]
+    fn test_scan_file_uses_filter_and_scope() {
+        let dir = std::env::temp_dir().join(format!("todo-scan-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join("a.rs"), "// TODO sam\n// TODO x").unwrap();
+        std::fs::write(dir.join(".claude/b.md"), "TODO sam").unwrap();
+        let count = |name: &str, filter: &[&str], scope: &[&str]| {
+            let [filter, scope] =
+                [filter, scope].map(|lines| lines.iter().map(ToString::to_string).collect::<Vec<_>>());
+            let path = ProjectPath {
+                worktree_id: project::WorktreeId::from_usize(1),
+                path: RelPath::new(Path::new(name)).unwrap().into_arc(),
+            };
+            let (regex, scope) = (filter_regex(&filter).unwrap(), PathScope::new(&scope).unwrap());
+            scan_file(path, dir.join(name), &regex, &scope).map(|file| file.items.len())
+        };
+        assert_eq!(count("a.rs", &[], &[]), Some(2));
+        assert_eq!(count(".claude/b.md", &[], &[]), Some(1));
+        assert_eq!(count("a.rs", &["todo sam"], &["!/.claude/"]), Some(1));
+        assert_eq!(count(".claude/b.md", &["todo sam"], &["!/.claude/"]), None);
+        assert_eq!(count("a.rs", &["hack"], &[]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

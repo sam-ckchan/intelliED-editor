@@ -144,14 +144,21 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   All), then a Hide button, except in Project (`Panel::has_hide_button`). The
   bottom dock holds panes, which draw their own islands.
 - The TODO tool window (`todo_panel`, the TODO stripe button, no key) lists the project's lines that
-  match a pattern, grouped by file; a click or Enter opens the line, or folds the file. Two filters
-  narrow it: a regular expression (ignoring case, `\b(todo|fixme)\b.*` by default, kept across
-  restarts in `<data dir>/todo-pattern`) and folders, files or globs separated by commas (for the
-  session). An invalid filter shows its error and leaves the last valid list. Unlike IntelliJ, it
+  match a filter, grouped by file; a click or Enter opens the line, or folds the file. Unlike IntelliJ, it
   matches any text, not only comments: no file is parsed for it. Files ignored by git, libraries,
   binaries and files over 1MB are left out. It reads files from disk on background threads, only while it
   is showing: changed files are read again, and changes made while it was hidden cause a full scan
   when it is shown.
+  - Two dropdowns choose a named filter ("Any TODO" for none: `\b(todo|fixme)\b.*`) and a named scope ("Any
+    File in Workspace" for none); both apply together. The "…" button beside each adds, edits and deletes
+    them in a dialog like IntelliJ's Scopes: nothing changes until OK, and an added one becomes the choice.
+  - A filter is one or more regular expressions, ignoring case. IntelliJ's separate pattern list and case
+    checkbox are left out; `(?-i)` in a pattern does the latter.
+  - A scope is lines as in `.gitignore`, not IntelliJ's scope language: a folder stands for all in it, a leading
+    `/` is the root of any project folder, `!` excludes. The order doesn't matter: excludes always win.
+  - Built in and chosen at first: "TODO sam" (`TODO sam`, `TODO @sam`, `TODO: @sam`, `TODO/sam`) and "Project
+    without .claude" (`!/.claude/`). They are ordinary entries: once anything is changed, `<data dir>/todo.json`
+    holds every filter, scope and choice, for all projects and windows, so none of them comes back.
 - Tabs are pills inside the editor island's 40px top row: 28px high, 6px
   corners, 8px padding (`EditorTabs.tabInsets`), 4px apart, every label at full contrast (or its git
   status colour). The selected tab is filled and outlined in blue in the

@@ -1,6 +1,8 @@
-//! The TODO tool window (left dock), as in IntelliJ: the project's lines that match a pattern, by
-//! file, limited to some folders if asked. See `spec/ui-layout.md`.
+//! The TODO tool window (left dock), as in IntelliJ: the project's lines that match the chosen
+//! filter, by file, in the chosen scope. See `spec/ui-layout.md`.
 
+mod presets;
+mod presets_modal;
 mod scan;
 
 use std::collections::BTreeMap;
@@ -10,7 +12,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use editor::Editor;
-use editor::EditorEvent;
 use file_icons::FileIcons;
 use gpui::Action;
 use gpui::App;
@@ -38,21 +39,25 @@ use project::Project;
 use project::ProjectPath;
 use regex::Regex;
 use theme::ActiveTheme as _;
+use ui::ButtonLike;
+use ui::ContextMenu;
+use ui::PopoverMenu;
 use ui::Tooltip;
 use ui::prelude::*;
 use util::ResultExt as _;
-use util::paths::PathMatcher;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 use workspace::dock::Panel;
 use workspace::dock::PanelEvent;
 
-use crate::scan::DEFAULT_PATTERN;
+use crate::presets::PresetKind;
+use crate::presets::Presets;
+use crate::presets::TodoPresets;
+use crate::presets_modal::PresetsModal;
+use crate::scan::PathScope;
 use crate::scan::ScannedFile;
 use crate::scan::TodoItem;
-use crate::scan::passes_filter;
-use crate::scan::path_filter;
-use crate::scan::pattern_regex;
+use crate::scan::filter_regex;
 use crate::scan::scan_files;
 
 actions!(
@@ -63,33 +68,18 @@ actions!(
     ]
 );
 
-const FILTER_DEBOUNCE: Duration = Duration::from_millis(250);
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// More changed files than this at once are a checkout or the first load: scan everything.
 const MAX_CHANGED_FILES: usize = 500;
 
 pub fn init(cx: &mut App) {
+    presets::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<TodoPanel>(window, cx);
         });
     })
     .detach();
-}
-
-/// Holds the pattern while it isn't the default one.
-fn pattern_file() -> PathBuf {
-    paths::data_dir().join("todo-pattern")
-}
-
-fn save_pattern(pattern: &str, file: &std::path::Path) -> std::io::Result<()> {
-    if pattern != DEFAULT_PATTERN && !pattern.trim().is_empty() {
-        return std::fs::write(file, pattern);
-    }
-    match std::fs::remove_file(file) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,12 +124,10 @@ pub struct TodoPanel {
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
-    pattern_editor: Entity<Editor>,
-    folder_editor: Entity<Editor>,
     regex: Regex,
-    folders: PathMatcher,
-    /// What is wrong with the pattern or the folders; the last valid ones stay in use.
-    filter_error: Option<SharedString>,
+    scope: PathScope,
+    /// What is wrong with the chosen filter or scope, if the file was edited by hand; the last valid ones stay in use.
+    presets_error: Option<SharedString>,
     files: BTreeMap<ProjectPath, ScannedFile>,
     collapsed: BTreeSet<ProjectPath>,
     rows: Vec<Row>,
@@ -151,63 +139,30 @@ pub struct TodoPanel {
     scanning: bool,
     changed: BTreeSet<ProjectPath>,
     scan_task: Option<Task<()>>,
-    filter_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TodoPanel {
     pub async fn load(workspace: WeakEntity<Workspace>, mut cx: AsyncWindowContext) -> anyhow::Result<Entity<Self>> {
-        let pattern = cx
-            .background_spawn(async { std::fs::read_to_string(pattern_file()).ok() })
-            .await
-            .filter(|pattern| pattern_regex(pattern).is_ok())
-            .unwrap_or_else(|| DEFAULT_PATTERN.to_string());
-        workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.update_in(&mut cx, |workspace, _, cx| {
             let project = workspace.project().clone();
             let workspace = workspace.weak_handle();
-            cx.new(|cx| Self::new(pattern, project, workspace, window, cx))
+            cx.new(|cx| Self::new(project, workspace, cx))
         })
     }
 
-    fn new(
-        pattern: String,
-        project: Entity<Project>,
-        workspace: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let regex =
-            pattern_regex(&pattern).or_else(|_| pattern_regex(DEFAULT_PATTERN)).expect("the default pattern is valid");
-        let pattern_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(DEFAULT_PATTERN, window, cx);
-            editor.set_text(pattern, window, cx);
-            editor
-        });
-        let folder_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("All folders (e.g. src/main, *.java)", window, cx);
-            editor
-        });
-        let on_edit = |this: &mut Self, _: Entity<Editor>, event: &EditorEvent, cx: &mut Context<Self>| {
-            if matches!(event, EditorEvent::BufferEdited) {
-                this.filter_edited(cx);
-            }
-        };
+    fn new(project: Entity<Project>, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
-            cx.subscribe(&pattern_editor, on_edit),
-            cx.subscribe(&folder_editor, on_edit),
+            cx.observe_global::<TodoPresets>(Self::apply_presets),
             cx.subscribe(&project, |this, _, event, cx| this.on_project_event(event, cx)),
         ];
-        Self {
+        let mut this = Self {
             focus_handle: cx.focus_handle(),
             workspace,
             project,
-            pattern_editor,
-            folder_editor,
-            regex,
-            folders: PathMatcher::default(),
-            filter_error: None,
+            regex: filter_regex(&[]).expect("the pattern of any TODO is valid"),
+            scope: PathScope::default(),
+            presets_error: None,
             files: BTreeMap::new(),
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
@@ -218,34 +173,29 @@ impl TodoPanel {
             scanning: false,
             changed: BTreeSet::new(),
             scan_task: None,
-            filter_task: None,
             _subscriptions: subscriptions,
-        }
+        };
+        this.apply_presets(cx);
+        this
     }
 
-    fn filter_edited(&mut self, cx: &Context<Self>) {
-        self.filter_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FILTER_DEBOUNCE).await;
-            this.update(cx, |this, cx| this.apply_filter(cx)).ok();
-        }));
-    }
-
-    fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        let pattern = self.pattern_editor.read(cx).text(cx);
-        let folders = path_filter(&self.folder_editor.read(cx).text(cx));
-        self.filter_error = match (pattern_regex(&pattern), folders) {
-            (Err(error), _) => Some(format!("Pattern: {}", last_line(&error.to_string())).into()),
-            (_, Err(error)) => Some(format!("Folders: {}", last_line(&error.to_string())).into()),
-            (Ok(regex), Ok(folders)) => {
-                if regex.as_str() != self.regex.as_str() {
-                    cx.background_spawn(async move { save_pattern(&pattern, &pattern_file()).log_err() }).detach();
-                }
+    /// Takes up the chosen filter and scope.
+    fn apply_presets(&mut self, cx: &mut Context<Self>) {
+        let presets = cx.global::<TodoPresets>();
+        self.presets_error = match (filter_regex(presets.filters.patterns()), PathScope::new(presets.scopes.patterns()))
+        {
+            (Err(error), _) => Some(format!("Filter: {error}").into()),
+            (_, Err(error)) => Some(format!("Scope: {error}").into()),
+            (Ok(regex), Ok(scope)) => {
                 self.regex = regex;
-                self.folders = folders;
-                self.scan_all(Duration::ZERO, cx);
+                self.scope = scope;
                 None
             }
         };
+        self.stale = true;
+        if self.active {
+            self.scan_all(Duration::ZERO, cx);
+        }
         cx.notify();
     }
 
@@ -295,7 +245,7 @@ impl TodoPanel {
     /// The file at `path` if the tool window looks into it: not ignored by git, not a library's.
     fn file_to_scan(&self, path: &ProjectPath, cx: &App) -> Option<(ProjectPath, PathBuf)> {
         let worktree = self.project.read(cx).worktree_for_id(path.worktree_id, cx)?.read(cx);
-        if !worktree.is_visible() || worktree.library_name().is_some() || !passes_filter(&self.folders, &path.path) {
+        if !worktree.is_visible() || worktree.library_name().is_some() {
             return None;
         }
         let entry = worktree.entry_for_path(&path.path)?;
@@ -309,7 +259,7 @@ impl TodoPanel {
             .map(|worktree| worktree.read(cx))
             .filter(|worktree| worktree.library_name().is_none())
             .flat_map(|worktree| {
-                worktree.files(false, 0).filter(|entry| passes_filter(&self.folders, &entry.path)).map(|entry| {
+                worktree.files(false, 0).map(|entry| {
                     let path = ProjectPath { worktree_id: worktree.id(), path: entry.path.clone() };
                     (path, worktree.absolutize(&entry.path))
                 })
@@ -321,14 +271,14 @@ impl TodoPanel {
         self.scanning = true;
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok((files, regex)) = this.update(cx, |this, cx| {
+            let Ok((files, regex, scope)) = this.update(cx, |this, cx| {
                 this.stale = false;
                 this.changed.clear();
-                (this.all_files(cx), this.regex.clone())
+                (this.all_files(cx), this.regex.clone(), this.scope.clone())
             }) else {
                 return;
             };
-            let scanned = scan_files(files, regex, cx.background_executor().clone()).await;
+            let scanned = scan_files(files, regex, scope, cx.background_executor().clone()).await;
             this.update(cx, |this, cx| {
                 this.files.clear();
                 this.scanning = false;
@@ -345,13 +295,13 @@ impl TodoPanel {
     fn scan_changed(&mut self, cx: &Context<Self>) {
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CHANGE_DEBOUNCE).await;
-            let Ok((changed, files, regex)) = this.read_with(cx, |this, cx| {
+            let Ok((changed, files, regex, scope)) = this.read_with(cx, |this, cx| {
                 let files = this.changed.iter().filter_map(|path| this.file_to_scan(path, cx)).collect();
-                (this.changed.clone(), files, this.regex.clone())
+                (this.changed.clone(), files, this.regex.clone(), this.scope.clone())
             }) else {
                 return;
             };
-            let scanned = scan_files(files, regex, cx.background_executor().clone()).await;
+            let scanned = scan_files(files, regex, scope, cx.background_executor().clone()).await;
             this.update(cx, |this, cx| {
                 // Paths leave the set only here, so a scan replaced by a later one loses none.
                 for path in &changed {
@@ -365,8 +315,7 @@ impl TodoPanel {
     }
 
     fn take_scanned(&mut self, scanned: Vec<ScannedFile>, cx: &mut Context<Self>) {
-        self.files
-            .extend(scanned.into_iter().filter(|file| !file.items.is_empty()).map(|file| (file.path.clone(), file)));
+        self.files.extend(scanned.into_iter().map(|file| (file.path.clone(), file)));
         self.update_rows(cx);
     }
 
@@ -393,8 +342,12 @@ impl TodoPanel {
         self.update_rows(cx);
     }
 
-    fn reset_pattern(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pattern_editor.update(cx, |editor, cx| editor.set_text(DEFAULT_PATTERN, window, cx));
+    fn edit_presets(&self, kind: PresetKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| PresetsModal::new(kind, window, cx));
+            })
+            .log_err();
     }
 
     fn select(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -501,42 +454,69 @@ impl TodoPanel {
         })
     }
 
-    fn render_filters(&self, cx: &Context<Self>) -> impl IntoElement {
-        let border = cx.theme().colors().border;
-        let field = |icon: IconName, tooltip: &'static str, editor: &Entity<Editor>| {
-            h_flex()
-                .id(tooltip)
-                .w_full()
-                .h_7()
-                .px_1p5()
-                .gap_1p5()
-                .border_1()
-                .border_color(border)
-                .rounded_md()
-                .tooltip(Tooltip::text(tooltip))
-                .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-                .child(div().flex_1().min_w_0().child(editor.clone()))
+    /// The dropdown that chooses a filter or scope, and the button that edits them.
+    fn render_presets(kind: PresetKind, cx: &Context<Self>) -> impl IntoElement {
+        let (id, icon, any, tooltip, edit_id, edit) = match kind {
+            PresetKind::Filter => {
+                ("todo-filter", IconName::FilterFunnel, "Any TODO", "Filter", "todo-edit-filters", "Edit Filters…")
+            }
+            PresetKind::Scope => {
+                ("todo-scope", IconName::Folder, "Any File in Workspace", "Scope", "todo-edit-scopes", "Edit Scopes…")
+            }
         };
-        let is_default = self.pattern_editor.read(cx).text(cx) == DEFAULT_PATTERN;
+        let chosen = cx.global::<TodoPresets>().get(kind).chosen().map(|item| item.name.clone());
+        let label = chosen.unwrap_or_else(|| any.into());
+        let menu = move |window: &mut Window, cx: &mut App| {
+            let presets = cx.global::<TodoPresets>().get(kind).clone();
+            let chosen = presets.chosen().map(|item| item.name.clone());
+            let names = presets.items.iter().map(|item| Some(item.name.clone()));
+            let choices: Vec<_> = std::iter::once(None).chain(names).collect();
+            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                choices.into_iter().fold(menu, |menu, choice| {
+                    let label = choice.clone().unwrap_or_else(|| any.into());
+                    menu.toggleable_entry(label, choice == chosen, IconPosition::End, None, move |_, cx| {
+                        let presets = cx.global::<TodoPresets>().get(kind).clone();
+                        TodoPresets::set(kind, Presets { chosen: choice.clone(), ..presets }, cx);
+                    })
+                })
+            }))
+        };
+        let trigger = ButtonLike::new(id).style(ButtonStyle::Outlined).full_width().child(
+            h_flex()
+                .w_full()
+                .gap_1p5()
+                .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                .child(div().flex_1().min_w_0().text_left().child(Label::new(label).truncate()))
+                .child(Icon::new(IconName::ChevronDown).size(IconSize::XSmall).color(Color::Muted)),
+        );
+        h_flex()
+            .gap_1()
+            .child(
+                div().flex_1().min_w_0().child(
+                    PopoverMenu::new((id, 0_usize))
+                        .full_width(true)
+                        .menu(menu)
+                        .trigger_with_tooltip(trigger, Tooltip::text(tooltip)),
+                ),
+            )
+            .child(
+                IconButton::new(edit_id, IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(edit))
+                    .on_click(cx.listener(move |this, _, window, cx| this.edit_presets(kind, window, cx))),
+            )
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .flex_none()
             .px_2()
             .pb_1()
             .gap_1()
-            .child(field(IconName::Regex, "Pattern: a regular expression, ignoring case", &self.pattern_editor).when(
-                !is_default,
-                |field| {
-                    field.child(
-                        IconButton::new("todo-reset-pattern", IconName::Undo)
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Muted)
-                            .tooltip(Tooltip::text("Reset to TODO and FIXME"))
-                            .on_click(cx.listener(|this, _, window, cx| this.reset_pattern(window, cx))),
-                    )
-                },
-            ))
-            .child(field(IconName::Folder, "Folders, files or globs, separated by commas", &self.folder_editor))
-            .child(match &self.filter_error {
+            .child(Self::render_presets(PresetKind::Filter, cx))
+            .child(Self::render_presets(PresetKind::Scope, cx))
+            .child(match &self.presets_error {
                 Some(error) => Label::new(error.clone()).color(Color::Error).size(LabelSize::Small),
                 None if self.scanning && self.files.is_empty() => {
                     Label::new("Searching…").color(Color::Muted).size(LabelSize::Small)
@@ -549,11 +529,6 @@ impl TodoPanel {
     }
 }
 
-/// The reason in a multi-line error of the regex and glob parsers.
-fn last_line(error: &str) -> &str {
-    error.lines().last().unwrap_or_default().trim().trim_start_matches("error: ")
-}
-
 impl Render for TodoPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
@@ -563,7 +538,7 @@ impl Render for TodoPanel {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::confirm))
             .size_full()
-            .child(self.render_filters(cx))
+            .child(self.render_header(cx))
             .child(
                 uniform_list(
                     "todo-rows",
@@ -692,23 +667,5 @@ mod tests {
         assert_eq!(row_after(Some(2), 1, 3), Some(2));
         assert_eq!(row_after(Some(0), -1, 3), Some(0));
         assert_eq!(row_after(Some(1), 1, 0), None);
-    }
-
-    #[test]
-    fn test_save_pattern() {
-        let file = std::env::temp_dir().join(format!("todo-pattern-{}", std::process::id()));
-        save_pattern(DEFAULT_PATTERN, &file).unwrap();
-        assert!(!file.exists());
-        save_pattern("hack", &file).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hack");
-        save_pattern(DEFAULT_PATTERN, &file).unwrap();
-        assert!(!file.exists());
-    }
-
-    #[test]
-    fn test_last_line() {
-        let error = pattern_regex("(").unwrap_err().to_string();
-        assert_eq!(last_line(&error), "unclosed group");
-        assert_eq!(last_line(""), "");
     }
 }
