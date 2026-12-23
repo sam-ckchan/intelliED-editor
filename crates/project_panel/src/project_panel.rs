@@ -1477,6 +1477,10 @@ impl ProjectPanel {
     }
 
     fn collapse_all_entries(&mut self, _: &CollapseAllEntries, window: &mut Window, cx: &mut Context<Self>) {
+        self.libraries_expanded = false;
+        for library in self.project.read(cx).library_worktrees(cx) {
+            self.state.expanded_dir_ids.remove(&library.read(cx).id());
+        }
         let roots = self.all_worktree_roots(cx);
         self.collapse_worktree_roots(roots, window, cx);
     }
@@ -6398,13 +6402,30 @@ impl Panel for ProjectPanel {
 
     fn render_header_buttons(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         Some(
-            IconButton::new("select-opened-file", IconName::Crosshair)
-                .icon_size(IconSize::Small)
-                .icon_color(Color::Muted)
-                .tooltip(Tooltip::text("Select Opened File (⌥F1)"))
-                .on_click(cx.listener(|this, _, window, cx| this.select_opened_file(window, cx)))
+            h_flex()
+                .gap_0p5()
+                .child(
+                    IconButton::new("select-opened-file", IconName::Crosshair)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text("Select Opened File (⌥F1)"))
+                        .on_click(cx.listener(|this, _, window, cx| this.select_opened_file(window, cx))),
+                )
+                .child(
+                    IconButton::new("collapse-all", IconName::ChevronDownUp)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text("Collapse All"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                        })),
+                )
                 .into_any_element(),
         )
+    }
+
+    fn has_hide_button(&self) -> bool {
+        false
     }
 }
 

@@ -14,8 +14,11 @@
   open-path prompt also lists directories first.
 - Single-child directories auto-fold. The active file is not revealed on its
   own (IntelliJ's "Always Select Opened File" off): the header's Select Opened
-  File button (crosshair, before Hide) and `alt-f1` (`pane::RevealInProjectPanel`,
+  File button (crosshair) and `alt-f1` (`pane::RevealInProjectPanel`,
   from an editor) expand to it and select it.
+  The header's Collapse All closes every folder but the root, and External
+  Libraries, and keeps the panel open; Project has no Hide button (hide it with `cmd-1` or its stripe
+  button).
   Drag and drop is always on. New, pasted, and dropped files open.
   Drag and drop is internal only: files cannot be dragged out to Finder or
   other apps, nor dropped in from them. Exchange files with Finder through
