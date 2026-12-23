@@ -2042,7 +2042,11 @@ impl OutlinePanel {
             FsEntry::File(FsEntryFile { worktree_id, entry, buffer_id, .. }) => {
                 let name = self.entry_name(worktree_id, entry, cx);
                 let color = entry_git_aware_label_color(entry.git_summary, entry.is_ignored, is_active);
-                let icon = FileIcons::get_icon(Path::new(&name), cx)
+                let path = match self.project.read(cx).worktree_for_id(*worktree_id, cx) {
+                    Some(worktree) => worktree.read(cx).absolutize(&entry.path),
+                    None => PathBuf::from(&name),
+                };
+                let icon = FileIcons::get_icon_for_file(&path, None, cx)
                     .map(|icon_path| Icon::from_path(icon_path).color(color).into_any_element());
                 (
                     ElementId::from(("buffer", buffer_id.as_u64())),

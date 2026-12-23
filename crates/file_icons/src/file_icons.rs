@@ -1,7 +1,9 @@
 mod icons;
+mod java;
 
 use std::path::Path;
 use std::str;
+use std::time::SystemTime;
 
 use gpui::App;
 use gpui::SharedString;
@@ -9,6 +11,7 @@ use settings_content::FolderIndicator;
 use util::paths::PathExt;
 
 use crate::icons::ICONS;
+use crate::java::JavaKind;
 
 /// File and folder icons for panels and pickers, from the built-in set in `icons.rs`.
 #[derive(Debug)]
@@ -21,7 +24,21 @@ pub struct FolderIndicators {
     pub icon: Option<SharedString>,
 }
 
+pub fn init(cx: &mut App) {
+    java::init(cx);
+}
+
 impl FileIcons {
+    /// Like [`Self::get_icon`], for a file on disk: a Java file's icon tells what it declares.
+    /// `modified` is the file's modification time where known, to notice changes.
+    pub fn get_icon_for_file(path: &Path, modified: Option<SystemTime>, cx: &App) -> Option<SharedString> {
+        let icon = Self::get_icon(path, cx)?;
+        if icon != JavaKind::default().icon() {
+            return Some(icon);
+        }
+        Some(java::kind_of_file(path, modified, cx).icon().into())
+    }
+
     pub fn get_icon(path: &Path, cx: &App) -> Option<SharedString> {
         let get_icon_from_suffix = |suffix: &str| -> Option<SharedString> {
             ICONS

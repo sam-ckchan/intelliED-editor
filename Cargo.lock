@@ -753,6 +753,7 @@ dependencies = [
  "editor",
  "encoding_selector",
  "file_finder",
+ "file_icons",
  "fs",
  "futures",
  "git_ui",

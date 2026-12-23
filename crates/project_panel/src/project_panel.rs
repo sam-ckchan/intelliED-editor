@@ -5586,6 +5586,11 @@ impl ProjectPanel {
         };
         if library_name.is_some() {
             icon = Some(IconName::Box.path().into());
+        } else if entry.is_file()
+            && let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx)
+        {
+            let modified = entry.mtime.map(|mtime| mtime.timestamp_for_user());
+            icon = FileIcons::get_icon_for_file(&worktree.read(cx).absolutize(&entry.path), modified, cx);
         }
 
         let filename = if let Some(library_name) = library_name {

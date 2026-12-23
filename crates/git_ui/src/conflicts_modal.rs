@@ -365,7 +365,9 @@ impl ConflictsModal {
         let path = file.path.as_std_path();
         let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let dir = path.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-        let icon = FileIcons::get_icon(path, cx).map(Icon::from_path).unwrap_or_else(|| Icon::new(IconName::File));
+        let icon = FileIcons::get_icon_for_file(&self.repo.read(cx).repo_path_to_abs_path(&file.path), None, cx)
+            .map(Icon::from_path)
+            .unwrap_or_else(|| Icon::new(IconName::File));
         let note = file.deleted_by(&self.operation).map(|side| match side {
             Side::Yours => "Deleted by you",
             Side::Theirs => "Deleted by them",

@@ -78,6 +78,7 @@ use crate::ToggleFold;
 use crate::ToggleFoldAll;
 use crate::actions::FoldAll;
 use crate::actions::UnfoldAll;
+use crate::items::file_icon;
 use crate::scroll::ScrollOffset;
 use crate::scroll::ScrollPixelOffset;
 
@@ -395,7 +396,11 @@ pub(crate) fn render_buffer_header(
                                     ButtonLike::new("filename-button")
                                         .child(if buffer.capability.editable() {
                                             let path = Path::new(filename.as_str());
-                                            let icon = FileIcons::get_icon(path, cx).unwrap_or_default();
+                                            let icon = match buffer.file() {
+                                                Some(file) => file_icon(file, cx),
+                                                None => FileIcons::get_icon(path, cx),
+                                            };
+                                            let icon = icon.unwrap_or_default();
                                             Icon::from_path(icon).color(Color::Muted)
                                         } else {
                                             Icon::new(IconName::FileLock).color(Color::Muted)

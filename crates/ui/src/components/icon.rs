@@ -150,6 +150,8 @@ enum IconSource {
     ///
     /// In order to support icon themes, we render the icons as images instead.
     External(Arc<Path>),
+    /// An SVG embedded in the ed binary, drawn in its own colours.
+    Colored(SharedString),
     /// An SVG not embedded in the ed binary.
     ExternalSvg(SharedString),
 }
@@ -177,11 +179,13 @@ impl Icon {
     }
 
     /// Create an icon from a path. Uses a heuristic to determine if it's embedded or external:
-    /// - Paths starting with "icons/" are treated as embedded SVGs
+    /// - Paths starting with "icons/" are treated as embedded SVGs, the ones in "icons/java/" with their own colours
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
-        let source = if path.starts_with("icons/") {
+        let source = if path.starts_with("icons/java/") {
+            IconSource::Colored(path)
+        } else if path.starts_with("icons/") {
             IconSource::Embedded(path)
         } else {
             IconSource::External(Arc::from(PathBuf::from(path.as_ref())))
@@ -260,6 +264,7 @@ impl RenderOnce for Icon {
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
             IconSource::ExternalSvg(path) => svg().external_path(path),
+            IconSource::Colored(path) => return img(path).size(self.size).flex_none().into_any_element(),
             IconSource::External(path) => {
                 return img(path).size(self.size).flex_none().text_color(color).into_any_element();
             }

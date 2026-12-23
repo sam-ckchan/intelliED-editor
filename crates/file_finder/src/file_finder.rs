@@ -1619,8 +1619,7 @@ impl FileFinderDelegate {
             Match::CreateNew(_) => Some(Icon::new(IconName::Plus).size(IconSize::Small)),
             _ => (|| {
                 let abs_path = path_match.abs_path(&self.project, cx)?;
-                let file_name = abs_path.file_name()?;
-                let icon = FileIcons::get_icon(file_name.as_ref(), cx)?;
+                let icon = FileIcons::get_icon_for_file(&abs_path, None, cx)?;
                 Some(Icon::from_path(icon).color(Color::Muted))
             })(),
         };

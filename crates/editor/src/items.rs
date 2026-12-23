@@ -212,9 +212,8 @@ impl Item for Editor {
     }
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
-        path_for_buffer(&self.buffer, 0, true, cx)
-            .and_then(|path| FileIcons::get_icon(Path::new(&*path), cx))
-            .map(Icon::from_path)
+        let buffer = self.buffer.read(cx).as_singleton()?.read(cx);
+        file_icon(buffer.file()?, cx).map(Icon::from_path)
     }
 
     fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
@@ -1138,6 +1137,16 @@ pub fn entry_git_aware_label_color(git_status: GitSummary, ignored: bool, select
         Color::Ignored
     } else {
         entry_label_color(selected)
+    }
+}
+
+pub(crate) fn file_icon(file: &Arc<dyn language::File>, cx: &App) -> Option<SharedString> {
+    match file.as_local() {
+        Some(local) => {
+            let modified = file.disk_state().mtime().map(|mtime| mtime.timestamp_for_user());
+            FileIcons::get_icon_for_file(&local.abs_path(cx), modified, cx)
+        }
+        None => FileIcons::get_icon(Path::new(file.file_name(cx)), cx),
     }
 }
 

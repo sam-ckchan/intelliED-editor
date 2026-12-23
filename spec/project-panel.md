@@ -103,3 +103,11 @@
     library entries. Copying out of a library is allowed.
   - The context menu shows only non-mutating actions, plus "Remove Library" on
     a library root.
+- Java files have IntelliJ's icons, a letter in a coloured circle: class (blue
+  C), record (blue R), enum (purple E), interface (green I) and annotation
+  (green @), here and wherever files are listed or open (tabs, finders, search,
+  Structure). They keep their own colours. The kind is read from the file in the
+  background when its icon first shows, a class until then, and again when the
+  file changed; it is the type named like the file (`file_icons::java`).
+  `module-info.java` and `package-info.java` keep the Java icon. Shelved files
+  always show a class.

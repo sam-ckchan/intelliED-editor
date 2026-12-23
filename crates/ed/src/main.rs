@@ -254,6 +254,7 @@ fn main() {
         file_finder::init(cx);
         tab_switcher::init(cx);
         project_symbols::init(cx);
+        file_icons::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);
 
