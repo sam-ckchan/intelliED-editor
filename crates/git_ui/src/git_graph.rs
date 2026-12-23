@@ -195,6 +195,8 @@ const LINE_WIDTH: Pixels = px(2.0);
 const BRANCH_TREE_WIDTH: Pixels = px(240.0);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const TABLE_COLUMN_COUNT: usize = 4;
+/// Shows the short hash whole.
+const COMMIT_HASH_MIN_WIDTH: Pixels = px(64.0);
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
 
 struct CommitTagPicker {
@@ -1088,15 +1090,9 @@ fn kept_branch_filter(branch_filter: Option<SharedString>, branches: &[Branch]) 
     branch_filter.filter(|ref_name| branches.iter().any(|branch| branch.ref_name == *ref_name))
 }
 
-/// A commit's row index, only once this graph has taken that row.
-/// Which columns start hidden (`true`): only the commit hash, as in IntelliJ's
-/// log; it is in the commit details. A file history has no graph column.
-fn default_column_visibility(is_path_history: bool) -> Vec<bool> {
-    let mut hidden = vec![false; if is_path_history { TABLE_COLUMN_COUNT } else { TABLE_COLUMN_COUNT + 1 }];
-    if let Some(commit) = hidden.last_mut() {
-        *commit = true;
-    }
-    hidden
+/// The widths of the graph, description, author, date and commit columns. A file history has no graph.
+const fn default_column_fractions(is_path_history: bool) -> &'static [f32] {
+    if is_path_history { &[0.65, 0.13, 0.15, 0.07] } else { &[0.10, 0.57, 0.12, 0.14, 0.07] }
 }
 
 /// The branch filter after a click on `clicked` in the branches tree: that
@@ -1189,6 +1185,7 @@ fn render_branch_tree_row(
     }
 }
 
+/// A commit's row index, only once this graph has taken that row.
 fn loaded_index(index: Option<usize>, loaded_commit_count: usize) -> Option<usize> {
     index.filter(|index| *index < loaded_commit_count)
 }
@@ -1556,38 +1553,19 @@ impl GitGraph {
             state
         });
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    4,
-                    vec![
-                        DefiniteLength::Fraction(0.64),
-                        DefiniteLength::Fraction(0.12),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.10),
-                    ],
-                    vec![TableResizeBehavior::Resizable; 4],
-                )
-            })
-        } else {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    5,
-                    vec![
-                        DefiniteLength::Fraction(0.10),
-                        DefiniteLength::Fraction(0.56),
-                        DefiniteLength::Fraction(0.12),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.08),
-                    ],
-                    vec![TableResizeBehavior::Resizable; 5],
-                )
-            })
-        };
-        let column_visibility = TableRow::from_vec(
-            default_column_visibility(matches!(log_source, LogSource::Path(_))),
-            if matches!(log_source, LogSource::Path(_)) { TABLE_COLUMN_COUNT } else { TABLE_COLUMN_COUNT + 1 },
-        );
+        let fractions = default_column_fractions(matches!(log_source, LogSource::Path(_)));
+        let column_count = fractions.len();
+        let mut min_widths = vec![px(0.); column_count];
+        min_widths[column_count - 1] = COMMIT_HASH_MIN_WIDTH;
+        let column_widths = cx.new(|_cx| {
+            RedistributableColumnsState::new(
+                column_count,
+                fractions.iter().copied().map(DefiniteLength::Fraction).collect(),
+                vec![TableResizeBehavior::Resizable; column_count],
+            )
+            .with_min_widths(min_widths)
+        });
+        let column_visibility = TableRow::from_element(false, column_count);
         let commit_details = cx.new(|_| CommitDetailsPanel::new(Some(languages)));
         cx.subscribe_in(&commit_details, window, Self::handle_commit_details_event).detach();
         // A range's commits arrive with its diff: highlight them once they do.
@@ -1868,11 +1846,16 @@ impl GitGraph {
                 let sha_label = if let Some(query) = query {
                     let highlight_ranges = commit_hash_match_range(&short_sha, query).into_iter().collect();
                     HighlightedLabel::from_ranges(short_sha, highlight_ranges)
+                        .size(LabelSize::Small)
                         .when(!is_selected, |c| c.color(Color::Muted))
                         .truncate()
                         .into_any_element()
                 } else {
-                    column_label(short_sha.into())
+                    Label::new(short_sha)
+                        .size(LabelSize::Small)
+                        .when(!is_selected, |c| c.color(Color::Muted))
+                        .truncate()
+                        .into_any_element()
                 };
 
                 vec![
@@ -1895,7 +1878,8 @@ impl GitGraph {
                         .when_some(author_name, |this, author_name| this.child(column_label(author_name)))
                         .into_any_element(),
                     column_label(formatted_time.into()),
-                    sha_label,
+                    // The small text is lower in its row, level with the rest.
+                    div().pt_px().child(sha_label).into_any_element(),
                 ]
             })
             .collect()
@@ -4056,9 +4040,12 @@ mod tests {
     }
 
     #[test]
-    fn test_default_column_visibility() {
-        assert_eq!(super::default_column_visibility(false), [false, false, false, false, true]);
-        assert_eq!(super::default_column_visibility(true), [false, false, false, true]);
+    fn test_default_column_fractions() {
+        for (is_path_history, columns) in [(false, super::TABLE_COLUMN_COUNT + 1), (true, super::TABLE_COLUMN_COUNT)] {
+            let fractions = super::default_column_fractions(is_path_history);
+            assert_eq!(fractions.len(), columns);
+            assert!((fractions.iter().sum::<f32>() - 1.).abs() < 0.001);
+        }
     }
 
     #[test]

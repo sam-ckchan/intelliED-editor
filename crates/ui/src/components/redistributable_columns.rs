@@ -114,6 +114,10 @@ pub struct RedistributableColumnsState {
     pub(crate) preview_widths: TableRow<DefiniteLength>,
     pub(crate) resize_behavior: TableRow<TableResizeBehavior>,
     pub(crate) cached_container_width: Pixels,
+    /// The initial fractions, and the widths below which they don't fall.
+    min_widths: Option<(TableRow<f32>, TableRow<Pixels>)>,
+    /// The user's widths stay as they are when the container's changes.
+    is_resized: bool,
 }
 
 impl RedistributableColumnsState {
@@ -130,7 +134,17 @@ impl RedistributableColumnsState {
             preview_widths: widths,
             resize_behavior: resize_behavior.into_table_row(cols),
             cached_container_width: Pixels::default(),
+            min_widths: None,
+            is_resized: false,
         }
+    }
+
+    /// Keeps columns at least this wide in a narrow container, at the cost of the others, until the
+    /// user resizes them. For initial widths that are fractions.
+    pub fn with_min_widths(mut self, min_widths: Vec<Pixels>) -> Self {
+        let fractions = self.preview_fractions(px(0.));
+        self.min_widths = Some((fractions, min_widths.into_table_row(self.cols())));
+        self
     }
 
     pub const fn cols(&self) -> usize {
@@ -156,11 +170,26 @@ impl RedistributableColumnsState {
         }
     }
 
-    pub const fn set_cached_container_width(&mut self, width: Pixels) {
+    /// Returns whether the columns' fractions changed with it.
+    pub fn set_cached_container_width(&mut self, width: Pixels) -> bool {
+        if self.cached_container_width == width {
+            return false;
+        }
         self.cached_container_width = width;
+        let Some((fractions, min_widths)) = self.min_widths.as_ref().filter(|_| width > px(0.)) else {
+            return false;
+        };
+        self.initial_widths = fit_min_widths(fractions, min_widths, width).map(DefiniteLength::Fraction);
+        if self.is_resized {
+            return false;
+        }
+        self.committed_widths = self.initial_widths.clone();
+        self.preview_widths = self.initial_widths.clone();
+        true
     }
 
     pub fn commit_preview(&mut self) {
+        self.is_resized = true;
         self.committed_widths = self.preview_widths.clone();
     }
 
@@ -377,6 +406,21 @@ impl RedistributableColumnsState {
     }
 }
 
+/// Raises the fractions that come out narrower than their minimum, and shrinks the others for it.
+fn fit_min_widths(fractions: &TableRow<f32>, min_widths: &TableRow<Pixels>, container: Pixels) -> TableRow<f32> {
+    let min_fraction = |ix: usize| min_widths[ix] / container;
+    let is_raised = |ix: usize| fractions[ix] < min_fraction(ix);
+    let columns = 0..fractions.cols();
+    let raised: f32 = columns.clone().filter(|ix| is_raised(*ix)).map(min_fraction).sum();
+    let rest: f32 = columns.clone().filter(|ix| !is_raised(*ix)).map(|ix| fractions[ix]).sum();
+    if raised >= 1.0 || rest <= 0.0 {
+        return fractions.clone();
+    }
+    let scale = (1.0 - raised) / rest;
+    let fitted = columns.map(|ix| if is_raised(ix) { min_fraction(ix) } else { fractions[ix] * scale });
+    TableRow::from_vec(fitted.collect(), fractions.cols())
+}
+
 /// Returns `true` when the column at `idx` is hidden by `hidden`.
 pub fn is_column_hidden(hidden: Option<&TableRow<bool>>, idx: usize) -> bool {
     hidden.and_then(|mask| mask.get(idx).copied()).unwrap_or(false)
@@ -461,11 +505,14 @@ pub fn bind_redistributable_columns(
         })
         .on_children_prepainted({
             let columns_state = columns_state.clone();
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 if let Some(width) = child_bounds_width(&bounds) {
-                    columns_state.update(cx, |columns, _| {
-                        columns.set_cached_container_width(width);
-                    });
+                    let changed = columns_state.update(cx, |columns, _| columns.set_cached_container_width(width));
+                    if changed {
+                        // Drawn again with the new widths, once this frame is done.
+                        let view = window.current_view();
+                        cx.defer(move |cx| cx.notify(view));
+                    }
                 }
             }
         })
@@ -615,4 +662,45 @@ fn child_bounds_width(bounds: &[Bounds<Pixels>]) -> Option<Pixels> {
     }
 
     Some(right - left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fractions(state: &RedistributableColumnsState) -> Vec<f32> {
+        state.preview_fractions(px(16.)).as_slice().iter().map(|fraction| (fraction * 1000.).round() / 1000.).collect()
+    }
+
+    fn state() -> RedistributableColumnsState {
+        let widths = [0.6, 0.3, 0.1].map(DefiniteLength::Fraction).to_vec();
+        RedistributableColumnsState::new(3, widths, vec![TableResizeBehavior::Resizable; 3]).with_min_widths(vec![
+            px(0.),
+            px(0.),
+            px(60.),
+        ])
+    }
+
+    #[test]
+    fn min_width_takes_from_the_other_columns_in_a_narrow_container() {
+        let mut state = state();
+        assert!(state.set_cached_container_width(px(1000.)));
+        assert_eq!(fractions(&state), [0.6, 0.3, 0.1]);
+        assert!(state.set_cached_container_width(px(300.)));
+        assert_eq!(fractions(&state), [0.533, 0.267, 0.2]);
+        assert!(!state.set_cached_container_width(px(300.)));
+        // Too narrow for the minimum itself.
+        assert!(state.set_cached_container_width(px(50.)));
+        assert_eq!(fractions(&state), [0.6, 0.3, 0.1]);
+    }
+
+    #[test]
+    fn min_width_leaves_resized_columns_alone() {
+        let mut state = state();
+        state.set_cached_container_width(px(1000.));
+        state.preview_widths = [0.5, 0.45, 0.05].map(DefiniteLength::Fraction).to_vec().into_table_row(3);
+        state.commit_preview();
+        assert!(!state.set_cached_container_width(px(300.)));
+        assert_eq!(fractions(&state), [0.5, 0.45, 0.05]);
+    }
 }

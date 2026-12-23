@@ -505,8 +505,9 @@ them.
   while a remote operation runs, disabled mid-rebase; not in a file history),
   the "Text or hash" search field, the branch filter, and Refresh at the right end.
   It uses the pane toolbar metrics (`ui-layout.md`).
-- The log has no header row. Columns are the graph, the subject, the author
-  and the date; the commit hash column starts hidden (it is in the details).
+- The log has no header row. Columns are the graph, the subject, the author,
+  the date and the short commit hash. The hash is in small text and shows whole
+  in a narrow window, where the other columns give way, until columns are resized.
   Right-clicking the toolbar opens the column menu; columns still resize by
   their dividers. A commit's ref label sits at the end of its subject: one
   label plus a "+N" counter for the refs it doesn't stand for. Subjects are full contrast; author and date are muted.
