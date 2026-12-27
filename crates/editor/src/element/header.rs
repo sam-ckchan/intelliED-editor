@@ -242,6 +242,12 @@ pub(crate) fn render_buffer_header(
         indicator_color.map(|indicator_color| Indicator::dot().color(indicator_color))
     });
 
+    let occurrences = editor_read.occurrences.as_ref().map(|occurrences| {
+        let count = occurrences.count_in(buffer_id);
+        let text = if count == 1 { "1 match".to_string() } else { format!("{count} matches") };
+        Label::new(text).size(ui::LabelSize::Small).color(Color::Muted).single_line()
+    });
+
     let include_root = editor_read
         .project
         .as_ref()
@@ -445,6 +451,7 @@ pub(crate) fn render_buffer_header(
                         .child(
                             h_flex()
                                 .gap_2()
+                                .children(occurrences)
                                 .when_some(diff_stat, |this, (added, removed)| {
                                     let ui_font_size = font::ui_font_size(cx);
                                     this.child(WithRemSize::new(ui_font_size).child(DiffStat::new(

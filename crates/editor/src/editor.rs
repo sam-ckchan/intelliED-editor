@@ -60,6 +60,7 @@ mod diagnostics;
 mod input;
 mod markdown_actions;
 mod navigation;
+mod occurrences;
 mod rewrap;
 mod selection;
 mod statements;
@@ -554,6 +555,7 @@ pub use multi_buffer::PathKey;
 pub use multi_buffer::RowInfo;
 pub use multi_buffer::ToOffset;
 pub use multi_buffer::ToPoint;
+pub use occurrences::OccurrencesToolbar;
 use project::CodeAction;
 use project::Completion;
 use project::CompletionDisplayOptions;
@@ -1378,6 +1380,8 @@ pub struct Editor {
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
     pub lookup_key: Option<Box<dyn Any + Send + Sync>>,
+    /// The matches of a tab that lists code locations.
+    occurrences: Option<occurrences::Occurrences>,
     #[allow(clippy::type_complexity)]
     on_local_selections_changed: Option<Box<dyn Fn(Point, &mut Window, &mut Context<Self>) + 'static>>,
     suppress_selection_callback: bool,
@@ -1846,6 +1850,7 @@ impl Editor {
         clone.enable_lsp_data = self.enable_lsp_data;
         clone.needs_initial_data_update = self.enable_lsp_data;
         clone.enable_runnables = self.enable_runnables;
+        clone.copy_occurrences(self, cx);
         clone
     }
 
@@ -2251,6 +2256,7 @@ impl Editor {
             mode,
             folding_newlines: Task::ready(()),
             lookup_key: None,
+            occurrences: None,
             select_next_options: None,
             on_local_selections_changed: None,
             suppress_selection_callback: false,
@@ -3073,7 +3079,7 @@ impl Editor {
             return None;
         }
         // While buffer search shows results, only the matches are highlighted.
-        if self.has_background_highlights(HighlightKey::BufferSearchHighlights) {
+        if self.has_background_highlights(HighlightKey::BufferSearchHighlights) || self.occurrences.is_some() {
             self.document_highlights_task.take();
             self.clear_background_highlights(HighlightKey::DocumentHighlightRead, cx);
             self.clear_background_highlights(HighlightKey::DocumentHighlightWrite, cx);
@@ -3221,7 +3227,7 @@ impl Editor {
         // Same as document highlights: while buffer search shows results, only the matches
         // are highlighted (a literal selection highlight would also mark non-matches, e.g.
         // mid-line occurrences for `^something`).
-        if self.has_background_highlights(HighlightKey::BufferSearchHighlights) {
+        if self.has_background_highlights(HighlightKey::BufferSearchHighlights) || self.occurrences.is_some() {
             return None;
         }
         if self.selections.count() != 1 || self.selections.line_mode() {

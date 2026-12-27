@@ -154,6 +154,8 @@ pub struct Palette {
     pub search_result_current: u32,
     pub matched_brace: u32,
     pub identifier_under_caret: u32,
+    pub occurrence: u32,
+    pub occurrence_current: u32,
     pub identifier_under_caret_write: u32,
     /// The terminal's ANSI colours: black, red, green, yellow, blue, magenta, cyan, white, then
     /// their bright variants.
@@ -223,6 +225,8 @@ pub const DARK: Palette = Palette {
     search_result_current: 0x155221,
     matched_brace: 0x3b514d,
     identifier_under_caret: 0x344134,
+    occurrence: 0x5a4320,
+    occurrence_current: 0x8f5f14,
     identifier_under_caret_write: 0x40332b,
     ansi: [
         0x000000, 0xf0524f, 0x5c962c, 0xa68a0d, 0x3993d4, 0xa771bf, 0x00a3a3, 0x808080, //
@@ -291,6 +295,8 @@ pub const LIGHT: Palette = Palette {
     search_result_current: 0xf2bf57,
     matched_brace: 0x93d9d9,
     identifier_under_caret: 0xedebfc,
+    occurrence: 0xffdfbf,
+    occurrence_current: 0xffb871,
     identifier_under_caret_write: 0xfce8f4,
     ansi: [
         0x000000, 0xc93645, 0x357d1f, 0xb2a400, 0x225cd6, 0x6e32e5, 0x007a80, 0xbec0c5, //
@@ -359,6 +365,8 @@ pub const DARK_HIGH_CONTRAST: Palette = Palette {
     search_result_current: 0x1d8aa3,
     matched_brace: 0x55585f,
     identifier_under_caret: 0x3f4a44,
+    occurrence: 0x5c3f00,
+    occurrence_current: 0x9a6400,
     identifier_under_caret_write: 0x553840,
     ansi: [
         0x000000, 0xff6b68, 0x7ac74f, 0xe5c33f, 0x5aaaf0, 0xc79be0, 0x2fc7c7, 0xb6b8be, //
@@ -486,6 +494,8 @@ pub fn theme_colors(p: &Palette) -> ThemeColors {
         editor_indent_guide: color(p.indent_guide),
         editor_indent_guide_active: color(p.indent_guide_active),
         editor_document_highlight_read_background: color(p.identifier_under_caret),
+        editor_occurrence_background: color(p.occurrence),
+        editor_occurrence_current_background: color(p.occurrence_current),
         editor_document_highlight_write_background: color(p.identifier_under_caret_write),
         editor_document_highlight_bracket_background: color(p.matched_brace),
         editor_diff_hunk_added_background: color(p.vcs_added).alpha(0.12),

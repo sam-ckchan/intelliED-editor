@@ -197,6 +197,10 @@ pub struct ThemeColors {
     /// special attention. Usually a document highlight is visualized by changing
     /// the background color of its range.
     pub editor_document_highlight_write_background: Hsla,
+    /// Background of the matches in a tab that lists code locations, such as references.
+    pub editor_occurrence_background: Hsla,
+    /// The same for the match that the caret is at.
+    pub editor_occurrence_current_background: Hsla,
     /// Highlighted brackets background color.
     ///
     /// Matching brackets in the cursor scope are highlighted with this background color.
@@ -383,6 +387,8 @@ pub enum ThemeColorField {
     EditorIndentGuideActive,
     EditorDocumentHighlightReadBackground,
     EditorDocumentHighlightWriteBackground,
+    EditorOccurrenceBackground,
+    EditorOccurrenceCurrentBackground,
     EditorDocumentHighlightBracketBackground,
     TerminalBackground,
     TerminalForeground,
@@ -513,6 +519,8 @@ impl ThemeColors {
             ThemeColorField::EditorIndentGuideActive => self.editor_indent_guide_active,
             ThemeColorField::EditorDocumentHighlightReadBackground => self.editor_document_highlight_read_background,
             ThemeColorField::EditorDocumentHighlightWriteBackground => self.editor_document_highlight_write_background,
+            ThemeColorField::EditorOccurrenceBackground => self.editor_occurrence_background,
+            ThemeColorField::EditorOccurrenceCurrentBackground => self.editor_occurrence_current_background,
             ThemeColorField::EditorDocumentHighlightBracketBackground => {
                 self.editor_document_highlight_bracket_background
             }

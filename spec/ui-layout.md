@@ -392,10 +392,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `preview::ShowSourceAndPreview` and `preview::ShowPreview` (unbound) pick a
   mode. Following previews (`markdown::OpenFollowingPreview`,
   `svg::OpenFollowingPreview`) stay type-specific.
-  Zoom stays rightmost. Multibuffers other than diffs have no collapse/expand all files button:
+  Zoom stays rightmost. Project search has no collapse/expand all files button:
   that is `editor::ToggleFoldAll` (cmd-shift-enter in search bars) or View >
-  Fold All / Unfold All, so a multibuffer with nothing else to show (e.g. find
-  references) gets no toolbar row. While a buffer or project search input has
+  Fold All / Unfold All. While a buffer or project search input has
   focus, these fold actions go to the searched editor or results, not the input.
   Only the terminal panel has a `+`: a plain button that opens a terminal in
   that pane. Center and Git History panes have no `+` or new-item menu; new

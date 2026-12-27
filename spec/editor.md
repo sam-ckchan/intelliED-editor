@@ -169,8 +169,15 @@
   or refocuses it and `escape` closes it. Normal files get no extra row:
   the search row appears only while search is open. Multi-buffer views with
   their own controls (unified/split, staging) keep a toolbar row, and the
-  search field joins it while open; collapse/expand all files is in the tab
-  bar (see ui-layout.md).
+  search field joins it while open.
+- A tab that lists code locations of several files (references, implementations, definitions) opens with the
+  caret at the first match, and has a toolbar row: Expand All, Collapse All, Previous / Next Occurrence and
+  "3 of 12". A step goes from the caret to the next match in the tab, opens its file if folded, and wraps
+  round; after Collapse All it goes on from the current match. IntelliJ's keys for it (`cmd-alt-up/down`) are
+  Add Cursor Above / Below here, so it has none. File headers show their number of matches.
+- The matches in those tabs have their own background (`editor_occurrence_background`, amber; the current one
+  `editor_occurrence_current_background`, stronger), apart from the find, diff and error colours. The
+  highlights of the symbol under the caret and of the selected text are off there.
 - Block rows (buffer headers, split-diff spacers) never get the current-line
   highlight: the split's left side draws no header of its own, so a cursor in
   a folded file would otherwise leave a stray band beside the header. A

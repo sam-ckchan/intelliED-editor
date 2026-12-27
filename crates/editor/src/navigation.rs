@@ -1884,15 +1884,11 @@ impl Editor {
                 if let Some(first_range) = ranges.first() {
                     editor.change_selections(SelectionEffects::no_scroll().unfold(), window, cx, |selections| {
                         selections.clear_disjoint();
-                        selections.select_anchor_ranges(iter::once(first_range.clone()));
+                        // The caret only: a selection would cover the match's highlight.
+                        selections.select_anchor_ranges(iter::once(first_range.start..first_range.start));
                     });
                 }
-                editor.highlight_background(
-                    HighlightKey::Editor,
-                    &ranges,
-                    |_, theme| theme.colors().editor_highlighted_line_background,
-                    cx,
-                );
+                editor.set_occurrences(&ranges, cx);
             }
             MultibufferSelectionMode::All => {
                 editor.change_selections(SelectionEffects::no_scroll().unfold(), window, cx, |selections| {
