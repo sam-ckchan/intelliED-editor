@@ -14,7 +14,6 @@ use git::repository::RepoPath;
 use gpui::AppContext as _;
 use gpui::ClipboardItem;
 use gpui::Entity;
-use gpui::Hsla;
 use gpui::MouseButton;
 use gpui::Pixels;
 use gpui::Rems;
@@ -38,7 +37,6 @@ use ui::prelude::AnyElement;
 use ui::prelude::App;
 use ui::prelude::SharedString;
 use ui::prelude::Window;
-use ui::prelude::div;
 use ui::prelude::h_flex;
 use ui::prelude::rems;
 use workspace::Workspace;
@@ -52,6 +50,7 @@ use crate::commit_view::build_buffer;
 use crate::commit_view::worktree_id_for_repo_path;
 
 const GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED: usize = 20;
+/// The space before the date and after the author.
 const GIT_BLAME_GUTTER_MARGIN: Rems = rems(0.5);
 const GIT_BLAME_GUTTER_GAP: Rems = rems(0.5);
 
@@ -76,82 +75,75 @@ impl BlameRenderer for GitBlameRenderer {
         workspace: WeakEntity<Workspace>,
         editor: Entity<Editor>,
         ix: usize,
-        sha_color: Hsla,
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let date = blame_entry_date(&blame_entry, UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
-        let is_highlighted =
-            editor.read(cx).blame().is_some_and(|blame| blame.read(cx).highlighted_sha() == Some(blame_entry.sha));
 
         Some(
-            div()
-                .mr_2()
-                .child(
-                    h_flex()
-                        .id(("blame", ix))
-                        .w_full()
-                        .gap_2()
-                        .font(style.font())
-                        .line_height(style.line_height)
-                        .text_color(cx.theme().status().hint)
-                        .when(is_highlighted, |this| this.bg(cx.theme().colors().element_selected))
-                        .child(div().text_color(sha_color).child(date))
-                        .child(name)
-                        .hover(|style| style.bg(cx.theme().colors().element_hover))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Right, {
-                            let blame_entry = blame_entry.clone();
-                            let editor = editor.clone();
-                            let repository = repository.clone();
-                            let workspace = workspace.clone();
-                            move |event, window, cx| {
-                                cx.stop_propagation();
+            h_flex()
+                .id(("blame", ix))
+                .w_full()
+                .px_1()
+                .gap_2()
+                .font(style.font())
+                .line_height(style.line_height)
+                .text_color(cx.theme().colors().text)
+                .child(date)
+                .child(name)
+                .hover(|style| style.bg(cx.theme().colors().text.opacity(0.15)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Right, {
+                    let blame_entry = blame_entry.clone();
+                    let editor = editor.clone();
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |event, window, cx| {
+                        cx.stop_propagation();
 
-                                deploy_blame_entry_context_menu(
-                                    &blame_entry,
-                                    editor.clone(),
-                                    repository.clone(),
-                                    workspace.clone(),
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                            }
+                        deploy_blame_entry_context_menu(
+                            &blame_entry,
+                            editor.clone(),
+                            repository.clone(),
+                            workspace.clone(),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .on_click({
+                    let blame_entry = blame_entry.clone();
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |_, window, cx| {
+                        CommitView::open_revealing(
+                            blame_entry.sha.to_string(),
+                            repository.downgrade(),
+                            workspace.clone(),
+                            blamed_repo_path(&blame_entry),
+                            window,
+                            cx,
+                        )
+                    }
+                })
+                .when(!editor.read(cx).has_mouse_context_menu(), |el| {
+                    el.hoverable_tooltip(move |_window, cx| {
+                        cx.new(|cx| {
+                            CommitTooltip::blame_entry(
+                                &blame_entry,
+                                details.clone(),
+                                tag_names.clone(),
+                                repository.clone(),
+                                workspace.clone(),
+                                cx,
+                            )
                         })
-                        .on_click({
-                            let blame_entry = blame_entry.clone();
-                            let repository = repository.clone();
-                            let workspace = workspace.clone();
-                            move |_, window, cx| {
-                                CommitView::open_revealing(
-                                    blame_entry.sha.to_string(),
-                                    repository.downgrade(),
-                                    workspace.clone(),
-                                    blamed_repo_path(&blame_entry),
-                                    window,
-                                    cx,
-                                )
-                            }
-                        })
-                        .when(!editor.read(cx).has_mouse_context_menu(), |el| {
-                            el.hoverable_tooltip(move |_window, cx| {
-                                cx.new(|cx| {
-                                    CommitTooltip::blame_entry(
-                                        &blame_entry,
-                                        details.clone(),
-                                        tag_names.clone(),
-                                        repository.clone(),
-                                        workspace.clone(),
-                                        cx,
-                                    )
-                                })
-                                .into()
-                            })
-                        }),
-                )
+                        .into()
+                    })
+                })
                 .into_any(),
         )
     }
@@ -361,11 +353,7 @@ fn existing_blame_editor(
 fn blame_entry_date(blame_entry: &BlameEntry, offset: UtcOffset) -> String {
     static FORMAT: LazyLock<Vec<BorrowedFormatItem<'static>>> =
         LazyLock::new(|| format_description::parse("[day] [month repr:short] [year]").unwrap_or_default());
-    blame_entry
-        .author_offset_date_time()
-        .ok()
-        .and_then(|time| time.to_offset(offset).format(&*FORMAT).ok())
-        .unwrap_or_else(|| "no date".to_string())
+    blame_entry.author_day(offset).and_then(|day| day.format(&*FORMAT).ok()).unwrap_or_else(|| "no date".to_string())
 }
 
 #[cfg(test)]

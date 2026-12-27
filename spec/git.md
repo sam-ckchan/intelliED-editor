@@ -552,8 +552,13 @@ them.
 - "Annotate with Git Blame" (IntelliJ's name) is in the menu of a right click in the gutter and in the text,
   next to "View File History". While the annotations show, both offer "Close Annotations", as does the menu of
   an annotation; Escape closes them too. Not a "Git" submenu as in IntelliJ: menus here are flat.
-- The column shows the day and the author, as in IntelliJ, the day in the commit's colour so that lines of one
-  commit stand out. Hash, email and message are in the tooltip; a click opens the commit at the file.
+- The column shows the day and the author, as in IntelliJ, on a background that shows its age: one blue,
+  strong for the newest day in the file and fading to a faint tint of the editor's background for the oldest
+  (`Palette::blame_newest`, `blame_oldest`). The steps are even, one per distinct day in the file, not by real
+  time, so one very old line doesn't leave the rest the same; lines of one day share a colour, whatever their
+  commit. A file with a single day is all in the newest colour. Uncommitted lines keep the plain background, a
+  wrapped line is coloured on all its rows, and the current line and hover lighten (light theme: darken) the
+  colour. Hash, email and message are in the tooltip; a click opens the commit at the file.
 - The item is disabled for files without a committed version: outside a repository, without any commit,
   untracked or newly added. Where the status doesn't tell (an ignored file), a message says that no line is
   committed and the annotations close.

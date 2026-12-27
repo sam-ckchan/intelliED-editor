@@ -34,8 +34,7 @@ settings are removed.
 
 There is no player concept: the theme has one `CursorColors` (cursor and
 selection), greyed out in read-only editors. Every rendered selection is the
-local user's, so cursors carry no collaborator name label. Places that need several distinct colors (git blame, Mermaid diagrams, debug
-ranges) use the theme's `accents` palette.
+local user's, so cursors carry no collaborator name label. Places that need several distinct colors (the Git graph, Mermaid diagrams, indent guides) use the theme's `accents` palette.
 
 No usage events, activity metrics, machine identifiers, remote telemetry forwarding,
 hang reports, or automatic crash uploads are collected or sent. Telemetry settings,

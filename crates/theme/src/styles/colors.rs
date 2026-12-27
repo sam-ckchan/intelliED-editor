@@ -293,6 +293,10 @@ pub struct ThemeColors {
     pub version_control_ignored: Hsla,
     /// A remote branch's label in the commit log.
     pub version_control_remote_branch: Hsla,
+    /// The background of the newest day in a file's blame column.
+    pub blame_newest: Hsla,
+    /// The background of the oldest day in a file's blame column.
+    pub blame_oldest: Hsla,
     /// Represents an added word in a word diff.
     pub version_control_word_added: Hsla,
     /// Represents a deleted word in a word diff.
@@ -427,6 +431,11 @@ impl ThemeColors {
     /// Outline or insertion bar marking a drag-and-drop target.
     pub const fn drop_target_border(&self) -> Hsla {
         self.text_accent
+    }
+
+    /// The background of a day in the blame column, from 0 (the file's newest) to 1 (its oldest).
+    pub fn blame_age(&self, age: f32) -> Hsla {
+        self.blame_newest.blend(self.blame_oldest.opacity(age))
     }
 
     pub fn color(&self, field: ThemeColorField) -> Hsla {

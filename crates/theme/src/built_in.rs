@@ -123,6 +123,10 @@ pub struct Palette {
     pub vcs_ignored: u32,
     pub vcs_conflict: u32,
     pub vcs_remote_branch: u32,
+    /// Backgrounds of the blame column (no OpenIDEA token), from the newest day to the oldest: one
+    /// hue, from strong to a faint tint of `island`. `fg_strong` has to be readable on both.
+    pub blame_newest: u32,
+    pub blame_oldest: u32,
     // The editor colour scheme.
     pub fg_editor: u32,
     pub fg_whitespace: u32,
@@ -192,6 +196,8 @@ pub const DARK: Palette = Palette {
     vcs_ignored: 0x848504,
     vcs_conflict: 0xd5756c,
     vcs_remote_branch: 0xb78cf2,
+    blame_newest: 0x1c4680,
+    blame_oldest: 0x2d333c,
     fg_editor: 0xa9b7c6,
     fg_whitespace: 0x606060,
     fg_inlay: 0x787878,
@@ -258,6 +264,8 @@ pub const LIGHT: Palette = Palette {
     vcs_ignored: 0x8c4f00,
     vcs_conflict: 0xde1b2e,
     vcs_remote_branch: 0x8250c4,
+    blame_newest: 0x73a9fb,
+    blame_oldest: 0xf0f5fd,
     fg_editor: 0x080808,
     fg_whitespace: 0xb5b7bd,
     fg_inlay: 0x73767c,
@@ -324,6 +332,8 @@ pub const DARK_HIGH_CONTRAST: Palette = Palette {
     vcs_ignored: 0xe5b48c,
     vcs_conflict: 0xff8f8a,
     vcs_remote_branch: 0xcdaaff,
+    blame_newest: 0x1c53b8,
+    blame_oldest: 0x0b1424,
     fg_editor: 0xe3e4e8,
     fg_whitespace: 0x8b8e95,
     fg_inlay: 0xccced3,
@@ -521,6 +531,8 @@ pub fn theme_colors(p: &Palette) -> ThemeColors {
         version_control_conflict: color(p.vcs_conflict),
         version_control_ignored: color(p.vcs_ignored),
         version_control_remote_branch: color(p.vcs_remote_branch),
+        blame_newest: color(p.blame_newest),
+        blame_oldest: color(p.blame_oldest),
         version_control_word_added: color(shade(p.vcs_added, -50)),
         version_control_word_deleted: color(shade(p.danger, -50)),
         version_control_conflict_marker_ours: color(p.vcs_added).alpha(0.125),
@@ -786,6 +798,33 @@ mod tests {
             // lowest).
             assert!((colors.text.l - colors.editor_background.l).abs() > 0.5, "{variant:?}");
             assert!((colors.editor_foreground.l - colors.editor_background.l).abs() > 0.5, "{variant:?}");
+        }
+    }
+
+    #[test]
+    fn test_blame_ages_fade_behind_readable_text() {
+        // WCAG relative luminance and contrast.
+        let luminance = |color: Hsla| {
+            let rgba = Rgba::from(color);
+            let [r, g, b] = [rgba.r, rgba.g, rgba.b].map(|channel| ((channel + 0.055) / 1.055).powf(2.4));
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let contrast = |a: Hsla, b: Hsla| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (variant, minimum) in [(Variant::Dark, 4.5), (Variant::Light, 4.5), (Variant::DarkHighContrast, 7.)] {
+            let theme = build(variant);
+            let colors = theme.colors();
+            let ages = [0., 0.25, 0.5, 0.75, 1.].map(|age| colors.blame_age(age));
+            for age in ages {
+                assert!(contrast(colors.text, age) >= minimum, "{variant:?} {}", contrast(colors.text, age));
+            }
+            // Fades towards the editor's background, but never into it.
+            let strengths = ages.map(|age| contrast(age, colors.editor_background));
+            assert!(strengths.is_sorted_by(|newer, older| newer > older), "{variant:?} {strengths:?}");
+            assert!(strengths[0] > 1.5 && (1.05..1.2).contains(&strengths[4]), "{variant:?} {strengths:?}");
+            assert!((colors.blame_newest.h - colors.blame_oldest.h).abs() < 0.02, "{variant:?}");
         }
     }
 

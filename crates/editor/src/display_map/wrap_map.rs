@@ -1113,7 +1113,7 @@ impl Iterator for WrapRows<'_> {
 
         Some(if soft_wrapped {
             RowInfo {
-                buffer_id: None,
+                buffer_id: buffer_row.buffer_id,
                 buffer_row: None,
                 multibuffer_row: None,
                 diff_status,

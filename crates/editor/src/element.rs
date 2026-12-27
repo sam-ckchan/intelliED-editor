@@ -26,7 +26,6 @@ use std::time::Instant;
 
 use buffer_diff::DiffHunkStatus;
 use buffer_diff::DiffHunkStatusKind;
-use git::Oid;
 use git::blame::BlameEntry;
 use gpui::Action;
 use gpui::Along;
@@ -204,6 +203,7 @@ use crate::display_map::ToDisplayPoint;
 use crate::git::blame::BlameRenderer;
 use crate::git::blame::GitBlame;
 use crate::git::blame::GlobalBlameRenderer;
+use crate::git::blame::RowBlame;
 use crate::hover_popover::HOVER_POPOVER_GAP;
 use crate::hover_popover::MIN_POPOVER_CHARACTER_WIDTH;
 use crate::hover_popover::MIN_POPOVER_LINE_HEIGHT;
@@ -1587,10 +1587,11 @@ impl EditorElement {
         start_row: DisplayRow,
         line_height: Pixels,
         gutter_hitbox: &Hitbox,
-        max_width: Option<Pixels>,
+        width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Vec<AnyElement>> {
+    ) -> Option<BlameLayout> {
+        let width = width?;
         if !self.editor.update(cx, |editor, cx| editor.render_git_blame_gutter(cx)) {
             return None;
         }
@@ -1599,45 +1600,47 @@ impl EditorElement {
         let workspace = self.editor.read(cx).workspace()?;
         let blamed_rows: Vec<_> = blame.update(cx, |blame, cx| blame.blame_for_rows(buffer_rows, cx).collect());
 
-        let width = if let Some(max_width) = max_width {
-            AvailableSpace::Definite(max_width)
-        } else {
-            AvailableSpace::MaxContent
-        };
-        let start_x = em_width;
-
-        let mut last_used_color: Option<(Hsla, Oid)> = None;
         let blame_renderer = cx.global::<GlobalBlameRenderer>().0.clone();
 
-        let shaped_lines = blamed_rows
-            .into_iter()
-            .enumerate()
-            .filter_map(|(ix, blame_entry)| {
-                let (buffer_id, blame_entry) = blame_entry?;
-                let mut element = render_blame_entry(
-                    ix,
-                    &blame,
-                    blame_entry,
-                    &self.style,
-                    &mut last_used_color,
-                    self.editor.clone(),
-                    workspace.clone(),
-                    buffer_id,
-                    &*blame_renderer,
-                    window,
-                    cx,
-                )?;
+        let mut layout = BlameLayout::default();
+        for (ix, row) in blamed_rows.into_iter().enumerate() {
+            let Some(RowBlame { age, is_highlighted, entry }) = row else {
+                continue;
+            };
+            let display_row = DisplayRow(start_row.0 + ix as u32);
+            let start_y = line_height * (display_row.as_f64() - scroll_position.y) as f32;
+            let origin = gutter_hitbox.origin + point(em_width, start_y);
+            let bounds = Bounds::new(origin, size(width, line_height));
+            let colors = cx.theme().colors();
+            let mut color = colors.blame_age(age);
+            if is_highlighted {
+                color = color.blend(colors.element_selected);
+            }
+            layout.backgrounds.push((display_row, bounds, color));
 
-                let start_y = line_height * (DisplayRow(start_row.0 + ix as u32).as_f64() - scroll_position.y) as f32;
-                let absolute_offset = gutter_hitbox.origin + point(start_x, start_y);
+            let Some((buffer_id, blame_entry)) = entry else {
+                continue;
+            };
+            let element = render_blame_entry(
+                ix,
+                &blame,
+                blame_entry,
+                &self.style,
+                self.editor.clone(),
+                workspace.clone(),
+                buffer_id,
+                &*blame_renderer,
+                window,
+                cx,
+            );
+            if let Some(mut element) = element {
+                let available = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
+                element.prepaint_as_root(origin, available, window, cx);
+                layout.entries.push(element);
+            }
+        }
 
-                element.prepaint_as_root(absolute_offset, size(width, AvailableSpace::MinContent), window, cx);
-
-                Some(element)
-            })
-            .collect();
-
-        Some(shaped_lines)
+        Some(layout)
     }
 
     fn layout_indent_guides(
@@ -4003,13 +4006,20 @@ impl EditorElement {
     }
 
     fn paint_blamed_display_rows(&self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
-        let Some(blamed_display_rows) = layout.blamed_display_rows.take() else {
+        let Some(blame) = layout.blamed_display_rows.take() else {
             return;
         };
 
         window.paint_layer(layout.gutter_hitbox.bounds, |window| {
-            for mut blame_element in blamed_display_rows {
-                blame_element.paint(window, cx);
+            let current_line = cx.theme().colors().text.opacity(CURRENT_LINE_BLAME_OPACITY);
+            for (row, bounds, mut color) in blame.backgrounds {
+                if layout.active_rows.get(&row).is_some_and(|spec| !spec.selection) {
+                    color = color.blend(current_line);
+                }
+                window.paint_quad(fill(bounds, color));
+            }
+            for mut entry in blame.entries {
+                entry.paint(window, cx);
             }
         })
     }
@@ -4650,7 +4660,6 @@ fn render_blame_entry(
     blame: &Entity<GitBlame>,
     blame_entry: BlameEntry,
     style: &EditorStyle,
-    last_used_color: &mut Option<(Hsla, Oid)>,
     editor: Entity<Editor>,
     workspace: Entity<Workspace>,
     buffer: BufferId,
@@ -4658,19 +4667,6 @@ fn render_blame_entry(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let index: u32 = blame_entry.sha.into();
-    let mut sha_color = cx.theme().accents().color_for_index(index);
-
-    // If the last color we used is the same as the one we get for this line, but
-    // the commit SHAs are different, then we try again to get a different color.
-    if let Some((color, sha)) = *last_used_color
-        && sha != blame_entry.sha
-        && color == sha_color
-    {
-        sha_color = cx.theme().accents().color_for_index(index + 1);
-    }
-    last_used_color.replace((sha_color, blame_entry.sha));
-
     let blame = blame.read(cx);
     let details = blame.details_for_entry(buffer, &blame_entry);
     let tag_names = blame.tag_names_for_entry(buffer, &blame_entry);
@@ -4684,11 +4680,20 @@ fn render_blame_entry(
         workspace.downgrade(),
         editor,
         ix,
-        sha_color,
         window,
         cx,
     )
 }
+
+/// The column of "Annotate with Git Blame".
+#[derive(Default)]
+struct BlameLayout {
+    backgrounds: Vec<(DisplayRow, Bounds<Pixels>, Hsla)>,
+    entries: Vec<AnyElement>,
+}
+
+/// How much of the text colour lightens (or darkens) the current line's blame background.
+const CURRENT_LINE_BLAME_OPACITY: f32 = 0.08;
 
 /// Height of a minimap text block, as a share of the minimap line height.
 const MINIMAP_BLOCK_HEIGHT: f32 = 0.6;
@@ -6849,7 +6854,7 @@ pub struct EditorLayout {
     line_elements: SmallVec<[AnyElement; 1]>,
     line_numbers: Arc<FxHashMap<MultiBufferRow, LineNumberLayout>>,
     display_hunks: Vec<(DisplayDiffHunk, Option<Hitbox>)>,
-    blamed_display_rows: Option<Vec<AnyElement>>,
+    blamed_display_rows: Option<BlameLayout>,
     inline_diagnostics: FxHashMap<DisplayRow, AnyElement>,
     point_diagnostic_underline_offset: Pixels,
     inline_code_actions: Option<AnyElement>,

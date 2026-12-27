@@ -845,7 +845,8 @@ impl Editor {
                     )
                     .next()
             })
-            .flatten()?;
+            .flatten()?
+            .entry?;
         let repository = blame.read(cx).repository(cx, buffer.buffer_id())?;
         Some((blame_entry, repository))
     }

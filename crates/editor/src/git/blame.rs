@@ -15,7 +15,6 @@ use gpui::App;
 use gpui::AppContext as _;
 use gpui::Context;
 use gpui::Entity;
-use gpui::Hsla;
 use gpui::Pixels;
 use gpui::SharedString;
 use gpui::Subscription;
@@ -38,6 +37,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use sum_tree::SumTree;
 use text::BufferId;
+use time::Date;
+use time::UtcOffset;
 use workspace::Workspace;
 
 use crate::Editor;
@@ -87,6 +88,46 @@ struct GitBlameBuffer {
     buffer_edits: text::Subscription<usize>,
     commit_details: FxHashMap<Oid, ParsedCommitMessage>,
     commit_tag_names: FxHashMap<Oid, Vec<SharedString>>,
+    days: BlameDays,
+}
+
+/// The distinct days a file's lines were written, newest first.
+#[derive(Debug)]
+struct BlameDays {
+    days: Vec<Date>,
+    offset: UtcOffset,
+}
+
+impl BlameDays {
+    fn new(entries: &[BlameEntry], offset: UtcOffset) -> Self {
+        let mut days = entries.iter().filter_map(|entry| entry.author_day(offset)).collect::<Vec<_>>();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        days.dedup();
+        Self { days, offset }
+    }
+
+    /// From 0 (the newest day) to 1 (the oldest), in even steps per day: by real time, one very old
+    /// line would leave all the others the same.
+    fn age(&self, entry: &BlameEntry) -> f32 {
+        let day = entry.author_day(self.offset);
+        let Some(index) = day.and_then(|day| self.days.iter().position(|other| *other == day)) else {
+            return 1.;
+        };
+        index as f32 / (self.days.len() - 1).max(1) as f32
+    }
+}
+
+pub struct RowBlame {
+    /// How old the row is among its file's lines, from 0 (the newest day) to 1 (the oldest).
+    pub age: f32,
+    /// Whether the row was written by the commit being viewed.
+    pub is_highlighted: bool,
+    /// `None` on the continuation of a wrapped line.
+    pub entry: Option<(BufferId, BlameEntry)>,
+}
+
+fn local_offset() -> UtcOffset {
+    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
 }
 
 /// Determines where the blame data comes from and whether it is kept up to date.
@@ -143,7 +184,6 @@ pub trait BlameRenderer {
         _: WeakEntity<Workspace>,
         _: Entity<Editor>,
         _: usize,
-        _: Hsla,
         window: &mut Window,
         _: &mut App,
     ) -> Option<AnyElement>;
@@ -184,7 +224,6 @@ impl BlameRenderer for () {
         _: WeakEntity<Workspace>,
         _: Entity<Editor>,
         _: usize,
-        _: Hsla,
         _: &mut Window,
         _: &mut App,
     ) -> Option<AnyElement> {
@@ -285,10 +324,18 @@ impl GitBlame {
             let snapshot = buffer.read(cx).snapshot();
             let buffer_edits = buffer.update(cx, |buffer, _| buffer.subscribe());
             let (commit_details, commit_tag_names) = parse_commit_details(blame.messages, blame.tag_names);
+            let days = BlameDays::new(&blame.entries, local_offset());
             let entries = build_blame_entry_sum_tree(blame.entries, snapshot.max_point().row);
             buffers.insert(
                 snapshot.buffer_id(),
-                GitBlameBuffer { entries, buffer_snapshot: snapshot, buffer_edits, commit_details, commit_tag_names },
+                GitBlameBuffer {
+                    entries,
+                    buffer_snapshot: snapshot,
+                    buffer_edits,
+                    commit_details,
+                    commit_tag_names,
+                    days,
+                },
             );
         }
 
@@ -351,15 +398,21 @@ impl GitBlame {
         &'a mut self,
         rows: &'a [RowInfo],
         cx: &'a mut App,
-    ) -> impl Iterator<Item = Option<(BufferId, BlameEntry)>> + use<'a> {
+    ) -> impl Iterator<Item = Option<RowBlame>> + use<'a> {
+        let highlighted_sha = self.highlighted_sha();
         rows.iter().map(move |info| {
             let buffer_id = info.buffer_id?;
             self.sync(cx, buffer_id);
 
-            let buffer_row = info.buffer_row?;
-            let mut cursor = self.buffers.get(&buffer_id)?.entries.cursor::<u32>(());
-            cursor.seek_forward(&buffer_row, Bias::Right);
-            Some((buffer_id, cursor.item()?.blame.clone()?))
+            let buffer = self.buffers.get(&buffer_id)?;
+            let mut cursor = buffer.entries.cursor::<u32>(());
+            cursor.seek_forward(&info.buffer_row.or(info.wrapped_buffer_row)?, Bias::Right);
+            let entry = cursor.item()?.blame.as_ref()?;
+            Some(RowBlame {
+                age: buffer.days.age(entry),
+                is_highlighted: highlighted_sha == Some(entry.sha),
+                entry: info.buffer_row.map(|_| (buffer_id, entry.clone())),
+            })
         })
     }
 
@@ -564,6 +617,7 @@ impl GitBlame {
                             for (id, snapshot, buffer_edits, blame) in blame {
                                 match blame {
                                     Ok(Some((Blame { entries, messages, tag_names }, committed))) => {
+                                        let days = BlameDays::new(&entries, local_offset());
                                         let entries = build_blame_entry_sum_tree(entries, snapshot.max_point().row);
                                         let (commit_details, commit_tag_names) =
                                             parse_commit_details(messages, tag_names);
@@ -571,7 +625,7 @@ impl GitBlame {
                                             id,
                                             snapshot,
                                             buffer_edits,
-                                            Some(entries),
+                                            Some((entries, days)),
                                             commit_details,
                                             commit_tag_names,
                                             committed,
@@ -601,7 +655,7 @@ impl GitBlame {
                 this.buffers.clear();
                 this.committed.clear();
                 for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names, committed) in all_results {
-                    let Some(entries) = entries else {
+                    let Some((entries, days)) = entries else {
                         continue;
                     };
                     if let Some(committed) = committed {
@@ -615,6 +669,7 @@ impl GitBlame {
                             entries,
                             commit_details,
                             commit_tag_names,
+                            days,
                         },
                     );
                 }
@@ -734,5 +789,30 @@ mod tests {
         let tree = build_blame_entry_sum_tree(Vec::new(), 2);
         assert_eq!(tree.summary().rows, 3);
         assert!(!has_commits(&tree));
+    }
+
+    #[test]
+    fn test_blame_ages_step_evenly_by_day() {
+        let entry = |author_time: i64| {
+            let entry = json!({
+                "sha": "a".repeat(40), "range": 0..1, "original_line_number": 1, "filename": "a",
+                "author_time": author_time, "author_tz": "+0000",
+            });
+            serde_json::from_value::<BlameEntry>(entry).unwrap()
+        };
+        let ages = |times: &[i64]| {
+            let entries = times.iter().map(|time| entry(*time)).collect::<Vec<_>>();
+            let days = BlameDays::new(&entries, UtcOffset::UTC);
+            entries.iter().map(|entry| days.age(entry)).collect::<Vec<_>>()
+        };
+        const DAY: i64 = 24 * 60 * 60;
+        // Two commits of one day, one of the day after, and one of years before.
+        assert_eq!(ages(&[1000 * DAY, 1000 * DAY + 3600, 1001 * DAY, DAY]), [0.5, 0.5, 0., 1.]);
+        // A file with one commit, or with commits of one day, is all new.
+        assert_eq!(ages(&[DAY]), [0.]);
+        assert_eq!(ages(&[DAY, DAY + 1]), [0., 0.]);
+        // The day is the one shown: 23:30 UTC is the day after further east.
+        let east = UtcOffset::from_hms(8, 0, 0).unwrap();
+        assert_eq!(entry(2 * DAY - 1800).author_day(east), entry(2 * DAY).author_day(east));
     }
 }

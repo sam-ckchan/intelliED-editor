@@ -302,6 +302,11 @@ impl BlameEntry {
         Some((sha, RepoPath::new(filename).ok()?))
     }
 
+    /// The day the lines were written, as seen at `offset`.
+    pub fn author_day(&self, offset: UtcOffset) -> Option<time::Date> {
+        Some(self.author_offset_date_time().ok()?.to_offset(offset).date())
+    }
+
     pub fn author_offset_date_time(&self) -> Result<time::OffsetDateTime> {
         if let (Some(author_time), Some(author_tz)) = (self.author_time, &self.author_tz) {
             let format = format_description!("[offset_hour][offset_minute]");
