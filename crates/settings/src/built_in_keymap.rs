@@ -445,10 +445,10 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("alt-shift-enter", "toast::RunAction"),
             KeyBindingSpec::new("cmd-shift-s", "workspace::SaveAs"),
             KeyBindingSpec::new("cmd-shift-n", "workspace::NewWindow"),
-            KeyBindingSpec::new("cmd-1", "project_panel::ToggleFocus"),
+            KeyBindingSpec::new("cmd-1", "project_panel::Toggle"),
             KeyBindingSpec::new("cmd-0", "git_panel::ToggleFocus"),
             KeyBindingSpec::new("cmd-k", "git_panel::ToggleFocus"),
-            KeyBindingSpec::new("cmd-7", "outline_panel::ToggleFocus"),
+            KeyBindingSpec::new("cmd-7", "outline_panel::Toggle"),
             KeyBindingSpec::new("cmd-6", "diagnostics::Deploy"),
             KeyBindingSpec::new("cmd-9", "mode::GitHistory"),
             KeyBindingSpec::new("alt-shift-f12", "mode::Terminal"),
@@ -1069,9 +1069,9 @@ mod tests {
                 .and_then(|binding| binding.action)
         };
         for (keystrokes, action) in [
-            ("cmd-1", "project_panel::ToggleFocus"),
+            ("cmd-1", "project_panel::Toggle"),
             ("cmd-0", "git_panel::ToggleFocus"),
-            ("cmd-7", "outline_panel::ToggleFocus"),
+            ("cmd-7", "outline_panel::Toggle"),
             ("cmd-9", "mode::GitHistory"),
             ("alt-f12", "terminal_panel::ToggleShell"),
             ("cmd-shift-o", "file_finder::Toggle"),

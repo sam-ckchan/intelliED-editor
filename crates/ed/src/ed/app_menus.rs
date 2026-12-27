@@ -34,8 +34,8 @@ pub fn app_menus(_cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Fold All", actions::FoldAll),
         MenuItem::action("Unfold All", actions::UnfoldAll),
         MenuItem::separator(),
-        MenuItem::action("Project Panel", project_panel::ToggleFocus),
-        MenuItem::action("Outline Panel", outline_panel::ToggleFocus),
+        MenuItem::action("Project Panel", project_panel::Toggle),
+        MenuItem::action("Outline Panel", outline_panel::Toggle),
         MenuItem::action("TODO Panel", todo_panel::ToggleFocus),
         MenuItem::action("Terminal Panel", terminal_panel::Toggle),
     ];

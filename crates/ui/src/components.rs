@@ -10,6 +10,7 @@ mod diff_stat;
 mod disclosure;
 mod divider;
 mod dropdown_menu;
+mod expand_collapse;
 mod facepile;
 mod gradient_fade;
 mod group;
@@ -62,6 +63,8 @@ pub use disclosure::*;
 pub use divider::*;
 #[allow(clippy::wildcard_imports)]
 pub use dropdown_menu::*;
+#[allow(clippy::wildcard_imports)]
+pub use expand_collapse::*;
 #[allow(clippy::wildcard_imports)]
 pub use facepile::*;
 #[allow(clippy::wildcard_imports)]

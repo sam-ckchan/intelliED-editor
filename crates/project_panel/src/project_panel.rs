@@ -6400,7 +6400,7 @@ impl Panel for ProjectPanel {
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
-        Box::new(ToggleFocus)
+        Box::new(Toggle)
     }
 
     fn persistent_name() -> &'static str {

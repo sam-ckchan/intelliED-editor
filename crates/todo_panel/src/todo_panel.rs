@@ -76,7 +76,9 @@ pub fn init(cx: &mut App) {
     presets::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<TodoPanel>(window, cx);
+            if !workspace.toggle_panel_focus::<TodoPanel>(window, cx) {
+                workspace.close_panel::<TodoPanel>(window, cx);
+            }
         });
     })
     .detach();
@@ -332,13 +334,8 @@ impl TodoPanel {
         cx.notify();
     }
 
-    fn collapse_all(&mut self, cx: &mut Context<Self>) {
-        // A second click expands them again.
-        self.collapsed = if self.collapsed.len() < self.files.len() {
-            self.files.keys().cloned().collect()
-        } else {
-            BTreeSet::new()
-        };
+    fn set_all_expanded(&mut self, expand: bool, cx: &mut Context<Self>) {
+        self.collapsed = if expand { BTreeSet::new() } else { self.files.keys().cloned().collect() };
         self.update_rows(cx);
     }
 
@@ -592,25 +589,27 @@ impl Panel for TodoPanel {
     }
 
     fn render_header_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let button = |id: &'static str, icon: IconName, tooltip: &'static str| {
-            IconButton::new(id, icon)
-                .icon_size(IconSize::Small)
-                .icon_color(Color::Muted)
-                .tooltip(Tooltip::text(tooltip))
-        };
+        let panel = cx.weak_entity();
+        let folding = ui::expand_collapse_buttons(move |expand, _, cx| {
+            panel.update(cx, |panel, cx| panel.set_all_expanded(expand, cx)).ok();
+        });
         Some(
             h_flex()
                 .gap_0p5()
                 .child(
-                    button("todo-refresh", IconName::RotateCw, "Refresh")
+                    IconButton::new("todo-refresh", IconName::RotateCw)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text("Refresh"))
                         .on_click(cx.listener(|this, _, _, cx| this.scan_all(Duration::ZERO, cx))),
                 )
-                .child(
-                    button("todo-collapse-all", IconName::ChevronDownUp, "Collapse or Expand All")
-                        .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-                )
+                .children(folding.map(|button| button.icon_color(Color::Muted)))
                 .into_any_element(),
         )
+    }
+
+    fn has_hide_button(&self) -> bool {
+        false
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
@@ -651,6 +650,8 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], Row::File { path: file("a", 0).0, count: 2, collapsed: true });
         assert!(matches!(&rows[2], Row::Item { path, .. } if *path == file("b", 0).0));
+        let rows = super::rows(&files, &files.keys().cloned().collect());
+        assert!(rows.len() == 2 && rows.iter().all(|row| matches!(row, Row::File { .. })));
     }
 
     #[test]

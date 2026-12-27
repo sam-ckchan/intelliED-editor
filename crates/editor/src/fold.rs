@@ -296,6 +296,15 @@ impl Editor {
         self.fold_at_level(&actions::FoldAtLevel(9), window, cx);
     }
 
+    /// Folds each file of a view on several to its header, or opens them all.
+    pub fn fold_all_files(&mut self, folded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if folded {
+            self.fold_all(&actions::FoldAll, window, cx);
+        } else {
+            self.unfold_all(&actions::UnfoldAll, window, cx);
+        }
+    }
+
     pub fn fold_all(&mut self, _: &actions::FoldAll, window: &mut Window, cx: &mut Context<Self>) {
         if self.buffer.read(cx).is_singleton() {
             let mut fold_ranges = Vec::new();

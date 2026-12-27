@@ -94,7 +94,6 @@ use crate::file_grouping::ChangedFile;
 use crate::file_grouping::FileGroup;
 use crate::file_grouping::FileGrouping;
 use crate::file_grouping::Modules;
-use crate::file_grouping::expand_collapse_buttons;
 use crate::file_grouping::file_count_label;
 use crate::file_grouping::find_modules;
 use crate::file_grouping::group_files;
@@ -1015,7 +1014,7 @@ impl CommitDetailsPanel {
 
         let folder_buttons = is_tree_view.then(|| {
             let panel = cx.weak_entity();
-            expand_collapse_buttons(move |expand, _, cx| {
+            ui::expand_collapse_buttons(move |expand, _, cx| {
                 panel.update(cx, |panel, cx| panel.set_all_expanded(expand, cx)).ok();
             })
         });

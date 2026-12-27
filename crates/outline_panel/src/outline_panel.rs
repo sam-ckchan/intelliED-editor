@@ -213,6 +213,8 @@ pub struct OutlinePanel {
     collapsed_entries: FxHashSet<CollapsedEntry>,
     unfolded_dirs: FxHashMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
     selected_entry: SelectedEntry,
+    /// The symbol that the caret is in, as last shown.
+    followed_outline: Option<Range<Anchor>>,
     active_item: Option<ActiveItem>,
     _subscriptions: Vec<Subscription>,
     new_entries_for_fs_update: FxHashSet<BufferId>,
@@ -1057,6 +1059,7 @@ impl OutlinePanel {
                 collapsed_entries: FxHashSet::default(),
                 unfolded_dirs: FxHashMap::default(),
                 selected_entry: SelectedEntry::None,
+                followed_outline: None,
                 context_menu: None,
                 active_item: None,
                 new_entries_for_fs_update: FxHashSet::default(),
@@ -1859,7 +1862,7 @@ impl OutlinePanel {
         self.reveal_selection_task = cx.spawn_in(window, async move |outline_panel, cx| {
             cx.background_executor().timer(UPDATE_DEBOUNCE).await;
             outline_panel.update_in(cx, |outline_panel, window, cx| {
-                let Some(entry) = outline_panel.location_for_editor_selection(&editor, window, cx) else {
+                let Some(mut entry) = outline_panel.location_for_editor_selection(&editor, window, cx) else {
                     outline_panel.selected_entry = SelectedEntry::None;
                     cx.notify();
                     return;
@@ -1891,6 +1894,11 @@ impl OutlinePanel {
                         });
                     }
                 }
+                if let PanelEntry::Outline(OutlineEntry::Outline(outline)) = &entry
+                    && let Some(visible) = outline_panel.follow_outline(&outline.clone(), buffer_id, cx)
+                {
+                    entry = PanelEntry::Outline(OutlineEntry::Outline(visible));
+                }
                 let file_path = outline_panel.fs_entries.iter().find_map(|entry| match entry {
                     FsEntry::File(file) if file.buffer_id == buffer_id => {
                         Some(ProjectPath { worktree_id: file.worktree_id, path: file.entry.path.clone() })
@@ -1918,6 +1926,26 @@ impl OutlinePanel {
             })?;
             anyhow::Ok(())
         });
+    }
+
+    /// As in IntelliJ, opens what `outline` is folded into when the caret gets there. Folded
+    /// again while the caret stays in it, it remains so, and the folded symbol is returned.
+    fn follow_outline(&mut self, outline: &Outline, buffer_id: BufferId, cx: &App) -> Option<Outline> {
+        let snapshot = self.buffer_snapshot_for_id(buffer_id, cx)?;
+        let moved = self.followed_outline.as_ref() != Some(&outline.range);
+        self.followed_outline = Some(outline.range.clone());
+        let outlines: Vec<_> = self.buffers.get(&buffer_id)?.iter_outlines().collect();
+        let mut folded = enclosing_outlines(&outlines, outline, &snapshot)
+            .filter(|outer| self.collapsed_entries.contains(&CollapsedEntry::Outline(outer.range.clone())))
+            .cloned()
+            .collect::<Vec<_>>();
+        if moved {
+            for outer in folded {
+                self.collapsed_entries.remove(&CollapsedEntry::Outline(outer.range));
+            }
+            return None;
+        }
+        (!folded.is_empty()).then(|| folded.swap_remove(0))
     }
 
     fn render_excerpt(
@@ -2001,7 +2029,8 @@ impl OutlinePanel {
             })
             .copied()
             .unwrap_or(false);
-        let is_expanded = !self.collapsed_entries.contains(&CollapsedEntry::Outline(outline.range.clone()));
+        let is_expanded = self.query(cx).is_some()
+            || !self.collapsed_entries.contains(&CollapsedEntry::Outline(outline.range.clone()));
 
         let icon = if has_children {
             self.chevron_toggle(
@@ -2707,7 +2736,8 @@ impl OutlinePanel {
         self.cached_entries_update_pending = None;
         self.reveal_selection_task = Task::ready(Ok(()));
         self.filter_editor.update(cx, |editor, cx| editor.clear(window, cx));
-        self.collapsed_entries.clear();
+        // Folded symbols stay folded for when the file shows again.
+        self.collapsed_entries.retain(|entry| matches!(entry, CollapsedEntry::Outline(_)));
         self.unfolded_dirs.clear();
         self.active_item = None;
         self.fs_entries.clear();
@@ -3788,6 +3818,11 @@ impl OutlinePanel {
                 children_to_cache: Vec::new(),
             })
             .collect::<Vec<_>>();
+        // A search also finds what is folded.
+        let collapsed_entries = &self.collapsed_entries;
+        let is_folded = |outline: &Outline| {
+            query.is_none() && collapsed_entries.contains(&CollapsedEntry::Outline(outline.range.clone()))
+        };
         let expanded_excerpts = excerpts.iter().filter(|excerpt| excerpt.expanded).count();
         if expanded_excerpts > 0 {
             let children = self.outline_children_cache.entry(buffer_id).or_default();
@@ -3813,7 +3848,7 @@ impl OutlinePanel {
                     .map(|outline| IndexedOutline {
                         outline,
                         ranked_range: rank(outline.range.start)..rank(outline.range.end),
-                        collapsed: self.collapsed_entries.contains(&CollapsedEntry::Outline(outline.range.clone())),
+                        collapsed: is_folded(outline),
                     })
                     .collect::<Vec<_>>();
                 for excerpt in excerpts.iter_mut().filter(|excerpt| excerpt.expanded) {
@@ -3852,10 +3887,7 @@ impl OutlinePanel {
                             continue;
                         }
                         excerpt.visible.push(outline);
-                        collapsed_ancestor = self
-                            .collapsed_entries
-                            .contains(&CollapsedEntry::Outline(outline.range.clone()))
-                            .then_some(outline);
+                        collapsed_ancestor = is_folded(outline).then_some(outline);
                     }
                 }
             }
@@ -4318,11 +4350,31 @@ impl Panel for OutlinePanel {
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
-        Box::new(ToggleFocus)
+        Box::new(Toggle)
     }
 
     fn starts_open(&self, _window: &Window, _: &App) -> bool {
         self.active
+    }
+
+    fn render_header_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = cx.weak_entity();
+        let buttons = ui::expand_collapse_buttons(move |expand, window, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    if expand {
+                        panel.expand_all_entries(&ExpandAllEntries, window, cx);
+                    } else {
+                        panel.collapse_all_entries(&CollapseAllEntries, window, cx);
+                    }
+                })
+                .ok();
+        });
+        Some(h_flex().gap_0p5().children(buttons.map(|button| button.icon_color(Color::Muted))).into_any_element())
+    }
+
+    fn has_hide_button(&self) -> bool {
+        false
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4638,6 +4690,20 @@ impl GenerationState {
     }
 }
 
+/// The outlines around `inner`, outermost first.
+fn enclosing_outlines<'a>(
+    outlines: &[&'a Outline],
+    inner: &Outline,
+    snapshot: &language::TextBufferSnapshot,
+) -> impl Iterator<Item = &'a Outline> {
+    let start = inner.range.start;
+    outlines.iter().copied().filter(move |outer| {
+        outer.depth < inner.depth
+            && outer.range.start.cmp(&start, snapshot).is_le()
+            && outer.range.end.cmp(&start, snapshot).is_gt()
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -4646,7 +4712,42 @@ mod tests {
     use gpui::Hsla;
 
     use super::HighlightStyle;
+    use super::Outline;
     use super::color_only_highlights;
+    use super::enclosing_outlines;
+
+    #[test]
+    fn test_enclosing_outlines() {
+        let source = "class A { class B { fn c() {} } fn d() {} }";
+        let buffer = language::TextBuffer::new(super::BufferId::new(1).unwrap(), source);
+        let snapshot = buffer.snapshot();
+        let outline = |text: &str, depth| {
+            let start = source.find(text).unwrap();
+            let range = snapshot.anchor_after(start)..snapshot.anchor_before(start + text.len());
+            Outline {
+                depth,
+                range: range.clone(),
+                selection_range: range.clone(),
+                source_range_for_text: range,
+                text: text.to_string().into(),
+                highlight_ranges: vec![],
+                name_ranges: vec![],
+                body_range: None,
+                annotation_range: None,
+            }
+        };
+        let class_a = outline(source, 0);
+        let class_b = outline("class B { fn c() {} }", 1);
+        let function_c = outline("fn c() {}", 2);
+        let function_d = outline("fn d() {}", 1);
+        let all = [&class_a, &class_b, &function_c, &function_d];
+        let around = |inner| {
+            enclosing_outlines(&all, inner, snapshot).map(|outline| outline.text.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(around(&function_c), [source, "class B { fn c() {} }"]);
+        assert_eq!(around(&function_d), [source]);
+        assert!(around(&class_a).is_empty());
+    }
 
     #[test]
     fn test_color_only_highlights_drops_weight_and_style() {

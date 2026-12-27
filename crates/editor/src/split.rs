@@ -10,7 +10,6 @@ use buffer_diff::DiffHunkStatus;
 use gpui::Action;
 use gpui::AnyElement;
 use gpui::AppContext as _;
-use gpui::ClickEvent;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::Focusable;
@@ -78,8 +77,6 @@ use crate::DiffHunkRenderer;
 use crate::Editor;
 use crate::EditorEvent;
 use crate::ToggleSoftWrap;
-use crate::actions::FoldAll;
-use crate::actions::UnfoldAll;
 use crate::display_map::Companion;
 use crate::display_map::CompanionExcerptPatch;
 use crate::element::SplitSide;
@@ -450,18 +447,12 @@ impl DiffStyleControls {
         });
     }
 
-    fn fold_files(&self, folded: bool) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    fn fold_files(&self) -> impl Fn(bool, &mut Window, &mut App) + 'static {
         let splittable_editor = self.splittable_editor.downgrade();
-        move |_, window, cx| {
+        move |expand, window, cx| {
             splittable_editor
                 .update(cx, |editor, cx| {
-                    editor.rhs_editor.update(cx, |editor, cx| {
-                        if folded {
-                            editor.fold_all(&FoldAll, window, cx);
-                        } else {
-                            editor.unfold_all(&UnfoldAll, window, cx);
-                        }
-                    });
+                    editor.rhs_editor.update(cx, |editor, cx| editor.fold_all_files(!expand, window, cx));
                 })
                 .ok();
         }
@@ -514,18 +505,8 @@ impl RenderOnce for DiffStyleControls {
                     }),
             )
             .when(has_file_headers, |this| {
-                this.child(
-                    IconButton::new("diff-expand-all", IconName::ChevronUpDown)
-                        .shape(ui::IconButtonShape::Square)
-                        .tooltip(Tooltip::text("Expand All"))
-                        .on_click(self.fold_files(false)),
-                )
-                .child(
-                    IconButton::new("diff-collapse-all", IconName::ChevronDownUp)
-                        .shape(ui::IconButtonShape::Square)
-                        .tooltip(Tooltip::text("Collapse All"))
-                        .on_click(self.fold_files(true)),
-                )
+                let buttons = ui::expand_collapse_buttons(self.fold_files());
+                this.children(buttons.map(|button| button.shape(ui::IconButtonShape::Square)))
             })
     }
 }
