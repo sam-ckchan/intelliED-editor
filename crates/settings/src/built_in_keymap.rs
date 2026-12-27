@@ -162,6 +162,8 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
         Some("Editor && mode == full"),
         true,
         [
+            // Before `shift-f6`, so that menus keep showing IntelliJ's shortcut.
+            KeyBindingSpec::new("ctrl-n", "editor::Rename"),
             KeyBindingSpec::new("shift-enter", "editor::Newline"),
             KeyBindingSpec::new("enter", "editor::Newline"),
             KeyBindingSpec::new("cmd-enter", "editor::NewlineBelow"),
@@ -1087,6 +1089,36 @@ mod tests {
         }
         assert_eq!(bound("Editor && mode == full", "alt-enter"), Some("editor::ToggleCodeActions"));
         assert_eq!(bound("Workspace && workspace_mode == git_history", "cmd-9"), Some("mode::Editor"));
+    }
+
+    #[test]
+    fn test_ctrl_n_renames_in_code_editors_only() {
+        let keymap = keymap();
+        let position = |context: Option<&str>, keystrokes: &str, action: &str| {
+            keymap
+                .iter()
+                .position(|binding| {
+                    binding.context == context && binding.keystrokes == keystrokes && binding.action == Some(action)
+                })
+                .unwrap_or_else(|| panic!("{context:?} binds {keystrokes} to {action}"))
+        };
+        let menu = position(None, "ctrl-n", "menu::SelectNext");
+        let any_editor = position(Some("Editor"), "ctrl-n", "editor::MoveDown");
+        let code_editor = position(Some("Editor && mode == full"), "ctrl-n", "editor::Rename");
+        let shift_f6 = position(Some("Editor"), "shift-f6", "editor::Rename");
+        let completions = position(
+            Some("Editor && (showing_code_actions || showing_completions)"),
+            "ctrl-n",
+            "editor::ContextMenuNext",
+        );
+        // In one context the last binding wins, and menus show the last one of an action.
+        assert!(menu < any_editor && any_editor < code_editor && code_editor < shift_f6 && shift_f6 < completions);
+        assert!(
+            keymap
+                .iter()
+                .filter(|binding| binding.keystrokes == "ctrl-n")
+                .all(|binding| { !binding.context.is_some_and(|context| context.contains("Terminal")) })
+        );
     }
 
     #[test]

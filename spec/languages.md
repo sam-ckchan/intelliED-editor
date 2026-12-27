@@ -263,6 +263,11 @@
   - Format Selections formats the whole buffer and keeps only edits that overlap
     the selections.
   - As with other `"auto"` formatters, Biome failures are logged and not shown to the user.
+- Rename (`shift-f6`, or `ctrl-n` in a code editor) needs a language server that supports it, so not Java. It changes
+  every usage in the project, also in files that aren't open. A rename beyond the current file opens a tab with all
+  the edits: saving that tab writes every file, one undo there takes the whole rename back. When nothing can be renamed,
+  a notification gives the reason: no server for the language, server not running or still loading, read-only file, or
+  the server's own words.
 - External library sources (e.g. dependency crates) open as library worktrees,
   see "External libraries" in `project-panel.md`. Each language recognizes its
   own library paths through a `LibraryProvider` registered by the `languages`

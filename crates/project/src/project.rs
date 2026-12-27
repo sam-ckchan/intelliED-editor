@@ -320,6 +320,28 @@ impl ProjectPath {
     }
 }
 
+/// `can_rename` is whether a running server renames symbols, `None` when no server runs.
+fn rename_unavailable_message(language: Option<&str>, has_server: bool, can_rename: Option<bool>) -> String {
+    let language = language.unwrap_or("this file");
+    match can_rename {
+        Some(true) => "There is no symbol to rename at the cursor".into(),
+        Some(false) => format!("The language server for {language} can't rename symbols"),
+        None if has_server => {
+            format!("The language server for {language} isn't running yet, so nothing can be renamed")
+        }
+        None => format!("There is no language server for {language}, so nothing can be renamed"),
+    }
+}
+
+/// Puts the server's own reason in the message: notifications only show the outermost one.
+fn rename_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<lsp::ResponseError>().is_some_and(lsp::ResponseError::is_request_denied) {
+        anyhow!("The language server is still loading the project, so nothing can be renamed yet")
+    } else {
+        anyhow!("Can't rename: {}", error.root_cause())
+    }
+}
+
 #[derive(Debug, Default)]
 pub enum PrepareRenameResponse {
     Success {
@@ -1905,6 +1927,24 @@ impl Project {
         self.lsp_store.update(cx, |lsp_store, cx| lsp_store.apply_code_action_kind(buffers, kind, push_to_history, cx))
     }
 
+    /// Why `prepare_rename` found nothing to rename.
+    pub fn rename_unavailable_message(&self, buffer: &Entity<Buffer>, cx: &mut App) -> String {
+        let language = buffer.read(cx).language().map(|language| language.name());
+        self.lsp_store.update(cx, |lsp_store, cx| {
+            let has_server =
+                language.as_ref().is_some_and(|language| !lsp_store.languages.lsp_adapters(language).is_empty());
+            let can_rename = buffer.update(cx, |buffer, cx| {
+                let running = lsp_store.running_language_servers_for_local_buffer(buffer, cx);
+                running
+                    .map(|(_, server)| {
+                        !matches!(server.capabilities().rename_provider, None | Some(lsp::OneOf::Left(false)))
+                    })
+                    .reduce(|a, b| a || b)
+            });
+            rename_unavailable_message(language.as_ref().map(|language| language.as_ref()), has_server, can_rename)
+        })
+    }
+
     pub fn prepare_rename<T: ToPointUtf16>(
         &mut self,
         buffer: Entity<Buffer>,
@@ -1912,7 +1952,8 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<PrepareRenameResponse>> {
         let position = position.to_point_utf16(buffer.read(cx));
-        self.request_lsp(buffer, LanguageServerToQuery::FirstCapable, PrepareRename { position }, cx)
+        let response = self.request_lsp(buffer, LanguageServerToQuery::FirstCapable, PrepareRename { position }, cx);
+        cx.background_spawn(async move { response.await.map_err(rename_error) })
     }
 
     pub fn perform_rename<T: ToPointUtf16>(
@@ -1936,7 +1977,8 @@ impl Project {
         }
         let server_to_query =
             request.language_server_id.map(LanguageServerToQuery::Other).unwrap_or(LanguageServerToQuery::FirstCapable);
-        self.request_lsp(buffer, server_to_query, request, cx)
+        let transaction = self.request_lsp(buffer, server_to_query, request, cx);
+        cx.spawn(async move |_, _| transaction.await.map_err(rename_error))
     }
 
     pub fn on_type_format<T: ToPointUtf16>(
@@ -2735,6 +2777,35 @@ mod tests {
     use std::hash::RandomState;
 
     use super::*;
+
+    #[test]
+    fn test_rename_unavailable_message_names_the_reason() {
+        for (language, has_server, can_rename, message) in [
+            (Some("Java"), false, None, "There is no language server for Java, so nothing can be renamed"),
+            (None, false, None, "There is no language server for this file, so nothing can be renamed"),
+            (Some("Rust"), true, None, "The language server for Rust isn't running yet, so nothing can be renamed"),
+            (Some("JSON"), true, Some(false), "The language server for JSON can't rename symbols"),
+            (Some("Rust"), true, Some(true), "There is no symbol to rename at the cursor"),
+        ] {
+            assert_eq!(rename_unavailable_message(language, has_server, can_rename), message);
+        }
+    }
+
+    #[test]
+    fn test_rename_error_keeps_the_servers_reason() {
+        let failed = |code, message: &str| {
+            let error = anyhow::Error::new(lsp::ResponseError::new(code, message));
+            rename_error(error.context("Rename via rust-analyzer failed")).to_string()
+        };
+        assert_eq!(
+            failed(lsp::ResponseErrorCode::Other(-32602), "Invalid name `a b`: not an identifier"),
+            "Can't rename: Invalid name `a b`: not an identifier"
+        );
+        assert_eq!(
+            failed(lsp::ResponseErrorCode::ContentModified, "content modified"),
+            "The language server is still loading the project, so nothing can be renamed yet"
+        );
+    }
 
     #[test]
     fn document_color_hash_agrees_with_equality_on_signed_zero() {

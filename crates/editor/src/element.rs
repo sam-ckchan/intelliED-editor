@@ -699,6 +699,14 @@ impl EditorElement {
         register_action(editor, window, Editor::spawn_nearest_task);
         register_action(editor, window, Editor::open_selections_in_multibuffer);
         register_action(editor, window, Editor::reload_file);
+        // Also in a read-only file, where it says why nothing can be renamed.
+        register_action(editor, window, |editor, action, window, cx| {
+            if let Some(task) = editor.rename(action, window, cx) {
+                editor.detach_and_notify_err(task, window, cx);
+            } else {
+                cx.propagate();
+            }
+        });
 
         if !editor.read(cx).read_only(cx) {
             register_action(editor, window, Editor::newline);
@@ -826,13 +834,6 @@ impl EditorElement {
             });
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.confirm_code_action(action, window, cx) {
-                    editor.detach_and_notify_err(task, window, cx);
-                } else {
-                    cx.propagate();
-                }
-            });
-            register_action(editor, window, |editor, action, window, cx| {
-                if let Some(task) = editor.rename(action, window, cx) {
                     editor.detach_and_notify_err(task, window, cx);
                 } else {
                     cx.propagate();

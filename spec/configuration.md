@@ -161,7 +161,8 @@ migrator, or Vim/Helix mode.
   forward. Editing: `cmd-d` duplicate line, `cmd-backspace` delete line,
   `alt-up` / `alt-down` extend / shrink selection, `alt-shift-up` / `-down`
   move line, `ctrl-g` add next occurrence, `cmd-/` and `cmd-alt-/` comment,
-  `cmd-alt-l` reformat, `ctrl-alt-o` optimise imports, `shift-f6` rename,
+  `cmd-alt-l` reformat, `ctrl-alt-o` optimise imports, `shift-f6` rename (also
+  `ctrl-n`, see `languages.md`; menus show `shift-f6`),
   `alt-enter` code actions, `ctrl-j` quick documentation, `cmd--` / `cmd-=`
   fold / unfold (with shift: all). Search: `cmd-f`, `cmd-r` replace,
   `cmd-shift-f` find in files, `cmd-shift-r` replace in files. Git: `cmd-k`

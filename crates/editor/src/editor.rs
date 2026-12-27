@@ -330,6 +330,7 @@ use aho_corasick::AhoCorasick;
 use aho_corasick::AhoCorasickBuilder;
 use aho_corasick::BuildError;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use blink_manager::BlinkManager;
 pub use code_actions::CodeActionProvider;
@@ -5753,10 +5754,10 @@ impl Editor {
     pub fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<Result<()>>> {
         use language::ToOffset as _;
 
-        if self.read_only(cx) {
-            return None;
-        }
         let provider = self.semantics_provider.clone()?;
+        if self.read_only(cx) {
+            return Some(Task::ready(Err(anyhow!("This file is read-only, so nothing can be renamed"))));
+        }
         let selection = *self.selections.newest_anchor();
         let cursor = self.rename_target_anchor(&selection, cx);
         let (cursor_buffer, cursor_buffer_position) = self.buffer.read(cx).text_anchor_for_position(cursor, cx)?;
@@ -8224,8 +8225,8 @@ impl SemanticsProvider for WeakEntity<Project> {
         this.update(cx, |project, cx| {
             let buffer = buffer.clone();
             let task = project.prepare_rename(buffer.clone(), position, cx);
-            cx.spawn(async move |_, cx| {
-                Ok(match task.await? {
+            cx.spawn(async move |project, cx| {
+                let target = match task.await? {
                     PrepareRenameResponse::Success { range, language_server_id } => {
                         Some(RenameTarget { range, language_server_id })
                     }
@@ -8244,7 +8245,11 @@ impl SemanticsProvider for WeakEntity<Project> {
                             })
                         })
                     }
-                })
+                };
+                if target.is_none() {
+                    bail!(project.update(cx, |project, cx| project.rename_unavailable_message(&buffer, cx))?);
+                }
+                Ok(target)
             })
         })
     }
