@@ -22,6 +22,7 @@ mod library;
 mod manifest;
 mod outline;
 mod runnable;
+pub mod statements;
 mod syntax_map;
 mod task_context;
 mod text_diff;

@@ -175,6 +175,13 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
             KeyBindingSpec::new("alt-enter", "editor::ToggleCodeActions"),
             KeyBindingSpec::new("cmd-alt-enter", "editor::NewlineAbove"),
             KeyBindingSpec::new("alt-cmd-f", "text_finder::Toggle"),
+            KeyBindingSpec::new("cmd-shift-up", "editor::MoveStatementUp"),
+            KeyBindingSpec::new("cmd-shift-down", "editor::MoveStatementDown"),
+            KeyBindingSpec::new("ctrl-shift-up", "editor::GoToPreviousMethod"),
+            KeyBindingSpec::new("ctrl-shift-down", "editor::GoToNextMethod"),
+            KeyBindingSpec::new("alt-pageup", "editor::AddSelectionAbove").with_input(json!({"skip_soft_wrap": true})),
+            KeyBindingSpec::new("alt-pagedown", "editor::AddSelectionBelow")
+                .with_input(json!({"skip_soft_wrap": true})),
         ],
     );
     add_bindings(
@@ -1119,6 +1126,45 @@ mod tests {
                 .filter(|binding| binding.keystrokes == "ctrl-n")
                 .all(|binding| { !binding.context.is_some_and(|context| context.contains("Terminal")) })
         );
+    }
+
+    #[test]
+    fn test_moving_statements_and_methods_is_for_code_editors() {
+        let keymap = keymap();
+        let actions = |keystrokes: &str| -> Vec<_> {
+            let bindings = keymap.iter().filter(|binding| binding.keystrokes == keystrokes);
+            bindings.filter_map(|binding| Some((binding.context?, binding.action?))).collect()
+        };
+        let (any, code, files) = ("Editor", "Editor && mode == full", "Editor && multibuffer");
+        // The last binding wins. Input fields and views on several files keep selecting.
+        assert_eq!(
+            actions("cmd-shift-up"),
+            [
+                (any, "editor::SelectToBeginning"),
+                (code, "editor::MoveStatementUp"),
+                (files, "editor::SelectToStartOfExcerpt")
+            ]
+        );
+        assert_eq!(
+            actions("cmd-shift-down"),
+            [
+                (any, "editor::SelectToEnd"),
+                (code, "editor::MoveStatementDown"),
+                (files, "editor::SelectToStartOfNextExcerpt")
+            ]
+        );
+        assert_eq!(
+            actions("ctrl-shift-up"),
+            [(any, "editor::SelectToStartOfParagraph"), (code, "editor::GoToPreviousMethod")]
+        );
+        assert_eq!(
+            actions("ctrl-shift-down"),
+            [(any, "editor::SelectToEndOfParagraph"), (code, "editor::GoToNextMethod")]
+        );
+        assert_eq!(actions("alt-shift-up"), [(any, "editor::MoveLineUp")]);
+        assert_eq!(actions("alt-shift-down"), [(any, "editor::MoveLineDown")]);
+        assert_eq!(actions("alt-pageup"), [(code, "editor::AddSelectionAbove")]);
+        assert_eq!(actions("alt-pagedown"), [(code, "editor::AddSelectionBelow")]);
     }
 
     #[test]

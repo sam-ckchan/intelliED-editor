@@ -160,7 +160,10 @@ migrator, or Vim/Helix mode.
   previous problem, `alt-f1` select in Project, `cmd-[` / `cmd-]` back /
   forward. Editing: `cmd-d` duplicate line, `cmd-backspace` delete line,
   `alt-up` / `alt-down` extend / shrink selection, `alt-shift-up` / `-down`
-  move line, `ctrl-g` add next occurrence, `cmd-/` and `cmd-alt-/` comment,
+  move line, `cmd-shift-up` / `-down` move statement and `ctrl-shift-up` /
+  `-down` previous / next method (both in code editors only, see `editor.md`),
+  `alt-pageup` / `alt-pagedown` add a caret above / below, `ctrl-g` add next
+  occurrence, `cmd-/` and `cmd-alt-/` comment,
   `cmd-alt-l` reformat, `ctrl-alt-o` optimise imports, `shift-f6` rename (also
   `ctrl-n`, see `languages.md`; menus show `shift-f6`),
   `alt-enter` code actions, `ctrl-j` quick documentation, `cmd--` / `cmd-=`
@@ -171,7 +174,9 @@ migrator, or Vim/Helix mode.
   within 400ms, with no key, other modifier or mouse press in between. It is
   not a keymap binding (keymaps can't express a modifier tap); the workspace
   watches modifier changes (`workspace::double_shift`). Not covered: actions
-  the editor lacks.
+  the editor lacks. macOS has its own shortcuts on `ctrl-shift-up` / `-down`
+  (slow Mission Control and App Exposé); while those are on, the system may
+  take the keys first.
 - The built-in keymap retains contexts and binding order. Only the US/ABC QWERTY
   layout is supported: macOS has no per-layout key-equivalent remapping, so
   shortcuts always bind to the literal key. The keymap, menu bar, and dock menu

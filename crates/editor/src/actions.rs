@@ -595,12 +595,16 @@ actions!(
         GoToImplementationSplit,
         /// Goes to the next change in the file.
         GoToNextChange,
+        /// Goes to the name of the next method.
+        GoToNextMethod,
         /// Goes to the parent module of the current file.
         GoToParentModule,
         /// Goes to the previous change in the file.
         GoToPreviousChange,
         /// Goes to the next symbol.
         GoToNextSymbol,
+        /// Goes to the name of the previous method.
+        GoToPreviousMethod,
         /// Goes to the previous symbol.
         GoToPreviousSymbol,
         /// Goes to the next reference to the symbol under the cursor.
@@ -641,6 +645,10 @@ actions!(
         MoveLineDown,
         /// Moves the current line up.
         MoveLineUp,
+        /// Moves the statement, member or item down past the next one.
+        MoveStatementDown,
+        /// Moves the statement, member or item up past the previous one.
+        MoveStatementUp,
         /// Moves cursor right.
         MoveRight,
         /// Moves cursor to the beginning of the document.

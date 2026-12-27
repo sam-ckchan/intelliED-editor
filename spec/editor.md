@@ -232,6 +232,23 @@
   certificate files open, copy, rename and jump-to-symbol like any other file.
   Logs and error messages are not scrubbed for secret-looking environment
   variables; logs stay local.
+- Move Statement (`cmd-shift-up` / `-down`) moves what the syntax tree says is one
+  unit: a method, class, field or Rust item from its signature, closing line,
+  doc comment or annotations, elsewhere the statement, match arm, enum constant
+  or JSON element, or all that the selection touches. It changes places with its
+  neighbour; blank lines between them and list separators stay where they are.
+  It needs no language server, and parses the text itself so that a held key
+  never works on an old tree.
+  - It never leaves its block (IntelliJ moves a statement out of or into the
+    neighbouring one): the first and last stay. So do an import next to a class
+    and a statement before a Rust block's value.
+  - The line moves instead where the tree has no answer: blank lines, several
+    carets, and languages other than Java, Rust, Go, JavaScript, TypeScript,
+    TSX, JSON, CSS and Python.
+  - Input fields, views on several files and read-only files keep the select to
+    start / end that these keys have elsewhere.
+- Previous / next method (`ctrl-shift-up` / `-down`) puts the caret on the
+  method's name, in the same languages; elsewhere the keys select by paragraph.
 - Project search include/exclude fields take globs, not fuzzy queries like the
   file finder: they are yes/no filters, and a glob's literal prefix limits which
   gitignored directories are scanned. A pattern without glob syntax matches

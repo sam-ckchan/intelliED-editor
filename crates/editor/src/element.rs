@@ -673,6 +673,8 @@ impl EditorElement {
         register_action(editor, window, Editor::go_to_next_reference);
         register_action(editor, window, Editor::go_to_previous_symbol);
         register_action(editor, window, Editor::go_to_next_symbol);
+        register_action(editor, window, Editor::go_to_previous_method);
+        register_action(editor, window, Editor::go_to_next_method);
         register_action(editor, window, Editor::restart_language_server);
         register_action(editor, window, Editor::stop_language_server);
         register_action(editor, window, Editor::show_character_palette);
@@ -758,6 +760,8 @@ impl EditorElement {
             register_action(editor, window, Editor::duplicate_selection);
             register_action(editor, window, Editor::move_line_up);
             register_action(editor, window, Editor::move_line_down);
+            register_action(editor, window, Editor::move_statement_up);
+            register_action(editor, window, Editor::move_statement_down);
             register_action(editor, window, Editor::transpose);
             register_action(editor, window, |editor, _: &crate::Rewrap, _, cx| {
                 editor.rewrap(crate::RewrapOptions::default(), cx);
