@@ -422,7 +422,14 @@ impl LspCommand for PerformRename {
     ) -> Result<ProjectTransaction> {
         if let Some(edit) = message {
             let (_, lsp_server) = language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
-            LocalLspStore::deserialize_workspace_edit(lsp_store, edit, self.push_to_history, lsp_server, &mut cx).await
+            // A server may leave the edits for a file it moves to `willRenameFiles`, as
+            // rust-analyzer does for a module; those are made against the old path.
+            let moved = LspStore::will_move_files(&lsp_store, &edit, self.push_to_history, &cx).await;
+            let mut transaction =
+                LocalLspStore::deserialize_workspace_edit(lsp_store, edit, self.push_to_history, lsp_server, &mut cx)
+                    .await?;
+            transaction.0.extend(moved.0);
+            Ok(transaction)
         } else {
             Ok(ProjectTransaction::default())
         }

@@ -575,6 +575,8 @@ use project::lsp_store::LspFormatTarget;
 use project::lsp_store::OpenLspBufferHandle;
 use project::project_settings::DiagnosticSeverity;
 use project::project_settings::GoToDiagnosticSeverityFilter;
+use project::rename::RenameId;
+use project::rename::RenameReport;
 use rand::seq::SliceRandom;
 use regex::Regex;
 use rustc_hash::FxHashMap;
@@ -638,10 +640,12 @@ use workspace::OpenInTerminal;
 use workspace::OpenTerminal;
 use workspace::Pane;
 use workspace::SplitDirection;
+use workspace::Toast;
 use workspace::Workspace;
 use workspace::item::ItemBufferKind;
 use workspace::item::ItemHandle;
 use workspace::notifications::DetachAndPromptErr;
+use workspace::notifications::NotificationId;
 use workspace::notifications::NotifyResultExt;
 use workspace::notifications::NotifyTaskExt;
 pub use workspace::searchable::Direction;
@@ -5682,7 +5686,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) {
+        if self.read_only(cx) || self.toggle_saved_rename(false, window, cx) {
             return;
         }
 
@@ -5703,7 +5707,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) {
+        if self.read_only(cx) || self.toggle_saved_rename(true, window, cx) {
             return;
         }
 
@@ -5930,32 +5934,55 @@ impl Editor {
             return None;
         }
 
-        let old_name = rename.old_name;
-
+        let names = (rename.old_name.to_string(), new_name.clone());
+        let project = self.project.clone()?;
+        let unsaved_before = project.read(cx).unsaved_buffers(cx);
         let rename = self.semantics_provider.as_ref()?.perform_rename(
             &buffer,
             start,
-            new_name.clone(),
+            new_name,
             rename.language_server_id,
             cx,
         )?;
 
         Some(cx.spawn_in(window, async move |editor, cx| {
-            let project_transaction = rename.await?;
-            Self::open_project_transaction(
-                &editor,
-                workspace,
-                project_transaction,
-                format!("Rename: {} → {}", old_name, new_name),
-                cx,
-            )
-            .await?;
+            let transaction = rename.await?;
+            if !transaction.0.is_empty() {
+                let edits = transaction.clone();
+                let title = format!("Rename: {} → {}", names.0, names.1);
+                let (id, saved) =
+                    project.update(cx, |project, cx| project.save_rename(names, transaction, &unsaved_before, cx));
+                let report = saved.await;
+                let unsaved: Vec<_> =
+                    edits.0.into_iter().filter(|(buffer, _)| report.unsaved.contains(buffer)).collect();
+                show_rename_report(report, Some(id), &project, &workspace, cx)?;
+                // What couldn't be saved stays in sight, even of files that weren't open.
+                let unsaved = ProjectTransaction(unsaved.into_iter().collect(), Vec::new());
+                Self::open_project_transaction(&editor, workspace, unsaved, title, cx).await?;
+            }
 
             editor.update(cx, |editor, cx| {
                 editor.refresh_document_highlights(cx);
             })?;
             Ok(())
         }))
+    }
+
+    /// Undoes (or redoes) in every file when the last change at the cursor is a saved rename.
+    fn toggle_saved_rename(&mut self, redo: bool, window: &Window, cx: &mut Context<Self>) -> bool {
+        let head = self.selections.newest_anchor().head();
+        let (Some(project), Some(workspace)) = (self.project.clone(), self.workspace()) else {
+            return false;
+        };
+        let Some((buffer, _)) = self.buffer.read(cx).text_anchor_for_position(head, cx) else {
+            return false;
+        };
+        let Some(id) = project.read(cx).saved_rename_at(&buffer, redo, cx) else {
+            return false;
+        };
+        toggle_saved_rename(id, project, workspace.downgrade(), window, cx);
+        self.request_autoscroll(Autoscroll::fit(), cx);
+        true
     }
 
     fn take_rename(&mut self, moving_cursor: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<RenameState> {
@@ -8023,6 +8050,44 @@ struct CompletionEdit {
     new_text: String,
     replace_range: Range<text::Anchor>,
     snippet: Option<Snippet>,
+}
+
+fn toggle_saved_rename(
+    id: RenameId,
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let toggled = project.update(cx, |project, cx| project.toggle_saved_rename(id, cx));
+    window
+        .spawn(cx, async move |cx| show_rename_report(toggled.await, None, &project, &workspace, cx))
+        .detach_and_log_err(cx);
+}
+
+/// `undo`: the rename that the notification offers to take back.
+fn show_rename_report(
+    report: RenameReport,
+    undo: Option<RenameId>,
+    project: &Entity<Project>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    struct RenameDone;
+    struct RenameProblems;
+    workspace.update(cx, |workspace, cx| {
+        let mut toast = Toast::new(NotificationId::unique::<RenameDone>(), report.message).autohide();
+        if let Some(id) = undo {
+            let (project, workspace) = (project.clone(), cx.weak_entity());
+            toast = toast.on_click("Undo", move |window, cx| {
+                toggle_saved_rename(id, project.clone(), workspace.clone(), window, cx)
+            });
+        }
+        workspace.show_toast(toast, cx);
+        if let Some(problems) = report.problems {
+            workspace.show_toast(Toast::new(NotificationId::unique::<RenameProblems>(), problems), cx);
+        }
+    })
 }
 
 pub trait SemanticsProvider {

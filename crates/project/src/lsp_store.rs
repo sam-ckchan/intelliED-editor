@@ -3041,22 +3041,6 @@ impl LocalLspStore {
                     let target_abs_path =
                         op.new_uri.to_file_path().map_err(|()| anyhow!("can't convert URI to path"))?;
 
-                    // An LSP "rename symbol" can also rename the file, with the text edit
-                    // applied only to the in-memory buffer. Persist it before renaming, or
-                    // fs.rename moves the stale on-disk content and the files' contents swap.
-                    let dirty_buffer = this.update(cx, |this, cx| {
-                        let project_path =
-                            this.worktree_store().read(cx).project_path_for_absolute_path(&source_abs_path, cx)?;
-                        let buffer = this.buffer_store().read(cx).get_by_path(&project_path)?;
-                        buffer.read(cx).is_dirty().then_some(buffer)
-                    });
-                    if let Some(buffer) = dirty_buffer {
-                        this.update(cx, |this, cx| {
-                            this.buffer_store().update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
-                        })
-                        .await?;
-                    }
-
                     let options = fs::RenameOptions {
                         overwrite: op.options.as_ref().and_then(|options| options.overwrite).unwrap_or(false),
                         ignore_if_exists: op
@@ -3066,29 +3050,8 @@ impl LocalLspStore {
                             .unwrap_or(false),
                         create_parents: true,
                     };
-
-                    fs.rename(&source_abs_path, &target_abs_path, options).await?;
-
-                    // Preserve the entry id across the rename so an open buffer follows it
-                    // to the new path, instead of being stranded at the old path when the
-                    // filesystem watcher reports the deletion before the creation. Only a
-                    // rename within one worktree can do this; anything else falls back to
-                    // the watcher.
-                    let refresh = this.update(cx, |this, cx| {
-                        let (source_worktree, source_rel_path) =
-                            this.worktree_store().read(cx).find_worktree(&source_abs_path, cx)?;
-                        let (target_worktree, target_rel_path) =
-                            this.worktree_store().read(cx).find_worktree(&target_abs_path, cx)?;
-                        if source_worktree != target_worktree {
-                            return None;
-                        }
-                        target_worktree.update(cx, |worktree, cx| {
-                            Some(worktree.refresh_entry(target_rel_path, Some(source_rel_path), cx))
-                        })
-                    });
-                    if let Some(refresh) = refresh {
-                        refresh.await?;
-                    }
+                    LspStore::move_file(&this, &source_abs_path, &target_abs_path, options, cx).await?;
+                    project_transaction.1.push((source_abs_path, target_abs_path));
                 }
 
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Delete(op)) => {
@@ -3796,6 +3759,22 @@ impl SymbolLocation {
             Self::OutsideProject { abs_path, .. } => abs_path.file_name()?.to_str(),
         }
     }
+}
+
+/// The files, or folders, that `edit` moves: from and to.
+fn file_moves(edit: &lsp::WorkspaceEdit) -> Vec<(PathBuf, PathBuf)> {
+    let Some(lsp::DocumentChanges::Operations(operations)) = &edit.document_changes else {
+        return Vec::new();
+    };
+    operations
+        .iter()
+        .filter_map(|operation| match operation {
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Rename(op)) => {
+                Some((op.old_uri.to_file_path().ok()?, op.new_uri.to_file_path().ok()?))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn should_log_lsp_request_failure(message: &str) -> bool {
@@ -6339,6 +6318,78 @@ impl LspStore {
         self.local.language_servers_for_buffer(buffer, cx).find(|(_, s)| s.server_id() == server_id)
     }
 
+    /// Makes the edits that the language servers want for the file moves in `edit`.
+    pub(crate) async fn will_move_files(
+        this: &Entity<Self>,
+        edit: &lsp::WorkspaceEdit,
+        push_to_history: bool,
+        cx: &AsyncApp,
+    ) -> ProjectTransaction {
+        let mut transaction = ProjectTransaction::default();
+        for (from, to) in file_moves(edit) {
+            let (worktree, fs) = this.read_with(cx, |this, cx| {
+                (this.worktree_store.read(cx).find_worktree(&from, cx), this.local.fs.clone())
+            });
+            let Some(worktree_id) = worktree.map(|(worktree, _)| worktree.read_with(cx, |worktree, _| worktree.id()))
+            else {
+                continue;
+            };
+            let is_dir = fs.is_dir(&from).await;
+            let edits =
+                Self::will_rename_entry(this.downgrade(), worktree_id, &from, &to, is_dir, push_to_history, cx.clone());
+            transaction.0.extend(edits.await.0);
+        }
+        transaction
+    }
+
+    /// Moves a file, or a folder, with the buffers open on it.
+    pub(crate) async fn move_file(
+        this: &Entity<Self>,
+        source_abs_path: &Path,
+        target_abs_path: &Path,
+        options: fs::RenameOptions,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let fs = this.read_with(cx, |this, _| this.local.fs.clone());
+        // An LSP "rename symbol" can also rename the file, with the text edit
+        // applied only to the in-memory buffer. Persist it before renaming, or
+        // fs.rename moves the stale on-disk content and the files' contents swap.
+        let dirty_buffer = this.update(cx, |this, cx| {
+            let project_path = this.worktree_store().read(cx).project_path_for_absolute_path(source_abs_path, cx)?;
+            let buffer = this.buffer_store().read(cx).get_by_path(&project_path)?;
+            buffer.read(cx).is_dirty().then_some(buffer)
+        });
+        if let Some(buffer) = dirty_buffer {
+            this.update(cx, |this, cx| {
+                this.buffer_store().update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
+            })
+            .await?;
+        }
+
+        fs.rename(source_abs_path, target_abs_path, options).await?;
+
+        // Preserve the entry id across the rename so an open buffer follows it
+        // to the new path, instead of being stranded at the old path when the
+        // filesystem watcher reports the deletion before the creation. Only a
+        // rename within one worktree can do this; anything else falls back to
+        // the watcher.
+        let refresh = this.update(cx, |this, cx| {
+            let (source_worktree, source_rel_path) =
+                this.worktree_store().read(cx).find_worktree(source_abs_path, cx)?;
+            let (target_worktree, target_rel_path) =
+                this.worktree_store().read(cx).find_worktree(target_abs_path, cx)?;
+            if source_worktree != target_worktree {
+                return None;
+            }
+            target_worktree
+                .update(cx, |worktree, cx| Some(worktree.refresh_entry(target_rel_path, Some(source_rel_path), cx)))
+        });
+        if let Some(refresh) = refresh {
+            refresh.await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn language_server_capable_of_lsp_request<R: LspCommand>(
         &self,
         buffer: &Entity<Buffer>,
@@ -6834,6 +6885,7 @@ impl LspStore {
         old_path: &Path,
         new_path: &Path,
         is_dir: bool,
+        push_to_history: bool,
         cx: AsyncApp,
     ) -> Task<ProjectTransaction> {
         let old_uri = lsp::Uri::from_file_path(old_path).ok().map(|uri| uri.to_string());
@@ -6875,7 +6927,7 @@ impl LspStore {
                             LocalLspStore::deserialize_workspace_edit(
                                 this.upgrade()?,
                                 edit,
-                                false,
+                                push_to_history,
                                 language_server.clone(),
                                 cx,
                             )
@@ -9683,6 +9735,18 @@ fn extend_formatting_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_file_moves_lists_the_renamed_files() {
+        let edit: lsp::WorkspaceEdit = serde_json::from_value(serde_json::json!({"documentChanges": [
+            {"kind": "rename", "oldUri": "file:///p/report.rs", "newUri": "file:///p/summary.rs"},
+            {"textDocument": {"uri": "file:///p/main.rs", "version": null}, "edits": []},
+            {"kind": "delete", "uri": "file:///p/old.rs"},
+        ]}))
+        .unwrap();
+        assert_eq!(file_moves(&edit), [(PathBuf::from("/p/report.rs"), PathBuf::from("/p/summary.rs"))]);
+        assert_eq!(file_moves(&lsp::WorkspaceEdit::default()), []);
+    }
 
     #[test]
     fn prompt_repeats_only_an_actionless_prompt_with_the_same_server_level_and_message() {

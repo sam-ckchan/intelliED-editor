@@ -18,6 +18,7 @@ pub mod lsp_store;
 pub mod manifest_tree;
 pub mod project_search;
 pub mod project_settings;
+pub mod rename;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;
@@ -210,6 +211,8 @@ pub struct Project {
     search_included_history: SearchHistory,
     search_excluded_history: SearchHistory,
     environment: Entity<ProjectEnvironment>,
+    saved_renames: Vec<rename::SavedRename>,
+    next_rename_id: usize,
 }
 
 /// A link to display in a toast notification, useful to point to documentation.
@@ -943,6 +946,8 @@ impl Project {
                 terminals: Terminals { local_handles: Vec::new() },
                 search_history: Self::new_search_history(),
                 environment,
+                saved_renames: Vec::new(),
+                next_rename_id: 0,
 
                 search_included_history: Self::new_search_history(),
                 search_excluded_history: Self::new_search_history(),
@@ -1210,6 +1215,7 @@ impl Project {
                 &old_abs_path,
                 &new_abs_path,
                 is_dir,
+                false,
                 cx.clone(),
             )
             .await;

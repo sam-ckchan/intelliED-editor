@@ -1,5 +1,6 @@
 use std::collections::hash_map;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -61,8 +62,9 @@ pub enum BufferStoreEvent {
     BufferChangedFilePath { buffer: Entity<Buffer>, old_file: Option<Arc<dyn language::File>> },
 }
 
+/// The edits made in each buffer, and the files moved along (from, to).
 #[derive(Default, Debug, Clone)]
-pub struct ProjectTransaction(pub FxHashMap<Entity<Buffer>, language::Transaction>);
+pub struct ProjectTransaction(pub FxHashMap<Entity<Buffer>, language::Transaction>, pub Vec<(PathBuf, PathBuf)>);
 
 impl PartialEq for ProjectTransaction {
     fn eq(&self, other: &Self) -> bool {

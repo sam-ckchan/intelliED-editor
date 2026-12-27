@@ -264,10 +264,16 @@
     the selections.
   - As with other `"auto"` formatters, Biome failures are logged and not shown to the user.
 - Rename (`shift-f6`, or `ctrl-n` in a code editor) needs a language server that supports it, so not Java. It changes
-  every usage in the project, also in files that aren't open. A rename beyond the current file opens a tab with all
-  the edits: saving that tab writes every file, one undo there takes the whole rename back. When nothing can be renamed,
-  a notification gives the reason: no server for the language, server not running or still loading, read-only file, or
-  the server's own words.
+  every usage in the project, also in files that aren't open, and saves them straight away without formatting; nothing
+  is staged. A notification gives the number of usages and files, with Undo.
+  - Undo in any of the files whose last change is the rename takes it back in all of them and saves that; redo makes it
+    again. Files that the server moved along (a Rust module) move back too. Later edits stay; a file where the renamed
+    text itself changed since is left out and named. The last 5 renames can be taken back (`project::rename`).
+  - Unsaved edits that a file already had are saved along, and the notification names that file.
+  - A file that is read-only, changed on disk or can't be written is named with the reason, and opens in a tab with the
+    edit still unsaved.
+  - When nothing can be renamed, a notification gives the reason: no server for the language, server not running or still
+    loading, read-only file, or the server's own words.
 - External library sources (e.g. dependency crates) open as library worktrees,
   see "External libraries" in `project-panel.md`. Each language recognizes its
   own library paths through a `LibraryProvider` registered by the `languages`
