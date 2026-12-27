@@ -381,7 +381,9 @@ points below say Git History "is shown", read: has focus.
   modules the list is grouped by folder. A long module name is cut at its start, as its end tells it apart.
 - Expand All and Collapse All (IntelliJ's two buttons) are above the list and in the Commit window's header, for
   the folders and modules. In the Commit window Collapse All leaves the changelists open; Expand All opens them
-  too. A flat list has no such buttons. Every diff tab of several files has the same two for its files.
+  too. In its flat list they fold the changelists and Unversioned Files, and in its Shelf tab the shelved changes;
+  without a row that folds the buttons are left out. The arrow keys and shift-click skip rows that are folded away.
+  A commit's flat list has no such buttons. Every diff tab of several files has the same two for its files.
 - In a file history graph (View History / File History), the sidebar reveals
   that file in each selected commit's changed files (folders expanded, row
   highlighted, scrolled into view once the files load).

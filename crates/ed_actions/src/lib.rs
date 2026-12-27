@@ -340,6 +340,8 @@ pub mod git_panel {
     actions!(
         git_panel,
         [
+            /// Toggles the git panel.
+            Toggle,
             /// Toggles focus on the git panel.
             ToggleFocus,
         ]

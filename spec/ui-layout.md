@@ -141,11 +141,11 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (`Panel::render_title`; Commit's "Commit" / "Shelf", the selected one
   underlined in the accent colour), and at the end the panel's own buttons
   (`Panel::render_header_buttons`; Project's Select Opened File and Collapse
-  All), then a Hide button, except in Project, Structure and TODO
+  All), then a Hide button, except in Project, Commit, Structure and TODO
   (`Panel::has_hide_button`), which hide with their key or stripe button. The
   bottom dock holds panes, which draw their own islands.
-- Expand All and Collapse All are one pair of buttons (`ui::expand_collapse_buttons`) in the Structure and
-  TODO headers, the Changed Files trees, the diff tabs and the tabs that list code locations. In Structure
+- Expand All and Collapse All are one pair of buttons (`ui::expand_collapse_buttons`) in the Commit,
+  Structure and TODO headers, the Changed Files trees, the diff tabs and the tabs that list code locations. In Structure
   and TODO, Collapse All leaves the top-level symbols and the file rows. Folding there survives edits,
   refreshes and hiding the window. As in IntelliJ, Structure opens a folded symbol when the caret moves to a
   symbol in it; folded again, it stays folded until the caret moves to another symbol. A search in Structure
@@ -302,8 +302,8 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `alt-shift-f12`) and the stripe buttons. Docks belong to Editor mode:
   toggling, opening, closing, focusing or resizing docks and panels by key
   does nothing in the other modes.
-- Tool windows have IntelliJ's keys (`cmd-1` and `cmd-7` hide the window when it has the focus): `cmd-1` Project, `cmd-0` and `cmd-k`
-  Commit, `cmd-7` Structure, `cmd-6` Problems (project diagnostics), `cmd-9`
+- Tool windows have IntelliJ's keys (`cmd-1`, `cmd-0` and `cmd-7` hide the window when it has the focus): `cmd-1` Project,
+  `cmd-0` Commit, `cmd-k` Commit too, but never hides it, `cmd-7` Structure, `cmd-6` Problems (project diagnostics), `cmd-9`
   Git, `alt-f12` Terminal (`terminal_panel::ToggleShell`: with a shell in
   front of a visible panel it hides the panel; otherwise it shows and focuses
   a shell, creating one if needed). `shift-escape` hides the focused tool

@@ -16,6 +16,7 @@ use ed_actions::ResetBufferFontSize;
 use ed_actions::editor::MoveDown;
 use ed_actions::editor::MoveUp;
 use ed_actions::git::ViewStash;
+use ed_actions::git_panel::Toggle;
 use ed_actions::git_panel::ToggleFocus;
 use ed_actions::workspace::CopyPath;
 use ed_actions::workspace::CopyRelativePath;
@@ -256,8 +257,6 @@ actions!(
     [
         /// Closes the git panel.
         Close,
-        /// Toggles the git panel.
-        Toggle,
         /// Opens the git panel menu.
         OpenMenu,
         /// Focuses on the commit message editor.
@@ -830,6 +829,10 @@ impl GitListEntry {
         matches!(self, GitListEntry::Status(_) | GitListEntry::TreeStatus(_) | GitListEntry::Directory(_))
     }
 
+    const fn is_foldable(&self) -> bool {
+        matches!(self, GitListEntry::Header(_) | GitListEntry::Directory(_))
+    }
+
     const fn repo_path(&self) -> Option<&RepoPath> {
         match self {
             GitListEntry::Status(entry) => Some(&entry.repo_path),
@@ -871,6 +874,27 @@ struct MarkRangeGesture {
     anchor_ix: usize,
     base_files: FxHashSet<RepoPath>,
     base_directories: FxHashSet<TreeKey>,
+}
+
+fn sections(entries: &[GitListEntry]) -> impl Iterator<Item = Section> + '_ {
+    entries.iter().filter_map(|entry| if let GitListEntry::Header(header) = entry { Some(header.header) } else { None })
+}
+
+/// Of the rows that show, in display order, those that can be selected.
+fn selectable_entries<'a>(
+    entries: &'a [GitListEntry],
+    visible: &'a [usize],
+) -> impl DoubleEndedIterator<Item = usize> + 'a {
+    visible.iter().copied().filter(|&ix| entries.get(ix).is_some_and(GitListEntry::is_selectable))
+}
+
+/// `from` itself may be folded away.
+fn next_entry(entries: &[GitListEntry], visible: &[usize], from: usize) -> Option<usize> {
+    selectable_entries(entries, visible).find(|&ix| ix > from)
+}
+
+fn previous_entry(entries: &[GitListEntry], visible: &[usize], from: usize) -> Option<usize> {
+    selectable_entries(entries, visible).rfind(|&ix| ix < from)
 }
 
 /// Tracks, while walking `entries` in display order, whether the current row
@@ -1443,24 +1467,8 @@ impl GitPanel {
     }
 
     fn mark_range(&mut self, anchor_ix: usize, target_ix: usize) {
-        let entry_indices: Vec<usize> = match &self.view_mode {
-            GitPanelViewMode::Flat => {
-                let (start, end) = if anchor_ix <= target_ix { (anchor_ix, target_ix) } else { (target_ix, anchor_ix) };
-                (start..=end).collect()
-            }
-            GitPanelViewMode::Tree(state) => {
-                let anchor_pos = state.logical_indices.iter().position(|&ix| ix == anchor_ix);
-                let target_pos = state.logical_indices.iter().position(|&ix| ix == target_ix);
-                match anchor_pos.zip(target_pos) {
-                    Some((anchor_pos, target_pos)) => {
-                        let (start, end) =
-                            if anchor_pos <= target_pos { (anchor_pos, target_pos) } else { (target_pos, anchor_pos) };
-                        state.logical_indices[start..=end].to_vec()
-                    }
-                    None => vec![target_ix],
-                }
-            }
-        };
+        let range = anchor_ix.min(target_ix)..=anchor_ix.max(target_ix);
+        let entry_indices = self.visible_entry_indices().into_iter().filter(|ix| range.contains(ix));
         for ix in entry_indices {
             self.mark_row(ix);
         }
@@ -1757,12 +1765,7 @@ impl GitPanel {
             return;
         };
 
-        let visible_index = match &self.view_mode {
-            GitPanelViewMode::Flat => Some(selected_entry),
-            GitPanelViewMode::Tree(state) => state.logical_indices.iter().position(|&ix| ix == selected_entry),
-        };
-
-        if let Some(visible_index) = visible_index {
+        if let Some(visible_index) = self.visible_entry_indices().iter().position(|&ix| ix == selected_entry) {
             self.scroll_handle.scroll_to_item(visible_index, ScrollStrategy::Center);
         }
 
@@ -1818,11 +1821,7 @@ impl GitPanel {
     }
 
     fn select_first(&mut self, _: &menu::SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
-        let is_selectable = |index| self.entries.get(index).is_some_and(GitListEntry::is_selectable);
-        let first_entry = match &self.view_mode {
-            GitPanelViewMode::Flat => self.visible_flat_entry_indices().into_iter().find(|&index| is_selectable(index)),
-            GitPanelViewMode::Tree(state) => state.logical_indices.iter().copied().find(|&index| is_selectable(index)),
-        };
+        let first_entry = selectable_entries(&self.entries, &self.visible_entry_indices()).next();
 
         if let Some(first_entry) = first_entry {
             self.mark_range_gesture = None;
@@ -1832,61 +1831,11 @@ impl GitPanel {
     }
 
     fn select_previous(&mut self, _: &menu::SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
-        let item_count = self.entries.len();
-        if item_count == 0 {
-            return;
-        }
-
         let Some(selected_entry) = self.selected_entry else {
             return;
         };
 
-        let new_index = match &self.view_mode {
-            GitPanelViewMode::Flat => selected_entry.saturating_sub(1),
-            GitPanelViewMode::Tree(state) => {
-                let Some(current_logical_index) = state.logical_indices.iter().position(|&i| i == selected_entry)
-                else {
-                    return;
-                };
-
-                state.logical_indices[current_logical_index.saturating_sub(1)]
-            }
-        };
-
-        if selected_entry == 0 && new_index == 0 {
-            return;
-        }
-
-        let candidate = match &self.view_mode {
-            GitPanelViewMode::Flat => {
-                let mut candidate = new_index;
-                loop {
-                    match self.entries.get(candidate) {
-                        Some(entry) if entry.is_selectable() => break Some(candidate),
-                        Some(_) => {
-                            if candidate == 0 {
-                                break None;
-                            }
-                            candidate -= 1;
-                        }
-                        None => break None,
-                    }
-                }
-            }
-            GitPanelViewMode::Tree(state) => {
-                let mut position = state.logical_indices.iter().position(|&i| i == new_index);
-                loop {
-                    let Some(current) = position else { break None };
-                    let Some(&index) = state.logical_indices.get(current) else {
-                        break None;
-                    };
-                    match self.entries.get(index) {
-                        Some(entry) if entry.is_selectable() => break Some(index),
-                        _ => position = current.checked_sub(1),
-                    }
-                }
-            }
-        };
+        let candidate = previous_entry(&self.entries, &self.visible_entry_indices(), selected_entry);
 
         if window.modifiers().shift {
             let target_ix = candidate.unwrap_or(selected_entry);
@@ -1903,63 +1852,11 @@ impl GitPanel {
     }
 
     fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
-        let item_count = self.entries.len();
-        if item_count == 0 {
-            return;
-        }
-
         let Some(selected_entry) = self.selected_entry else {
             return;
         };
 
-        let new_index = match &self.view_mode {
-            GitPanelViewMode::Flat => {
-                if selected_entry >= item_count.saturating_sub(1) {
-                    return;
-                }
-
-                selected_entry.saturating_add(1)
-            }
-            GitPanelViewMode::Tree(state) => {
-                let Some(current_logical_index) = state.logical_indices.iter().position(|&i| i == selected_entry)
-                else {
-                    return;
-                };
-
-                let Some(new_index) = state.logical_indices.get(current_logical_index.saturating_add(1)).copied()
-                else {
-                    return;
-                };
-
-                new_index
-            }
-        };
-
-        let candidate = match &self.view_mode {
-            GitPanelViewMode::Flat => {
-                let mut candidate = new_index;
-                loop {
-                    match self.entries.get(candidate) {
-                        Some(entry) if entry.is_selectable() => break Some(candidate),
-                        Some(_) => candidate += 1,
-                        None => break None,
-                    }
-                }
-            }
-            GitPanelViewMode::Tree(state) => {
-                let mut position = state.logical_indices.iter().position(|&i| i == new_index);
-                loop {
-                    let Some(current) = position else { break None };
-                    let Some(&index) = state.logical_indices.get(current) else {
-                        break None;
-                    };
-                    match self.entries.get(index) {
-                        Some(entry) if entry.is_selectable() => break Some(index),
-                        _ => position = Some(current + 1),
-                    }
-                }
-            }
-        };
+        let candidate = next_entry(&self.entries, &self.visible_entry_indices(), selected_entry);
 
         if window.modifiers().shift {
             let target_ix = candidate.unwrap_or(selected_entry);
@@ -1976,22 +1873,10 @@ impl GitPanel {
     }
 
     fn select_last(&mut self, _: &menu::SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.entries.last().is_some() {
-            self.mark_range_gesture = None;
-            self.selected_entry = Some(self.entries.len() - 1);
-        }
-
-        let last_entry = match &self.view_mode {
-            GitPanelViewMode::Flat => self.entries.iter().rposition(GitListEntry::is_selectable),
-            GitPanelViewMode::Tree(state) => state
-                .logical_indices
-                .iter()
-                .rev()
-                .copied()
-                .find(|&index| self.entries.get(index).is_some_and(GitListEntry::is_selectable)),
-        };
+        let last_entry = selectable_entries(&self.entries, &self.visible_entry_indices()).next_back();
 
         if let Some(last_entry) = last_entry {
+            self.mark_range_gesture = None;
             self.selected_entry = Some(last_entry);
             self.scroll_to_selected_entry(cx);
         }
@@ -3984,13 +3869,21 @@ impl GitPanel {
         }
     }
 
-    /// Expands everything, or collapses the folders and modules, leaving the changelists open.
+    /// Expands everything, or collapses the folders and modules, leaving the changelists open. In a
+    /// flat list, where only these fold, it collapses them.
     fn set_all_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.view_mode.tree_state_mut() else {
+        if self.tab == GitPanelTab::Shelf {
+            self.expanded_shelves =
+                if expanded { self.shelf.iter().map(|shelved| shelved.id).collect() } else { FxHashSet::default() };
+            cx.notify();
             return;
-        };
-        state.set_all_expanded(expanded);
-        self.expanded_dirs_by_grouping.insert(self.file_grouping, state.expanded_dirs.clone());
+        }
+        if let Some(state) = self.view_mode.tree_state_mut() {
+            state.set_all_expanded(expanded);
+            self.expanded_dirs_by_grouping.insert(self.file_grouping, state.expanded_dirs.clone());
+        } else if !expanded {
+            self.collapsed_sections.extend(sections(&self.entries));
+        }
         if expanded {
             self.collapsed_sections.clear();
         }
@@ -4530,6 +4423,14 @@ impl GitPanel {
             .collect()
     }
 
+    /// The rows that show, in both kinds of list.
+    fn visible_entry_indices(&self) -> Vec<usize> {
+        match &self.view_mode {
+            GitPanelViewMode::Tree(state) => state.logical_indices.clone(),
+            GitPanelViewMode::Flat => self.visible_flat_entry_indices(),
+        }
+    }
+
     fn toggle_section_collapsed(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         if !self.collapsed_sections.remove(&section) {
             self.collapsed_sections.insert(section);
@@ -4945,12 +4846,6 @@ impl GitPanel {
         self.active_repository.as_ref()?;
 
         let diff_stat_total = self.diff_stat_total;
-        let folder_buttons = self.view_mode.tree_state().is_some().then(|| {
-            let panel = cx.weak_entity();
-            ui::expand_collapse_buttons(move |expand, window, cx| {
-                panel.update(cx, |panel, cx| panel.set_all_expanded(expand, window, cx)).ok();
-            })
-        });
 
         Some(
             h_flex()
@@ -4987,7 +4882,6 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
-                        .children(folder_buttons.into_iter().flatten())
                         .child(self.render_view_options_menu("view_options_menu"))
                         .child(self.render_git_changes_actions_button(cx)),
                 ),
@@ -7301,8 +7195,27 @@ impl Panel for GitPanel {
         Some(self.render_tabs(cx))
     }
 
+    /// Without a row that folds there is nothing to expand.
+    fn render_header_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let can_fold = match self.tab {
+            GitPanelTab::Commit => self.entries.iter().any(GitListEntry::is_foldable),
+            GitPanelTab::Shelf => !self.shelf.is_empty(),
+        };
+        let panel = cx.weak_entity();
+        can_fold.then(|| {
+            let buttons = ui::expand_collapse_buttons(move |expand, window, cx| {
+                panel.update(cx, |panel, cx| panel.set_all_expanded(expand, window, cx)).ok();
+            });
+            h_flex().gap_0p5().children(buttons.map(|button| button.icon_color(Color::Muted))).into_any_element()
+        })
+    }
+
+    fn has_hide_button(&self) -> bool {
+        false
+    }
+
     fn toggle_action(&self) -> Box<dyn Action> {
-        Box::new(ToggleFocus)
+        Box::new(Toggle)
     }
 
     fn activation_priority(&self) -> u32 {
@@ -7561,6 +7474,34 @@ mod tests {
         assert_eq!(ancestor_directories(&entries, 7), []);
         assert_eq!(ancestor_directories(&entries, 2), [key(Section::Changelist(1))]);
         assert_eq!(ancestor_directories(&entries, 99), []);
+    }
+
+    #[test]
+    fn test_rows_folded_away_are_skipped() {
+        let header = |section| GitListEntry::Header(GitHeaderEntry { header: section });
+        let status = |path| GitListEntry::Status(entry(path));
+        let entries = [
+            header(Section::Changelist(1)),
+            status("a.md"),
+            header(Section::Changelist(2)),
+            status("b.md"),
+            header(Section::Unversioned),
+            status("c.md"),
+        ];
+        assert!(entries[0].is_foldable() && !entries[1].is_foldable());
+        assert_eq!(
+            sections(&entries).collect::<Vec<_>>(),
+            [Section::Changelist(1), Section::Changelist(2), Section::Unversioned]
+        );
+        // The second changelist is folded.
+        let visible = [0, 1, 2, 4, 5];
+        assert_eq!(selectable_entries(&entries, &visible).collect::<Vec<_>>(), [1, 5]);
+        assert_eq!(next_entry(&entries, &visible, 1), Some(5));
+        assert_eq!(previous_entry(&entries, &visible, 5), Some(1));
+        assert_eq!((next_entry(&entries, &visible, 5), previous_entry(&entries, &visible, 1)), (None, None));
+        // From a row in it.
+        assert_eq!((next_entry(&entries, &visible, 3), previous_entry(&entries, &visible, 3)), (Some(5), Some(1)));
+        assert_eq!(next_entry(&entries, &[0, 2, 4], 1), None);
     }
 
     #[test]
