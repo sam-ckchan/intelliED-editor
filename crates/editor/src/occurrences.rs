@@ -24,12 +24,13 @@ use crate::Editor;
 use crate::HighlightKey;
 use crate::SelectionEffects;
 use crate::ToOffset as _;
+use crate::rename_review::review_buttons;
 
 #[derive(Clone)]
 pub(crate) struct Occurrences {
     /// In the order of the tab.
-    ranges: Arc<[Range<Anchor>]>,
-    current: usize,
+    pub(crate) ranges: Arc<[Range<Anchor>]>,
+    pub(crate) current: usize,
     by_buffer: HashMap<BufferId, usize>,
 }
 
@@ -60,16 +61,25 @@ impl Editor {
         }
     }
 
-    fn highlight_occurrences(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn highlight_occurrences(&mut self, cx: &mut Context<Self>) {
         let Some(Occurrences { ranges, current, .. }) = self.occurrences.clone() else {
             return;
         };
+        let review = self.rename_review.as_ref();
+        let left_out: Vec<_> = (0..ranges.len()).map(|index| review.is_some_and(|it| it.is_left_out(index))).collect();
         self.highlight_background(
             HighlightKey::Occurrences,
             &ranges,
             move |index, theme| {
                 let colors = theme.colors();
-                if *index == current {
+                if left_out[*index] {
+                    // Out of the rename: only an outline of where the caret is.
+                    if *index == current {
+                        colors.editor_document_highlight_read_background
+                    } else {
+                        gpui::transparent_black()
+                    }
+                } else if *index == current {
                     colors.editor_occurrence_current_background
                 } else {
                     colors.editor_occurrence_background
@@ -191,6 +201,7 @@ impl Render for OccurrencesToolbar {
             )
         };
         h_flex()
+            .min_w_0()
             .pl_0p5()
             .gap_1()
             .children(folding)
@@ -198,6 +209,7 @@ impl Render for OccurrencesToolbar {
             .child(step("previous-occurrence", IconName::ArrowUp, "Previous Occurrence", false))
             .child(step("next-occurrence", IconName::ArrowDown, "Next Occurrence", true))
             .child(Label::new(position).size(LabelSize::Small).color(Color::Muted))
+            .children(review_buttons(editor, cx))
             .into_any_element()
     }
 }

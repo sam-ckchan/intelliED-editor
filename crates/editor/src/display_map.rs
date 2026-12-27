@@ -227,6 +227,7 @@ pub enum HighlightKey {
     MatchingBracket,
     NavigationOverlay(NavigationOverlayKey),
     Occurrences,
+    RenameReview,
     PendingInput,
     PickerPreview,
     ProjectSearchView,

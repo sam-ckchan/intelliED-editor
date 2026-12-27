@@ -11,7 +11,9 @@ pub mod buffer_store;
 pub mod color_extractor;
 pub mod git_store;
 pub mod image_store;
+mod java_index;
 pub mod java_navigation;
+pub mod java_rename;
 pub mod library;
 pub mod lsp_command;
 pub mod lsp_store;
@@ -360,6 +362,8 @@ pub enum PrepareRenameResponse {
 pub enum InlayId {
     Hint(usize),
     Color(usize),
+    /// The new name behind an old one, before a rename is made.
+    Rename(usize),
 }
 
 impl InlayId {
@@ -367,6 +371,7 @@ impl InlayId {
         match self {
             Self::Hint(id) => *id,
             Self::Color(id) => *id,
+            Self::Rename(id) => *id,
         }
     }
 }

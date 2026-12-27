@@ -263,8 +263,8 @@
   - Format Selections formats the whole buffer and keeps only edits that overlap
     the selections.
   - As with other `"auto"` formatters, Biome failures are logged and not shown to the user.
-- Rename (`shift-f6`, or `ctrl-n` in a code editor) needs a language server that supports it, so not Java. It changes
-  every usage in the project, also in files that aren't open, and saves them straight away without formatting; nothing
+- Rename (`shift-f6`, or `ctrl-n` in a code editor) needs a language server that supports it; Java has its own, below.
+  It changes every usage in the project, also in files that aren't open, and saves them straight away without formatting; nothing
   is staged. A notification gives the number of usages and files, with Undo.
   - Undo in any of the files whose last change is the rename takes it back in all of them and saves that; redo makes it
     again. Files that the server moved along (a Rust module) move back too. Later edits stay; a file where the renamed
@@ -274,6 +274,24 @@
     edit still unsaved.
   - When nothing can be renamed, a notification gives the reason: no server for the language, server not running or still
     loading, read-only file, or the server's own words.
+- Java rename needs no language server (`project::java_rename`). Names are resolved from the source of the project, of
+  repositories next to it and of the JDK's `src.zip`, read for each rename and dropped afterwards, so nothing is kept
+  in memory between renames.
+  - It covers local variables, parameters (with their `@param`), type parameters, fields, enum constants, methods with
+    all their overrides, record components (field, accessor and constructor parameter), and classes, interfaces, enums,
+    records and annotations. A top-level type named like its file moves the file along.
+  - The edits first show in a read-only tab, old name struck through and the new one after it. No file or buffer changes
+    until `cmd-s` or the Rename button, which changes and saves all of them as one undo step, as above. Closing the tab
+    or Cancel drops the rename.
+  - `backspace` or Leave Out leaves the usage at the cursor out, `shift-backspace` or Whole File all of its file; the
+    same again takes them in.
+  - A usage that can't be resolved for certain, such as a member of a value whose type comes from a library without
+    source, is never renamed. The tab and the notification count these places, and a button lists them in a tab.
+  - Refused, with the reason: names declared in a library, methods that override a library's, methods of a class that
+    inherits from a class without source, a name that itself can't be resolved, packages, labels, an annotation's
+    `value`, keywords and invalid names, and names that would clash or change what another name refers to. The plan is
+    checked by resolving all touched names again as if it were made.
+  - Strings, other comments and files that aren't Java stay as they are.
 - External library sources (e.g. dependency crates) open as library worktrees,
   see "External libraries" in `project-panel.md`. Each language recognizes its
   own library paths through a `LibraryProvider` registered by the `languages`

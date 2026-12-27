@@ -524,6 +524,16 @@ pub fn keymap() -> Vec<KeyBindingSpec> {
     );
     add_bindings(
         &mut keymap,
+        Some("Editor && rename_review"),
+        true,
+        [
+            KeyBindingSpec::new("cmd-s", "editor::ApplyRename"),
+            KeyBindingSpec::new("backspace", "editor::ToggleRenameUsage"),
+            KeyBindingSpec::new("shift-backspace", "editor::ToggleRenameFile"),
+        ],
+    );
+    add_bindings(
+        &mut keymap,
         Some("Editor && showing_completions"),
         true,
         [

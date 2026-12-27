@@ -5,11 +5,13 @@
 //! core-ng next to the project), then in the installed JDK's `lib/src.zip`. The declaration inside
 //! the file comes from its outline.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -30,6 +32,7 @@ use crate::Event;
 use crate::LocationLink;
 use crate::Project;
 use crate::ProjectPath;
+use crate::java_index::Library;
 
 /// What a click on a name in Java source refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -554,20 +557,61 @@ fn jdk_source(archive: &Path, sources: &Path, relative: &str) -> Option<PathBuf>
     if output.status.success() { extracted() } else { None }
 }
 
+/// The JDK's `src.zip` and where its classes are taken out to.
+fn jdk() -> Option<&'static (PathBuf, PathBuf)> {
+    static JDK: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    JDK.get_or_init(|| {
+        let home = find_jdk()?;
+        let name = jdk_name(&std::fs::read_to_string(home.join("release")).ok()?)?;
+        Some((home.join("lib/src.zip"), jdk_sources_dir().join(name)))
+    })
+    .as_ref()
+}
+
+/// Finds the sources of libraries and the JDK for one rename, which asks for many classes, most of
+/// them several times or not there: the folders and the archive are listed once.
+pub(crate) fn library_sources(parents: Vec<PathBuf>, skip: Vec<PathBuf>) -> Library {
+    let siblings = OnceLock::new();
+    let jdk_files = OnceLock::new();
+    let found: Mutex<HashMap<String, Option<PathBuf>>> = Mutex::new(HashMap::new());
+    Arc::new(move |relative| {
+        // Held during the lookup, so that no one reads a file that is just being taken out.
+        let mut found = found.lock().ok()?;
+        if let Some(file) = found.get(relative) {
+            return file.clone();
+        }
+        let file = if is_platform_package(&relative.replace('/', ".")) {
+            jdk().and_then(|(archive, sources)| {
+                let files: &HashSet<String> = jdk_files.get_or_init(|| archived_files(archive));
+                files.contains(relative).then(|| jdk_source(archive, sources, relative)).flatten()
+            })
+        } else {
+            let roots: &Vec<PathBuf> = siblings.get_or_init(|| sibling_source_roots(&parents, &skip));
+            roots.iter().map(|root| root.join(relative)).find(|file| file.is_file())
+        };
+        found.insert(relative.to_string(), file.clone());
+        file
+    })
+}
+
+/// The Java files in `archive`, without the module that each is in.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn archived_files(archive: &Path) -> HashSet<String> {
+    let Ok(output) = std::process::Command::new("/usr/bin/unzip").arg("-Z1").arg(archive).output() else {
+        return HashSet::new();
+    };
+    let list = String::from_utf8_lossy(&output.stdout);
+    let files = list.lines().filter(|file| file.ends_with(".java")).filter_map(|file| file.split_once('/'));
+    files.map(|(_, relative)| relative.to_string()).collect()
+}
+
 /// The first of `types` that the JDK declares, with nested type names.
 fn jdk_target(types: &[String]) -> Option<(Target, Vec<String>)> {
-    static JDK: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     let types: Vec<_> = types.iter().filter(|fqcn| is_platform_package(fqcn)).collect();
     if types.is_empty() {
         return None;
     }
-    let (archive, sources) = JDK
-        .get_or_init(|| {
-            let home = find_jdk()?;
-            let name = jdk_name(&std::fs::read_to_string(home.join("release")).ok()?)?;
-            Some((home.join("lib/src.zip"), jdk_sources_dir().join(name)))
-        })
-        .as_ref()?;
+    let (archive, sources) = jdk()?;
     types
         .into_iter()
         .flat_map(|fqcn| file_candidates(fqcn))
@@ -623,6 +667,20 @@ fn find_in_siblings(parents: &[PathBuf], skip: &[PathBuf], relative: &str) -> Ve
         }
     }
     found
+}
+
+/// `src/main/java` of every module of the repositories in `parents`.
+fn sibling_source_roots(parents: &[PathBuf], skip: &[PathBuf]) -> Vec<PathBuf> {
+    let folders = |parent: &PathBuf| {
+        let entries = std::fs::read_dir(parent).ok().into_iter().flatten().flatten();
+        let visible = entries.filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'));
+        let mut folders: Vec<_> = visible.map(|entry| entry.path()).collect();
+        folders.sort();
+        folders
+    };
+    let siblings = parents.iter().flat_map(folders).filter(|sibling| !skip.contains(sibling));
+    let modules = siblings.flat_map(|sibling| [vec![sibling.clone()], folders(&sibling)].concat());
+    modules.map(|module| module.join("src/main/java")).filter(|root| root.is_dir()).collect()
 }
 
 /// The version a project pins for `artifact` in `gradle/libs.versions.toml`
@@ -1324,6 +1382,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(zipped.success());
+        let files = ["java/util/List.java", "java/util/Map.java"].map(String::from);
+        assert_eq!(archived_files(&archive), HashSet::from(files));
         let sources = dir.path().join("jdk-1");
         let list = sources.join("java.base/java/util/List.java");
         assert_eq!(jdk_source(&archive, &sources, "java/util/List.java"), Some(list.clone()));
@@ -1332,6 +1392,21 @@ mod tests {
         // The next time it comes from the folder.
         std::fs::remove_file(&archive).unwrap();
         assert_eq!(jdk_source(&archive, &sources, "java/util/List.java"), Some(list));
+    }
+
+    #[test]
+    fn test_library_sources_lists_the_modules_next_to_the_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().to_path_buf();
+        for file in ["lib/core/src/main/java/a/B.java", "single/src/main/java/a/C.java", "own/src/main/java/a/D.java"] {
+            std::fs::create_dir_all(parent.join(file).parent().unwrap()).unwrap();
+            std::fs::write(parent.join(file), "").unwrap();
+        }
+        let roots = sibling_source_roots(std::slice::from_ref(&parent), &[parent.join("own")]);
+        assert_eq!(roots, [parent.join("lib/core/src/main/java"), parent.join("single/src/main/java")]);
+        let sources = library_sources(vec![parent.clone()], vec![parent.join("own")]);
+        assert_eq!(sources("a/B.java"), Some(parent.join("lib/core/src/main/java/a/B.java")));
+        assert_eq!((sources("a/D.java"), sources("a/B.java").is_some()), (None, true));
     }
 
     #[test]

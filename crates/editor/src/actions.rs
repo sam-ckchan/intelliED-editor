@@ -443,6 +443,8 @@ actions!(
         CancelLanguageServerWork,
         /// Clears flycheck results.
         ClearFlycheck,
+        /// Changes and saves the usages of a reviewed rename.
+        ApplyRename,
         /// Confirms the rename operation.
         ConfirmRename,
         /// Confirms completion by inserting at cursor.
@@ -736,6 +738,10 @@ actions!(
         RedoSelection,
         /// Renames the symbol at cursor.
         Rename,
+        /// Leaves the file's usages out of a reviewed rename, or takes them in again.
+        ToggleRenameFile,
+        /// Leaves the usage out of a reviewed rename, or takes it in again.
+        ToggleRenameUsage,
         /// Restarts the language server for the current file.
         RestartLanguageServer,
         /// Reverses the order of selected lines.

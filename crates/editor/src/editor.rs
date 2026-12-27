@@ -61,6 +61,7 @@ mod input;
 mod markdown_actions;
 mod navigation;
 mod occurrences;
+mod rename_review;
 mod rewrap;
 mod selection;
 mod statements;
@@ -1382,6 +1383,8 @@ pub struct Editor {
     pub lookup_key: Option<Box<dyn Any + Send + Sync>>,
     /// The matches of a tab that lists code locations.
     occurrences: Option<occurrences::Occurrences>,
+    /// Set in the tab that shows a rename before it is made.
+    rename_review: Option<rename_review::RenameReview>,
     #[allow(clippy::type_complexity)]
     on_local_selections_changed: Option<Box<dyn Fn(Point, &mut Window, &mut Context<Self>) + 'static>>,
     suppress_selection_callback: bool,
@@ -2257,6 +2260,7 @@ impl Editor {
             folding_newlines: Task::ready(()),
             lookup_key: None,
             occurrences: None,
+            rename_review: None,
             select_next_options: None,
             on_local_selections_changed: None,
             suppress_selection_callback: false,
@@ -2376,6 +2380,9 @@ impl Editor {
         key_context.set("mode", mode);
         if self.pending_rename.is_some() {
             key_context.add("renaming");
+        }
+        if self.rename_review.is_some() {
+            key_context.add("rename_review");
         }
 
         if let Some(snippet_stack) = self.snippet_stack.last() {
@@ -5947,6 +5954,13 @@ impl Editor {
 
         let names = (rename.old_name.to_string(), new_name.clone());
         let project = self.project.clone()?;
+        if Project::is_java(&buffer, cx) {
+            let planned = project.update(cx, |project, cx| project.plan_java_rename(&buffer, start, new_name, cx));
+            return Some(cx.spawn_in(window, async move |_, cx| {
+                let review = planned.await?;
+                workspace.update_in(cx, |workspace, window, cx| Self::open_rename_review(review, workspace, window, cx))
+            }));
+        }
         let unsaved_before = project.read(cx).unsaved_buffers(cx);
         let rename = self.semantics_provider.as_ref()?.perform_rename(
             &buffer,
@@ -5959,17 +5973,7 @@ impl Editor {
         Some(cx.spawn_in(window, async move |editor, cx| {
             let transaction = rename.await?;
             if !transaction.0.is_empty() {
-                let edits = transaction.clone();
-                let title = format!("Rename: {} → {}", names.0, names.1);
-                let (id, saved) =
-                    project.update(cx, |project, cx| project.save_rename(names, transaction, &unsaved_before, cx));
-                let report = saved.await;
-                let unsaved: Vec<_> =
-                    edits.0.into_iter().filter(|(buffer, _)| report.unsaved.contains(buffer)).collect();
-                show_rename_report(report, Some(id), &project, &workspace, cx)?;
-                // What couldn't be saved stays in sight, even of files that weren't open.
-                let unsaved = ProjectTransaction(unsaved.into_iter().collect(), Vec::new());
-                Self::open_project_transaction(&editor, workspace, unsaved, title, cx).await?;
+                Self::save_rename(&editor, names, transaction, &unsaved_before, 0, &project, workspace, cx).await?;
             }
 
             editor.update(cx, |editor, cx| {
@@ -5977,6 +5981,35 @@ impl Editor {
             })?;
             Ok(())
         }))
+    }
+
+    /// Saves a rename that was just made in the buffers and tells what was done. `unsure`: how many
+    /// more places may have needed it.
+    #[allow(clippy::too_many_arguments)]
+    async fn save_rename(
+        editor: &WeakEntity<Self>,
+        names: (String, String),
+        transaction: ProjectTransaction,
+        unsaved_before: &FxHashSet<Entity<Buffer>>,
+        unsure: usize,
+        project: &Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        let edits = transaction.clone();
+        let title = format!("Rename: {} → {}", names.0, names.1);
+        let (id, saved) = project.update(cx, |project, cx| project.save_rename(names, transaction, unsaved_before, cx));
+        let mut report = saved.await;
+        if unsure > 0 {
+            let places =
+                if unsure == 1 { "1 uncertain place was".into() } else { format!("{unsure} uncertain places were") };
+            report.message = format!("{}. {places} left as before", report.message);
+        }
+        let unsaved: Vec<_> = edits.0.into_iter().filter(|(buffer, _)| report.unsaved.contains(buffer)).collect();
+        show_rename_report(report, Some(id), project, &workspace, cx)?;
+        // What couldn't be saved stays in sight, even of files that weren't open.
+        let unsaved = ProjectTransaction(unsaved.into_iter().collect(), Vec::new());
+        Self::open_project_transaction(editor, workspace, unsaved, title, cx).await
     }
 
     /// Undoes (or redoes) in every file when the last change at the cursor is a saved rename.
@@ -8299,6 +8332,11 @@ impl SemanticsProvider for WeakEntity<Project> {
         };
 
         this.update(cx, |project, cx| {
+            if Project::is_java(buffer, cx) {
+                let range = project.prepare_java_rename(buffer, position, cx);
+                return cx
+                    .spawn(async move |_, _| Ok(Some(RenameTarget { range: range.await?, language_server_id: None })));
+            }
             let buffer = buffer.clone();
             let task = project.prepare_rename(buffer.clone(), position, cx);
             cx.spawn(async move |project, cx| {

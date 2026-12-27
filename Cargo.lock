@@ -3082,6 +3082,8 @@ dependencies = [
  "tempfile",
  "terminal",
  "text",
+ "tree-sitter",
+ "tree-sitter-java",
  "usvg",
  "util",
  "watch",

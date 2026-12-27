@@ -710,6 +710,15 @@ impl EditorElement {
             }
         });
 
+        if editor.read(cx).rename_review.is_some() {
+            register_action(editor, window, Editor::toggle_rename_usage);
+            register_action(editor, window, Editor::toggle_rename_file);
+            register_action(editor, window, |editor, action, window, cx| {
+                if let Some(task) = editor.apply_rename(action, window, cx) {
+                    editor.detach_and_notify_err(task, window, cx);
+                }
+            });
+        }
         if !editor.read(cx).read_only(cx) {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
