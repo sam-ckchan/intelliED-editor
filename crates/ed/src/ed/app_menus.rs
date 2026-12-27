@@ -56,8 +56,6 @@ pub fn app_menus(_cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("About intelliED", ed_actions::About),
                 MenuItem::separator(),
-                MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
-                MenuItem::separator(),
                 MenuItem::action("Hide intelliED", super::Hide),
                 MenuItem::action("Hide Others", super::HideOthers),
                 MenuItem::action("Show All", super::ShowAll),
