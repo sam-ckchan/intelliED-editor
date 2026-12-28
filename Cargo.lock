@@ -3085,6 +3085,7 @@ dependencies = [
  "text",
  "tree-sitter",
  "tree-sitter-java",
+ "tree-sitter-rust",
  "usvg",
  "util",
  "watch",

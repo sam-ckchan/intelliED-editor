@@ -2709,9 +2709,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = Rc::clone(active_tooltip);
         move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
-            if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
-            }
+            // The click may open something here, which a pending tooltip would cover.
+            clear_tooltip(&active_tooltip, tooltip_id, window);
         }
     });
 
@@ -2720,15 +2719,22 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &ScrollWheelEvent, _phase, window: &mut Window, _cx| {
             // Scrolling moves content under a still pointer, so a pending tooltip would be shown
             // over whatever element ends up beneath it.
-            let is_waiting_for_show =
-                matches!(active_tooltip.borrow().as_ref(), Some(ActiveTooltip::WaitingForShow { .. }));
-            if is_waiting_for_show {
-                active_tooltip.borrow_mut().take();
-            } else if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
-            }
+            clear_tooltip(&active_tooltip, tooltip_id, window);
         }
     });
+}
+
+fn clear_tooltip(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_id: Option<TooltipId>,
+    window: &mut Window,
+) {
+    let is_waiting_for_show = matches!(active_tooltip.borrow().as_ref(), Some(ActiveTooltip::WaitingForShow { .. }));
+    if is_waiting_for_show {
+        active_tooltip.borrow_mut().take();
+    } else if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+        clear_active_tooltip_if_not_hoverable(active_tooltip, window);
+    }
 }
 
 /// Handles displaying tooltips when an element is hovered.

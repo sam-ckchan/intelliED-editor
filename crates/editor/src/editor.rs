@@ -63,6 +63,7 @@ mod markdown_actions;
 mod navigation;
 mod occurrences;
 mod references;
+mod relations;
 mod rename_review;
 mod rewrap;
 mod selection;
@@ -579,7 +580,8 @@ use project::ProjectTransaction;
 use project::References;
 use project::WorktreeId;
 use project::git_store::GitStoreEvent;
-use project::java_counts::UsageCount;
+use project::java_counts::DeclarationMarks;
+use project::java_implementations::Direction as RelationDirection;
 use project::lsp_store::BufferSemanticTokens;
 use project::lsp_store::CacheInlayHints;
 use project::lsp_store::CompletionDocumentation;
@@ -591,6 +593,7 @@ use project::project_settings::GoToDiagnosticSeverityFilter;
 use project::rename::RenameId;
 use project::rename::RenameReport;
 use rand::seq::SliceRandom;
+pub use references::ListKind;
 pub use references::ReferencesPicker;
 use regex::Regex;
 use rustc_hash::FxHashMap;
@@ -1439,6 +1442,7 @@ pub struct EditorSnapshot {
     show_code_actions: Option<bool>,
     show_runnables: Option<bool>,
     git_blame_gutter_max_author_length: Option<usize>,
+    relation_slots: usize,
     pub display_snapshot: DisplaySnapshot,
     pub placeholder_display_snapshot: Option<DisplaySnapshot>,
     is_focused: bool,
@@ -1465,6 +1469,8 @@ pub struct NavigationOverlayLabel {
 pub struct GutterDimensions {
     pub left_padding: Pixels,
     pub right_padding: Pixels,
+    /// Between the line numbers and the fold arrows, for the icons of implementations.
+    pub relations_width: Pixels,
     pub width: Pixels,
     pub margin: Pixels,
     pub git_blame_entries_width: Option<Pixels>,
@@ -2668,6 +2674,7 @@ impl Editor {
             show_code_actions: self.show_code_actions,
             show_runnables: self.show_runnables,
             git_blame_gutter_max_author_length,
+            relation_slots: self.relation_slots(cx),
             scroll_anchor: self.scroll_manager.shared_scroll_anchor(cx),
             display_snapshot,
             placeholder_display_snapshot: self
@@ -8210,14 +8217,26 @@ pub trait SemanticsProvider {
         cx: &mut App,
     ) -> Option<Task<Result<Option<References>>>>;
 
-    /// How often the declarations of a file are used, where that is counted.
+    /// How often the declarations of a file are used, where that is counted, and how they relate.
     /// `within`: where the declarations are that matter now. Java gives all, as they take the same time.
-    fn usage_counts(
+    fn declaration_marks(
         &self,
         _: &Entity<Buffer>,
         _within: Range<text::Anchor>,
         _: &mut App,
-    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+    ) -> Option<Task<Result<DeclarationMarks>>> {
+        None
+    }
+
+    /// What implements or overrides the name at `position`, or what it implements or overrides, with the
+    /// places that aren't certain. `None` where that isn't shown.
+    fn related(
+        &self,
+        _: &Entity<Buffer>,
+        _position: text::Anchor,
+        _: RelationDirection,
+        _: &mut App,
+    ) -> Option<Task<Result<References>>> {
         None
     }
 
@@ -8282,17 +8301,38 @@ impl SemanticsProvider for WeakEntity<Project> {
         self.update(cx, |project, cx| project.references(buffer, position, cx)).ok()
     }
 
-    fn usage_counts(
+    fn declaration_marks(
         &self,
         buffer: &Entity<Buffer>,
         within: Range<text::Anchor>,
         cx: &mut App,
-    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+    ) -> Option<Task<Result<DeclarationMarks>>> {
         self.update(cx, |project, cx| {
-            project.java_usage_counts(buffer, cx).or_else(|| project.rust_usage_counts(buffer, within, cx))
+            project.java_declaration_marks(buffer, cx).or_else(|| project.rust_declaration_marks(buffer, within, cx))
         })
         .ok()
         .flatten()
+    }
+
+    fn related(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        direction: RelationDirection,
+        cx: &mut App,
+    ) -> Option<Task<Result<References>>> {
+        let is_java = Project::is_java(buffer, cx);
+        if !is_java && !Project::is_rust(buffer, cx) {
+            return None;
+        }
+        self.update(cx, |project, cx| {
+            if is_java {
+                project.java_related(buffer, position, direction, cx)
+            } else {
+                project.rust_related(buffer, position, direction, cx)
+            }
+        })
+        .ok()
     }
 
     fn supports_inlay_hints(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool {
@@ -8644,10 +8684,13 @@ impl EditorSnapshot {
                 px(0.)
             };
 
+            let relations_width = ch_width * (relations::SLOT_COLUMNS * self.relation_slots as f32);
+
             GutterDimensions {
                 left_padding,
                 right_padding,
-                width: line_gutter_width + left_padding + right_padding,
+                relations_width,
+                width: line_gutter_width + left_padding + relations_width + right_padding,
                 margin: GutterDimensions::default_gutter_margin(font_id, font_size, cx),
                 git_blame_entries_width,
             }

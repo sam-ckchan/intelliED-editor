@@ -1,4 +1,5 @@
-//! How often the classes, methods and fields of a Java file are used in the project.
+//! How often the classes, methods and fields of a Java file are used in the project, and which of
+//! them implement, extend or override each other.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,6 +17,13 @@ use rustc_hash::FxHashSet as HashSet;
 use text::Anchor;
 
 use crate::Project;
+use crate::java_implementations::Relation;
+use crate::java_implementations::overridden;
+use crate::java_implementations::overridden_relation;
+use crate::java_implementations::overriding;
+use crate::java_implementations::overriding_relation;
+use crate::java_implementations::subtypes;
+use crate::java_implementations::subtypes_relation;
 use crate::java_index::FileId;
 use crate::java_index::Index;
 use crate::java_index::Kind;
@@ -28,10 +36,12 @@ use crate::java_index::node_at;
 use crate::java_search::Effort;
 use crate::java_search::JavaQuery;
 use crate::java_search::Place;
+use crate::java_search::Scan;
 use crate::java_search::SymbolKind;
 use crate::java_search::read;
 use crate::java_search::scan;
 use crate::java_search::with_deep_stack;
+use crate::java_usages::Heirs;
 use crate::java_usages::annotations;
 use crate::java_usages::search;
 use crate::java_usages::target;
@@ -47,6 +57,14 @@ pub struct UsageCount {
     pub name: Range<Anchor>,
     /// `None` if a number would say too much: nothing was found, but that isn't sure.
     pub text: Option<String>,
+}
+
+/// What is shown at the declarations of a file.
+#[derive(Clone, Debug, Default)]
+pub struct DeclarationMarks {
+    pub counts: Vec<UsageCount>,
+    /// With the names in the declarations.
+    pub relations: Vec<(Range<Anchor>, Relation)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,13 +99,13 @@ impl Drop for StopOnDrop {
 }
 
 impl Project {
-    /// The usages of the classes, methods and fields in a Java file of the project, `None` for other
-    /// files. Dropping the task stops the search.
-    pub fn java_usage_counts(
+    /// The usages and relations of the classes, methods and fields in a Java file of the project, `None`
+    /// for other files. Dropping the task stops the search.
+    pub fn java_declaration_marks(
         &self,
         buffer: &Entity<Buffer>,
         cx: &Context<Self>,
-    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+    ) -> Option<Task<Result<DeclarationMarks>>> {
         if !Self::is_java(buffer, cx) {
             return None;
         }
@@ -101,18 +119,20 @@ impl Project {
                 (project.java_query(&buffer, Anchor::min_for_buffer(snapshot.buffer_id()), cx), snapshot)
             })?;
             let Some(query) = query else {
-                return Ok(Vec::new());
+                return Ok(DeclarationMarks::default());
             };
             let effort = Effort { in_background: true, ..Effort::default() };
             let _stop = StopOnDrop(effort.stopped.clone());
             cx.background_spawn(async move {
                 with_deep_stack(|| {
-                    let found = counts(&JavaQuery { effort, ..query() }).unwrap_or_default();
-                    let anchored = found.into_iter().map(|count| UsageCount {
-                        name: snapshot.anchor_after(count.name.start)..snapshot.anchor_before(count.name.end),
-                        text: count.text(),
-                    });
-                    Ok(anchored.collect())
+                    let (counts, relations) = marks(&JavaQuery { effort, ..query() }).unwrap_or_default();
+                    let anchored =
+                        |name: Range<usize>| snapshot.anchor_after(name.start)..snapshot.anchor_before(name.end);
+                    let count = |count: Count| UsageCount { text: count.text(), name: anchored(count.name) };
+                    Ok(DeclarationMarks {
+                        counts: counts.into_iter().map(count).collect(),
+                        relations: relations.into_iter().map(|(name, relation)| (anchored(name), relation)).collect(),
+                    })
                 })
             })
             .await
@@ -135,7 +155,9 @@ enum DeclaredKind {
     Field,
 }
 
-fn counts(query: &JavaQuery) -> Option<Vec<Count>> {
+type Marks = (Vec<Count>, Vec<(Range<usize>, Relation)>);
+
+fn marks(query: &JavaQuery) -> Option<Marks> {
     let path = query.path.to_string_lossy().into_owned();
     let alone = Sources {
         project: HashMap::default(),
@@ -151,7 +173,8 @@ fn counts(query: &JavaQuery) -> Option<Vec<Count>> {
     let mut index = Index::new(&scan.sources);
     // The first file of an index, so the types have the same numbers as in the other one.
     let file = index.load(&path, true)?;
-    let mut heirs = HashMap::default();
+    let mut heirs = Heirs::default();
+    let relations = relations(&mut index, &scan, &mut heirs, file);
     let mut targets = Vec::new();
     let mut reachable = Vec::new();
     for it in &declared {
@@ -163,15 +186,34 @@ fn counts(query: &JavaQuery) -> Option<Vec<Count>> {
     drop(index);
     let found = search(&query.effort, &scan, &targets);
     let all = declared.iter().zip(reachable).zip(found);
-    Some(
-        all.map(|((it, reachable), found)| Count {
-            name: it.at..it.at + it.name.len(),
-            usages: found.usages.len(),
-            uncertain: !found.unsure.is_empty(),
-            reachable,
-        })
-        .collect(),
-    )
+    let counts = all.map(|((it, reachable), found)| Count {
+        name: it.at..it.at + it.name.len(),
+        usages: found.usages.len(),
+        uncertain: !found.unsure.is_empty(),
+        reachable,
+    });
+    Some((counts.collect(), relations))
+}
+
+/// Of the types and methods of `file`, also those in anonymous classes.
+fn relations(index: &mut Index, scan: &Scan, heirs: &mut Heirs, file: FileId) -> Vec<(Range<usize>, Relation)> {
+    let mut found = Vec::new();
+    for owner in index.files[file].types.clone() {
+        let ty = index.types[owner].clone();
+        let below = subtypes(index, scan, heirs, owner);
+        let relation = subtypes_relation(index, owner, &below);
+        found.extend(relation.map(|relation| (ty.at..ty.at + ty.name.len(), relation)));
+        for (number, method) in ty.methods.iter().enumerate().filter(|(_, method)| method.at != usize::MAX) {
+            let id = (owner, number);
+            let below = overriding(index, scan, heirs, id);
+            let above = overridden(index, scan, heirs, id);
+            let both = [overriding_relation(index, id, &below), overridden_relation(index, &above)];
+            let name = method.at..method.at + method.name.len();
+            found.extend(both.into_iter().flatten().map(|relation| (name.clone(), relation)));
+        }
+    }
+    found.sort_by_key(|(name, _)| name.start);
+    found
 }
 
 /// The classes, methods and fields of `file`.
@@ -270,7 +312,45 @@ mod tests {
         let (_directory, query) = project(files).unwrap();
         let source = read(&query, &query.path).unwrap();
         let line = |count: &Count| format!("{} {}", &source[count.name.clone()], count.text().unwrap_or("-".into()));
-        counts(&query).unwrap().iter().map(line).collect()
+        marks(&query).unwrap().0.iter().map(line).collect()
+    }
+
+    /// The texts of the icons in the file with a `^`, with the names that they are beside.
+    fn icons(files: &[(&str, &str)]) -> Vec<String> {
+        let (_directory, query) = project(files).unwrap();
+        let source = read(&query, &query.path).unwrap();
+        let line =
+            |(name, relation): &(Range<usize>, Relation)| format!("{}: {}", &source[name.clone()], relation.text);
+        marks(&query).unwrap().1.iter().map(line).collect()
+    }
+
+    #[test]
+    fn test_icons() {
+        let shape =
+            "package a; public interface ^Shape { int area(); default String label() { return null; } int no(); }";
+        let circle = "package a; public class Circle implements Shape { public int area() { return 3; } }";
+        let page = "package a; class Page {
+            Shape shape = new Shape() { public int area() { return 0; } public String label() { return null; } };
+        }";
+        let files =
+            |shape, circle, page| icons(&[("a/Shape.java", shape), ("a/Circle.java", circle), ("a/Page.java", page)]);
+        assert_eq!(
+            files(shape, circle, page),
+            ["Shape: 2 implementations", "area: 2 implementations", "label: Overridden in an anonymous class in Page",]
+        );
+        let shape = "package a; public interface Shape { int area(); default String label() { return null; } }";
+        let (marked_circle, marked_page) = (format!("^{circle}"), format!("^{page}"));
+        assert_eq!(files(shape, &marked_circle, page), ["area: Implements area in Shape"]);
+        // Methods of anonymous classes have icons too, but no usage counts.
+        assert_eq!(
+            files(shape, circle, &marked_page),
+            ["area: Implements area in Shape", "label: Overrides label in Shape"]
+        );
+        let classes = "^class Base { int size() { return 0; } } class Wide extends Base { int size() { return 1; } }";
+        assert_eq!(
+            icons(&[("Base.java", classes)]),
+            ["Base: Extended by Wide", "size: Overridden in Wide", "size: Overrides size in Base",]
+        );
     }
 
     #[test]

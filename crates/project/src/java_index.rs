@@ -47,7 +47,7 @@ struct Import {
     wildcard: bool,
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Span(usize, usize);
+pub(crate) struct Span(pub(crate) usize, pub(crate) usize);
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Kind {
     Class,
@@ -65,7 +65,7 @@ pub(crate) struct Type {
     pub(crate) outer: Option<TypeId>,
     pub(crate) kind: Kind,
     params: Vec<usize>,
-    supers: Vec<Span>,
+    pub(crate) supers: Vec<Span>,
     pub(crate) fields: Vec<Field>,
     pub(crate) methods: Vec<Method>,
     nested: Vec<(String, TypeId)>,
@@ -89,7 +89,7 @@ pub(crate) struct Method {
     dims: usize,
     vars: Vec<usize>,
     pub(crate) is_static: bool,
-    has_body: bool,
+    pub(crate) has_body: bool,
     pub(crate) is_private: bool,
     pub(crate) ctor: bool,
     values: bool,
@@ -287,7 +287,7 @@ fn is_type_node(k: &str) -> bool {
 fn dotted(f: &File, n: Node) -> String {
     text(f, n).chars().filter(|c| !c.is_whitespace()).collect()
 }
-fn has_mod(f: &File, n: Node, m: &str) -> bool {
+pub(crate) fn has_mod(f: &File, n: Node, m: &str) -> bool {
     child(n, "modifiers").is_some_and(|k| {
         let mut c = k.walk();
         k.children(&mut c).any(|x| text(f, x) == m)

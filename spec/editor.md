@@ -134,7 +134,7 @@
 - No mouse-wheel zoom: Cmd/Ctrl+scroll scrolls like a plain scroll and never
   changes the buffer font size (removed with its `mouse_wheel_zoom` setting).
 - The gutter has no settings: line numbers (with space reserved for 4
-  digits), runnables, fold toggles and default-width git diff strips are
+  digits), runnables, implementation icons (`languages.md`), fold toggles and default-width git diff strips are
   always shown. There is no `gutter` settings block and no
   `editor::ToggleLineNumbers` action or keybinding.
 - Gutter line numbers are always absolute. Relative line numbers are removed

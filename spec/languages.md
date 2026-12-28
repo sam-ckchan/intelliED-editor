@@ -321,6 +321,21 @@
     the screen and waits until the server has loaded the project. Meanwhile the old numbers stay at the ends of their
     lines.
   - Only the numbers in open editors are kept: there is no index.
+- Icons right of the line number, as in IntelliJ, lead from a declaration to what implements or overrides it (arrow
+  down) and from a method to what it implements or overrides (arrow up); green for interfaces, traits and abstract
+  methods, blue for classes and methods with code (`editor::relations`). The tooltip names the only place or counts
+  them; a click goes there or lists several as usages are listed. They come with the usage counts, by the same rules.
+  Such files always have room for one icon in a line, and for two where a line has both.
+  - Java (`project::java_implementations`): types with classes below them at any depth, with anonymous classes, enums
+    and records but not interfaces; methods with an overriding method that has code, also one that a class inherits
+    from a class which doesn't know the interface. The way up goes to the nearest methods, also in libraries whose
+    source is known. Lambdas and method references aren't looked for. What isn't certain is only counted in the
+    tooltip and shown in a group of its own in the list; there is no icon if nothing is certain.
+  - Rust (`lsp_store::rust_implementations`): traits and their methods, as rust-analyzer counts them, and the methods
+    in an `impl` of a trait, not associated types and constants.
+- Go to implementation (`cmd-alt-b`, the context menu) in Java needs no language server and does the same as a click on
+  the arrow down. It also works from a call or the name of a type; then the code that is named comes first if it has a
+  body, as it may be what runs.
 - Go to definition (cmd-click, `cmd-b`) on the name of a declaration goes to its usages, in every language: one is
   jumped to, several show in a list at the caret, none says so. A plain click only places the caret.
 - External library sources (e.g. dependency crates) open as library worktrees,

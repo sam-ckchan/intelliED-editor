@@ -28,9 +28,17 @@ use crate::rename_review::locations;
 
 /// Opens the list. The picker is in a crate that builds on this one.
 #[derive(Clone, Copy)]
-pub struct ReferencesPicker(pub fn(References, WeakEntity<Editor>, &mut Window, &mut App));
+pub struct ReferencesPicker(pub fn(References, ListKind, WeakEntity<Editor>, &mut Window, &mut App));
 
 impl Global for ReferencesPicker {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    Usages,
+    Implementations,
+    /// What a method implements or overrides.
+    Overridden,
+}
 
 /// Places that may belong to a list of code locations, but it isn't certain.
 #[derive(Clone)]
@@ -116,10 +124,7 @@ impl Editor {
                     Next::Declaration => found.declaration.map(|it| editor.open_location(it, false, window, cx)),
                     Next::Only => found.locations.pop().map(|it| editor.open_location(it, false, window, cx)),
                     Next::List => {
-                        if let Some(ReferencesPicker(open)) = cx.try_global::<ReferencesPicker>().copied() {
-                            let editor = cx.entity().downgrade();
-                            window.defer(cx, move |window, cx| open(found, editor, window, cx));
-                        }
+                        Self::open_list(found, ListKind::Usages, window, cx);
                         Some(Task::ready(Ok(Navigated::Yes)))
                     }
                     Next::Nothing => {
@@ -135,6 +140,13 @@ impl Editor {
                 None => Ok(Navigated::No),
             }
         })
+    }
+
+    pub(crate) fn open_list(found: References, kind: ListKind, window: &Window, cx: &mut Context<Self>) {
+        if let Some(ReferencesPicker(open)) = cx.try_global::<ReferencesPicker>().copied() {
+            let editor = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| open(found, kind, editor, window, cx));
+        }
     }
 
     /// Lists the places that may belong to this tab.

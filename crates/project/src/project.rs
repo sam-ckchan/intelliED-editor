@@ -12,6 +12,7 @@ pub mod color_extractor;
 pub mod git_store;
 pub mod image_store;
 pub mod java_counts;
+pub mod java_implementations;
 mod java_index;
 pub mod java_navigation;
 pub mod java_rename;
@@ -172,6 +173,7 @@ use worktree_store::WorktreeStore;
 use worktree_store::WorktreeStoreEvent;
 
 use crate::git_store::GitStore;
+use crate::java_implementations::Direction;
 use crate::lsp_store::SymbolLocation;
 use crate::project_search::SearchResultsHandle;
 use crate::worktree_store::WorktreeIdCounter;
@@ -1845,6 +1847,14 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
         let position = position.to_point_utf16(buffer.read(cx));
+        if Self::is_java(buffer, cx) {
+            let position = buffer.read(cx).anchor_before(position);
+            let related = self.java_related(buffer, position, Direction::Down, cx);
+            return cx.background_spawn(async move {
+                let link = |target| LocationLink { origin: None, target };
+                Ok(Some(related.await?.locations.into_iter().map(link).collect()))
+            });
+        }
         self.lsp_store.update(cx, |lsp_store, cx| lsp_store.implementations(buffer, position, cx))
     }
 

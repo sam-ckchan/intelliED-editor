@@ -2,6 +2,7 @@
 //! place too, so only the numbers are kept.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,12 +21,14 @@ use text::ToOffset as _;
 use crate::LspAction;
 use crate::LspStore;
 use crate::Project;
+use crate::java_counts::DeclarationMarks;
 use crate::java_counts::UsageCount;
 use crate::lsp_command::GetCodeLens;
 use crate::lsp_store::rust_analyzer_ext::RUST_ANALYZER_NAME;
+use crate::lsp_store::rust_implementations::relations;
 
 /// More would keep other requests to the server waiting.
-const REQUESTS_AT_ONCE: usize = 4;
+pub(super) const REQUESTS_AT_ONCE: usize = 4;
 const LOADING_CHECK: Duration = Duration::from_millis(500);
 
 /// Whether the lens gives the number of references, which rust-analyzer says before it counts them.
@@ -49,28 +52,32 @@ impl Project {
         buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Rust")
     }
 
-    /// The usages of the types and functions declared in `within`, `None` for a file that isn't Rust
+    /// The usages of the types and functions declared in `within` and all relations, `None` for a file that isn't Rust
     /// or not in the project. Dropping the task cancels the requests.
-    pub fn rust_usage_counts(
+    pub fn rust_declaration_marks(
         &self,
         buffer: &Entity<Buffer>,
         within: Range<Anchor>,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+    ) -> Option<Task<Result<DeclarationMarks>>> {
         let worktree = buffer.read(cx).file()?.worktree_id(cx);
         let in_project = self.worktree_for_id(worktree, cx)?.read(cx).is_visible();
-        (in_project && Self::is_rust(buffer, cx))
-            .then(|| self.lsp_store.update(cx, |store, cx| store.rust_usage_counts(buffer.clone(), within, cx)))
+        if !in_project || !Self::is_rust(buffer, cx) {
+            return None;
+        }
+        let path = buffer.read(cx).file()?.as_local()?.abs_path(cx);
+        Some(self.lsp_store.update(cx, |store, cx| store.rust_declaration_marks(buffer.clone(), path, within, cx)))
     }
 }
 
 impl LspStore {
-    fn rust_usage_counts(
+    fn rust_declaration_marks(
         &self,
         buffer: Entity<Buffer>,
+        path: PathBuf,
         within: Range<Anchor>,
         cx: &Context<Self>,
-    ) -> Task<Result<Vec<UsageCount>>> {
+    ) -> Task<Result<DeclarationMarks>> {
         cx.spawn(async move |this, cx| {
             // The numbers would be too low while the server loads the project.
             while this.read_with(cx, |this, _| this.is_loading())? {
@@ -80,12 +87,13 @@ impl LspStore {
                 this.update(cx, |this, cx| this.request_filtered_lsp_locally(&buffer, GetCodeLens, None, cx))?.await;
             let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
             let within = within.start.to_offset(&snapshot)..=within.end.to_offset(&snapshot);
-            let requests = this.read_with(cx, |this, _| {
-                let mut requests = Vec::new();
+            let (requests, asked) = this.read_with(cx, |this, _| {
+                let (mut requests, mut asked) = (Vec::new(), None);
                 for (server, actions) in lenses {
                     let Some(server) = this.language_server_for_id(server) else {
                         continue;
                     };
+                    asked = asked.or_else(|| Some(server.clone()));
                     for action in actions {
                         if let LspAction::CodeLens(lens) = action.lsp_action
                             && is_reference_lens(&lens)
@@ -95,13 +103,19 @@ impl LspStore {
                         }
                     }
                 }
-                requests
+                (requests, asked)
             })?;
             let counts = futures::stream::iter(requests).map(|(name, lens, server)| async move {
                 let lens = server.request::<CodeLensResolve>(lens, LSP_REQUEST_TIMEOUT).await.into_response();
                 UsageCount { name, text: lens.ok().as_ref().and_then(count_text) }
             });
-            Ok(cx.background_spawn(counts.buffer_unordered(REQUESTS_AT_ONCE).collect()).await)
+            Ok(cx
+                .background_spawn(async move {
+                    let counts = counts.buffer_unordered(REQUESTS_AT_ONCE).collect().await;
+                    let relations = relations(&snapshot, asked.as_deref(), &path).await;
+                    DeclarationMarks { counts, relations }
+                })
+                .await)
         })
     }
 

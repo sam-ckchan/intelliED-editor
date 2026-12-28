@@ -49,7 +49,7 @@ use crate::java_search::occurrences;
 use crate::java_search::scan;
 use crate::java_search::with_deep_stack;
 
-type Ranges = Vec<(PathBuf, Vec<Range<usize>>)>;
+pub(crate) type Ranges = Vec<(PathBuf, Vec<Range<usize>>)>;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Found {
@@ -164,11 +164,11 @@ fn find(query: &JavaQuery) -> Result<Found> {
     let mut index = Index::new(&scan.sources);
     let path = query.path.to_string_lossy().into_owned();
     let file = index.load(&path, true).context("This file can't be read")?;
-    let mut heirs_of = HashMap::default();
+    let mut known_heirs = Heirs::default();
     let declared = declarations_at(&mut index, file, start.range.start, &name)?;
     let mut targets = Vec::new();
     for symbol in &declared {
-        targets.push(target(&mut index, &scan, &mut heirs_of, &name, *symbol));
+        targets.push(target(&mut index, &scan, &mut known_heirs, &name, *symbol));
     }
     let on_declaration = declared.iter().any(|(_, symbol)| *symbol == (file, start.range.start));
     let declaration = (!on_declaration).then(|| {
@@ -187,7 +187,7 @@ fn find(query: &JavaQuery) -> Result<Found> {
     Ok(Found { name, declaration, usages: by_file(usages), unsure: by_file(unsure), called_by_library })
 }
 
-fn by_file(mut places: Vec<(String, Range<usize>)>) -> Ranges {
+pub(crate) fn by_file(mut places: Vec<(String, Range<usize>)>) -> Ranges {
     places.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
     places.dedup();
     let mut files: Ranges = Vec::new();
@@ -200,10 +200,10 @@ fn by_file(mut places: Vec<(String, Range<usize>)>) -> Ranges {
     files
 }
 
-type Declared = (Option<SymbolKind>, (FileId, usize));
+pub(crate) type Declared = (Option<SymbolKind>, (FileId, usize));
 
 /// What the name at `at` declares or means. `new Name()` means the constructor if there is one.
-fn declarations_at(index: &mut Index, file: FileId, at: usize, name: &str) -> Result<Vec<Declared>> {
+pub(crate) fn declarations_at(index: &mut Index, file: FileId, at: usize, name: &str) -> Result<Vec<Declared>> {
     let parsed = index.files[file].clone();
     let node = node_at(&parsed, at);
     if is_constructor_name(node) {
@@ -220,8 +220,8 @@ fn declarations_at(index: &mut Index, file: FileId, at: usize, name: &str) -> Re
             Ok(found.into_iter().map(|symbol| (None, symbol)).collect())
         }
         Res::Sym(..) | Res::Unknown => bail!("It isn't certain what {name} means here. Try it at its declaration"),
-        Res::Lib => bail!("{name} is declared in a library. Usages are only found for names of the project"),
-        Res::Other => bail!("Usages are found for classes, methods, fields, variables and type parameters"),
+        Res::Lib => bail!("{name} is declared in a library. Only names of the project can be looked up"),
+        Res::Other => bail!("Only classes, methods, fields, variables and type parameters can be looked up"),
     }
 }
 
@@ -231,12 +231,17 @@ fn is_constructor_name(node: tree_sitter::Node) -> bool {
     })
 }
 
-type Heirs = HashMap<TypeId, Vec<TypeId>>;
+pub(crate) type Heirs = HashMap<TypeId, Vec<TypeId>>;
+
+/// `id` and every project type below it, looked for once.
+pub(crate) fn heirs_of(index: &mut Index, scan: &Scan, known: &mut Heirs, id: TypeId) -> Vec<TypeId> {
+    known.entry(id).or_insert_with(|| heirs(index, scan, id)).clone()
+}
 
 pub(crate) fn target(
     index: &mut Index,
     scan: &Scan,
-    heirs_of: &mut Heirs,
+    known_heirs: &mut Heirs,
     name: &str,
     (kind, (file, at)): Declared,
 ) -> Target {
@@ -281,7 +286,7 @@ pub(crate) fn target(
         method
     };
     if let Some(method) = method {
-        let (runs, called_by_library) = runs_through(index, scan, heirs_of, name, method);
+        let (runs, called_by_library) = runs_through(index, scan, known_heirs, name, method);
         target.kind = SymbolKind::Method;
         target.called_by_library = called_by_library;
         for (owner, method) in runs {
@@ -315,7 +320,7 @@ pub(crate) fn target(
 fn runs_through(
     index: &mut Index,
     scan: &Scan,
-    heirs_of: &mut Heirs,
+    known_heirs: &mut Heirs,
     name: &str,
     id: MethodId,
 ) -> (Vec<MethodId>, bool) {
@@ -327,7 +332,7 @@ fn runs_through(
         return (runs, false);
     }
     let heirs = if matches!(owner.kind, Kind::Class | Kind::Enum) {
-        heirs_of.entry(id.0).or_insert_with(|| heirs(index, scan, id.0)).clone()
+        heirs_of(index, scan, known_heirs, id.0)
     } else {
         vec![id.0]
     };

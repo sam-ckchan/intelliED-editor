@@ -1892,6 +1892,24 @@ impl EditorElement {
         })
     }
 
+    fn layout_relation_icons(&self, gutter: &Gutter, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        let dimensions = gutter.dimensions;
+        let slot_width = dimensions.relations_width / gutter.snapshot.relation_slots.max(1) as f32;
+        // A little into the room that the fold arrows leave free, for a gap to the numbers.
+        let gap = slot_width * 0.2;
+        let left = dimensions.width - dimensions.right_padding - dimensions.relations_width + gap;
+        self.editor.update(cx, |editor, cx| {
+            let icons = editor.relation_icons(&gutter.range, gutter.snapshot);
+            let icons = icons.into_iter().filter(|icon| !gutter.is_deleted_or_expandable(icon.row));
+            icons
+                .map(|icon| {
+                    let slot = left + slot_width * icon.slot as f32..left + slot_width * (icon.slot + 1) as f32;
+                    gutter.prepaint_centered(editor.render_relation(icon.index, cx), slot, icon.row, window, cx)
+                })
+                .collect()
+        })
+    }
+
     fn layout_expand_toggles(
         &self,
         gutter_hitbox: &Hitbox,
@@ -1989,7 +2007,10 @@ impl EditorElement {
             let scroll_top = gutter.scroll_position.y * ScrollPixelOffset::from(gutter.line_height);
             let line_origin = gutter.hitbox.origin
                 + point(
-                    gutter.hitbox.size.width - shaped_line.width - gutter.dimensions.right_padding,
+                    gutter.hitbox.size.width
+                        - shaped_line.width
+                        - gutter.dimensions.relations_width
+                        - gutter.dimensions.right_padding,
                     ix as f32 * gutter.line_height
                         - Pixels::from(scroll_top % ScrollPixelOffset::from(gutter.line_height)),
                 );
@@ -3966,6 +3987,10 @@ impl EditorElement {
                 test_indicator.paint(window, cx);
             }
 
+            for relation_icon in &mut layout.relation_icons {
+                relation_icon.paint(window, cx);
+            }
+
             for gutter_hover_button in &mut layout.gutter_hover_buttons {
                 gutter_hover_button.paint(window, cx);
             }
@@ -4619,9 +4644,7 @@ impl Gutter<'_> {
             return None;
         }
 
-        if self.row_infos.get((display_row.0.saturating_sub(self.range.start.0)) as usize).is_some_and(|row_info| {
-            row_info.expand_info.is_some() || row_info.diff_status.is_some_and(|status| status.is_deleted())
-        }) {
+        if self.is_deleted_or_expandable(display_row) {
             return None;
         }
 
@@ -4629,22 +4652,34 @@ impl Gutter<'_> {
         Some(button)
     }
 
-    fn prepaint_button(
+    fn is_deleted_or_expandable(&self, display_row: DisplayRow) -> bool {
+        self.row_infos.get((display_row.0.saturating_sub(self.range.start.0)) as usize).is_some_and(|row_info| {
+            row_info.expand_info.is_some() || row_info.diff_status.is_some_and(|status| status.is_deleted())
+        })
+    }
+
+    fn prepaint_button(&self, button: AnyElement, row: DisplayRow, window: &mut Window, cx: &mut App) -> AnyElement {
+        let git_gutter_width = EditorElement::gutter_strip_width(self.line_height)
+            + self.dimensions.git_blame_entries_width.unwrap_or_default();
+
+        // center in the slot between the git strip and the line numbers, so the gap to the
+        // numbers stays even once they fill their column (4+ digit files)
+        self.prepaint_centered(button, git_gutter_width..self.dimensions.left_padding, row, window, cx)
+    }
+
+    /// Centers `button` between two distances from the left edge of the gutter.
+    fn prepaint_centered(
         &self,
         mut button: AnyElement,
+        slot: Range<Pixels>,
         row: DisplayRow,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let available_space = size(AvailableSpace::MinContent, AvailableSpace::Definite(self.line_height));
         let indicator_size = button.layout_as_root(available_space, window, cx);
-        let git_gutter_width = EditorElement::gutter_strip_width(self.line_height)
-            + self.dimensions.git_blame_entries_width.unwrap_or_default();
-
-        // center in the slot between the git strip and the line numbers, so the gap to the
-        // numbers stays even once they fill their column (4+ digit files)
-        let slack = self.dimensions.left_padding - git_gutter_width - indicator_size.width;
-        let x = git_gutter_width + (slack / 2.).max(Pixels::ZERO);
+        let slack = slot.end - slot.start - indicator_size.width;
+        let x = slot.start + (slack / 2.).max(Pixels::ZERO);
 
         let mut y = Pixels::from((row.as_f64() - self.scroll_position.y) * ScrollPixelOffset::from(self.line_height));
         y += (self.line_height - indicator_size.height) / 2.;
@@ -6511,6 +6546,8 @@ impl Element for EditorElement {
 
                     let test_indicators = self.layout_run_indicators(&gutter, &run_indicator_rows, window, cx);
 
+                    let relation_icons = self.layout_relation_icons(&gutter, window, cx);
+
                     let editor = self.editor.read(cx);
                     let copied_row = editor.gutter_copied_row.0;
                     let hovered_row =
@@ -6711,6 +6748,7 @@ impl Element for EditorElement {
                         diff_hunk_controls,
                         mouse_context_menu,
                         test_indicators,
+                        relation_icons,
                         gutter_hover_buttons,
                         crease_toggles,
                         crease_trailers,
@@ -6881,6 +6919,7 @@ pub struct EditorLayout {
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(CursorColors, Vec<SelectionLayout>)>,
     test_indicators: Vec<AnyElement>,
+    relation_icons: Vec<AnyElement>,
     gutter_hover_buttons: Vec<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,

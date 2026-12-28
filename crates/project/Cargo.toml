@@ -57,6 +57,7 @@ worktree.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tree-sitter-rust.workspace = true
 
 [lints]
 workspace = true

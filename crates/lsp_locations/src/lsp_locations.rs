@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use editor::Editor;
 use editor::GotoDefinitionKind;
+use editor::ListKind;
 use editor::OpenResultsIn;
 use editor::ReferencesPicker;
 use editor::actions::FindAllReferences;
@@ -99,14 +100,19 @@ use workspace::pane::NavigationEntry;
 
 pub fn init(cx: &mut App) {
     popup_size::init(cx);
-    cx.set_global(ReferencesPicker(|references, editor, window, cx| {
+    cx.set_global(ReferencesPicker(|references, kind, editor, window, cx| {
         let Some(workspace) = editor.upgrade().and_then(|editor| editor.read(cx).workspace()) else {
             return;
         };
         let matches = build_location_matches(&references, cx);
+        let kind = match kind {
+            ListKind::Usages => LspPickerKind::References,
+            ListKind::Implementations => LspPickerKind::Implementation,
+            ListKind::Overridden => LspPickerKind::Declaration,
+        };
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                LspLocationsPicker::new(LspPickerKind::References, matches, editor, None, window, cx)
+                LspLocationsPicker::new(kind, matches, editor, None, window, cx)
             });
         });
     }));
@@ -237,6 +243,14 @@ impl LspPickerKind {
             LspPickerKind::Declaration => "Filter declarations…",
             LspPickerKind::Implementation => "Filter implementations…",
             LspPickerKind::TypeDefinition => "Filter type definitions…",
+        }
+    }
+
+    /// Above the places that aren't certain.
+    const fn unsure_title(self) -> &'static str {
+        match self {
+            LspPickerKind::Implementation => "Uncertain: the supertype or signature may be another one",
+            _ => "Uncertain: the name may mean the same thing here",
         }
     }
 
@@ -747,12 +761,9 @@ impl PickerDelegate for LspLocationsDelegate {
             Entry::Separator => {
                 Some(div().py(DynamicSpacing::Base04.rems()).child(Divider::horizontal()).into_any_element())
             }
-            Entry::Unsure => Some(
-                div()
-                    .px_2()
-                    .child(Label::new("Uncertain: the name may mean the same thing here").color(Color::Warning))
-                    .into_any_element(),
-            ),
+            Entry::Unsure => {
+                Some(div().px_2().child(Label::new(self.kind.unsure_title()).color(Color::Warning)).into_any_element())
+            }
             Entry::Header(path) => {
                 let file_name = path.path.file_name().map(|name| name.to_string()).unwrap_or_default();
                 let directory =

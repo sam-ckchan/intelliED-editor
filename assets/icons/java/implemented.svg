@@ -1,0 +1,4 @@
+<!-- IntelliJ: it has implementations ("I" and an arrow down) -->
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+<circle cx="6" cy="8" r="5" fill="#57965C" fill-opacity="0.16" stroke="#57965C"/><path d="M4.8 5.8H7.2M6 5.8V10.2M4.8 10.2H7.2" stroke="#57965C" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.5 4V12M11.8 10.3L13.5 12L15.2 10.3" stroke="#57965C" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

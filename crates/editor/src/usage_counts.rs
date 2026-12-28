@@ -1,5 +1,5 @@
 //! How often the classes, methods and fields of a file are used, at the end of the lines that
-//! declare them. Counted in the background while the file is shown.
+//! declare them. Counted in the background while the file is shown, together with the relations.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use project::PathChange;
 use project::Project;
 use project::UpdatedEntriesSet;
 use project::WorktreeId;
-use project::java_counts::UsageCount;
+use project::java_counts::DeclarationMarks;
 use text::ToPoint as _;
 use ui::prelude::*;
 use util::ResultExt as _;
@@ -24,6 +24,7 @@ use crate::Anchor;
 use crate::Editor;
 use crate::inlays::Inlay;
 use crate::inlays::InlayContent;
+use crate::relations::Relations;
 
 /// Changes are counted once they stop for this long.
 const PAUSE: Duration = Duration::from_secs(2);
@@ -38,11 +39,18 @@ pub(crate) struct UsageCounts {
     /// By the number in their `InlayId`.
     shown: Vec<Shown>,
     pub(crate) hovered: Option<usize>,
+    pub(crate) relations: Relations,
 }
 
 impl Default for UsageCounts {
     fn default() -> Self {
-        Self { due: Some(Duration::ZERO), counting: None, shown: Vec::new(), hovered: None }
+        Self {
+            due: Some(Duration::ZERO),
+            counting: None,
+            shown: Vec::new(),
+            hovered: None,
+            relations: Relations::default(),
+        }
     }
 }
 
@@ -108,22 +116,23 @@ impl Editor {
             let visible = visible.ok().flatten().map(|(buffer, range, _)| buffer.anchor_range_inside(range));
             let all = buffer.read_with(cx, |buffer, _| text::Anchor::min_max_range_for_buffer(buffer.buffer_id()));
             for within in visible.into_iter().chain([all]) {
-                let Some(counts) = cx.update(|cx| provider.usage_counts(&buffer, within, cx)) else {
+                let Some(marks) = cx.update(|cx| provider.declaration_marks(&buffer, within, cx)) else {
                     return;
                 };
-                if let Some(counts) = counts.await.log_err() {
-                    editor.update(cx, |editor, cx| editor.show_usage_counts(counts, cx)).ok();
+                if let Some(marks) = marks.await.log_err() {
+                    editor.update(cx, |editor, cx| editor.show_declaration_marks(marks, cx)).ok();
                 }
             }
         }));
     }
 
-    fn show_usage_counts(&mut self, counts: Vec<UsageCount>, cx: &mut Context<Self>) {
+    fn show_declaration_marks(&mut self, marks: DeclarationMarks, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let Some(buffer) = snapshot.as_singleton() else {
             return;
         };
-        let counts = counts.into_iter().filter_map(|count| {
+        self.usage_counts.relations = Relations::new(marks.relations, &snapshot);
+        let counts = marks.counts.into_iter().filter_map(|count| {
             let row = count.name.end.to_point(buffer).row;
             let name = snapshot.anchor_range_in_buffer(count.name)?;
             let line_end = Some(snapshot.anchor_after(line_end(row, &snapshot)));
