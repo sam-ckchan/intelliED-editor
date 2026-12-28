@@ -9,6 +9,7 @@ use language::Buffer;
 use language::ClientCommand;
 use project::CodeAction;
 use project::LspAction;
+use project::lsp_store::usage_counts::is_reference_lens;
 use text::OffsetRangeExt as _;
 use text::ToOffset as _;
 use text::ToPoint as _;
@@ -118,6 +119,10 @@ impl Editor {
                 actions
                     .into_iter()
                     .filter(|(_, action)| {
+                        // At the end of the line already.
+                        if matches!(&action.lsp_action, LspAction::CodeLens(lens) if is_reference_lens(lens)) {
+                            return false;
+                        }
                         let range = action.range.to_offset(&snapshot);
                         if range.is_empty() {
                             range.start.to_point(&snapshot).row == row

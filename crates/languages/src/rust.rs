@@ -934,6 +934,8 @@ fn initialization_options(paths: &[PathBuf]) -> serde_json::Value {
         "rustfmt": { "extraArgs": ["+nightly"] },
         "check": { "command": "clippy" },
         "cargo": { "features": "all" },
+        // The numbers of usages at the ends of lines.
+        "lens": { "references": { "adt": { "enable": true }, "method": { "enable": true }, "trait": { "enable": true } } },
     });
     if !paths.is_empty() {
         options["vfs"] = json!({ "extraIncludes": paths });
@@ -1131,6 +1133,7 @@ mod tests {
             "rustfmt": { "extraArgs": ["+nightly"] },
             "check": { "command": "clippy" },
             "cargo": { "features": "all" },
+            "lens": { "references": { "adt": { "enable": true }, "method": { "enable": true }, "trait": { "enable": true } } },
         });
         assert_eq!(initialization_options(&[]), base);
 

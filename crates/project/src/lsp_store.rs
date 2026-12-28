@@ -51,6 +51,7 @@ pub mod log_store;
 pub mod lsp_ext_command;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
+pub mod usage_counts;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

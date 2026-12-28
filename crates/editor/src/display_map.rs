@@ -197,6 +197,7 @@ pub use crate::display_map::tab_map::TabMap;
 use crate::hover_links::InlayHighlight;
 use crate::inlays::Inlay;
 use crate::movement::TextLayoutDetails;
+use crate::usage_counts::is_on_number;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NavigationOverlayKey(TypeId);
@@ -1319,6 +1320,18 @@ impl DisplaySnapshot {
     }
 
     pub fn inlay_hint_at(&self, point: DisplayPoint) -> Option<(&Inlay, usize)> {
+        self.inlay_at(point).filter(|(inlay, _)| matches!(inlay.id, InlayId::Hint(_)))
+    }
+
+    /// The number of the usage count at `point`.
+    pub(crate) fn usage_count_at(&self, point: DisplayPoint) -> Option<usize> {
+        match self.inlay_at(point)? {
+            (Inlay { id: InlayId::Usages(index), .. }, offset) if is_on_number(offset) => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn inlay_at(&self, point: DisplayPoint) -> Option<(&Inlay, usize)> {
         if point.row() > self.max_point().row()
             || self.is_block_line(point.row())
             || point.column() >= self.line_len(point.row())
@@ -1341,7 +1354,7 @@ impl DisplaySnapshot {
         if self.fold_snapshot().is_inlay_offset_folded(inlay_offset) {
             return None;
         }
-        self.inlay_snapshot().inlay_hint_at_offset(inlay_offset)
+        self.inlay_snapshot().inlay_at_offset(inlay_offset)
     }
 
     pub fn is_inlay_visible(&self, inlay_id: InlayId, position: Anchor) -> bool {

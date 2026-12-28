@@ -12,6 +12,7 @@ use ed_actions::workspace::CopyRelativePath;
 use project::search::SearchQuery;
 use theme::built_in;
 use ui::font;
+use usage_counts::UsageCounts;
 use util::paths::PathMatcher;
 
 use crate::actions::AlignSelections;
@@ -66,6 +67,7 @@ mod rename_review;
 mod rewrap;
 mod selection;
 mod statements;
+mod usage_counts;
 
 use std::any::Any;
 use std::any::TypeId;
@@ -577,6 +579,7 @@ use project::ProjectTransaction;
 use project::References;
 use project::WorktreeId;
 use project::git_store::GitStoreEvent;
+use project::java_counts::UsageCount;
 use project::lsp_store::BufferSemanticTokens;
 use project::lsp_store::CacheInlayHints;
 use project::lsp_store::CompletionDocumentation;
@@ -1388,6 +1391,7 @@ pub struct Editor {
     occurrences: Option<occurrences::Occurrences>,
     /// Set in the tab that shows a rename before it is made.
     rename_review: Option<rename_review::RenameReview>,
+    usage_counts: UsageCounts,
     #[allow(clippy::type_complexity)]
     on_local_selections_changed: Option<Box<dyn Fn(Point, &mut Window, &mut Context<Self>) + 'static>>,
     suppress_selection_callback: bool,
@@ -1936,6 +1940,11 @@ impl Editor {
         let mut project_subscriptions = Vec::new();
         if full_mode && let Some(project) = project.as_ref() {
             project_subscriptions.push(cx.subscribe_in(project, window, |editor, _, event, window, cx| match event {
+                project::Event::WorktreeUpdatedEntries(worktree, changes) => {
+                    editor.usage_counts_changed_on_disk(*worktree, changes, cx);
+                }
+                // rust-analyzer says so after every change in its project.
+                project::Event::RefreshCodeLens { .. } => editor.rust_usage_counts_changed(cx),
                 project::Event::RefreshDocumentColors { .. } => {
                     editor.refresh_document_colors(None, window, cx);
                 }
@@ -2264,6 +2273,7 @@ impl Editor {
             lookup_key: None,
             occurrences: None,
             rename_review: None,
+            usage_counts: UsageCounts::default(),
             select_next_options: None,
             on_local_selections_changed: None,
             suppress_selection_callback: false,
@@ -7152,6 +7162,7 @@ impl Editor {
                         self.update_lsp_data(Some(buffer_id), window, cx);
                         self.refresh_inlay_hints(InlayHintRefreshReason::BufferEdited(buffer_id), cx);
                     }
+                    self.usage_counts_edited(cx);
                 }
 
                 self.inlay_hint_visibility_changed(cx);
@@ -7246,6 +7257,7 @@ impl Editor {
                 jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
                 self.refresh_spell_check(cx);
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
+                self.reset_usage_counts(cx);
                 cx.emit(EditorEvent::LanguageChanged);
 
                 cx.notify();
@@ -8198,6 +8210,17 @@ pub trait SemanticsProvider {
         cx: &mut App,
     ) -> Option<Task<Result<Option<References>>>>;
 
+    /// How often the declarations of a file are used, where that is counted.
+    /// `within`: where the declarations are that matter now. Java gives all, as they take the same time.
+    fn usage_counts(
+        &self,
+        _: &Entity<Buffer>,
+        _within: Range<text::Anchor>,
+        _: &mut App,
+    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+        None
+    }
+
     fn range_for_rename(
         &self,
         buffer: &Entity<Buffer>,
@@ -8257,6 +8280,19 @@ impl SemanticsProvider for WeakEntity<Project> {
         cx: &mut App,
     ) -> Option<Task<Result<Option<References>>>> {
         self.update(cx, |project, cx| project.references(buffer, position, cx)).ok()
+    }
+
+    fn usage_counts(
+        &self,
+        buffer: &Entity<Buffer>,
+        within: Range<text::Anchor>,
+        cx: &mut App,
+    ) -> Option<Task<Result<Vec<UsageCount>>>> {
+        self.update(cx, |project, cx| {
+            project.java_usage_counts(buffer, cx).or_else(|| project.rust_usage_counts(buffer, within, cx))
+        })
+        .ok()
+        .flatten()
     }
 
     fn supports_inlay_hints(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool {
@@ -8728,6 +8764,7 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_usage_counts(cx);
         let source = EditorElement::new(&cx.entity(), self.create_style(cx));
         self.render_with_inline_preview(source, cx)
     }

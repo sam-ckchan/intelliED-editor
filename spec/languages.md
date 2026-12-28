@@ -302,6 +302,25 @@
   - Places that can't be resolved for certain are never mixed in: the tab has a yellow "3 places are uncertain" that
     lists them in their own tab, and the list below shows them in a group of their own.
   - No usages is said in a toast, which adds when the method overrides a library's, as the library may call it.
+  - Folders outside git that the project hasn't looked into yet are searched too, without build output. Files that git
+    ignores are not.
+- Usage counts: "5 usages" in the style of an inlay hint at the end of the line that declares something, in the files
+  of the project (`editor::usage_counts`). A click on it, plain or with cmd, does what cmd-click on the name does and
+  leaves the caret alone. A number that may be wrong isn't shown:
+  - Java, for classes, constructors, methods and fields (`project::java_counts`): the numbers are those of `alt-f7`.
+    "5+ usages" means that there are uncertain places too. "no usages" is only said when that is sure. Nothing is shown
+    when only uncertain places were found, or when something other than the source may use it: constructors, `main`,
+    whatever has an annotation other than the likes of `@Override`, fields next to annotated ones, methods that
+    override a library's or an annotated one, and classes with annotated members or a library supertype.
+  - Rust, for types, traits, functions and constants (`lsp_store::usage_counts`), not fields: the numbers are
+    rust-analyzer's, with imports and implementations of a trait's method as in its list of references. No usages is
+    never shown, as the server doesn't tell it from a call through a trait or a macro.
+  - A line that declares several things has no number.
+  - They are counted in the background when a file is shown, and again 2 s after the last change in the file, on disk
+    or, for Rust, in what the server knows. A change or closing the file stops the count. Rust starts with what is on
+    the screen and waits until the server has loaded the project. Meanwhile the old numbers stay at the ends of their
+    lines.
+  - Only the numbers in open editors are kept: there is no index.
 - Go to definition (cmd-click, `cmd-b`) on the name of a declaration goes to its usages, in every language: one is
   jumped to, several show in a list at the caret, none says so. A plain click only places the caret.
 - External library sources (e.g. dependency crates) open as library worktrees,

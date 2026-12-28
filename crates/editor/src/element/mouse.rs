@@ -8,6 +8,7 @@ use gpui::ClickEvent;
 use gpui::Context;
 use gpui::DispatchPhase;
 use gpui::Element;
+use gpui::Modifiers;
 use gpui::MouseButton;
 use gpui::MouseClickEvent;
 use gpui::MouseDownEvent;
@@ -53,6 +54,11 @@ use crate::scroll::ScrollPixelOffset;
 const FAST_SCROLL_SENSITIVITY: f32 = 4.0;
 /// Columns kept clear on either side when a selection drag autoscrolls horizontally.
 const HORIZONTAL_SCROLL_MARGIN: f32 = 5.0;
+
+/// Whether a click on a usage count opens the usages: a plain one or with cmd.
+const fn opens_usages(modifiers: Modifiers) -> bool {
+    !modifiers.shift && !modifiers.alt && !modifiers.control
+}
 
 impl EditorElement {
     pub(crate) fn mouse_moved(
@@ -141,6 +147,12 @@ impl EditorElement {
 
         if gutter_hover_button != editor.gutter_hover_button.0 {
             editor.gutter_hover_button.0 = gutter_hover_button;
+            cx.notify();
+        }
+
+        let hovered_count = text_hovered.then(|| position_map.usage_count_for_position(event.position)).flatten();
+        if hovered_count != editor.usage_counts.hovered {
+            editor.usage_counts.hovered = hovered_count;
             cx.notify();
         }
 
@@ -446,6 +458,15 @@ impl EditorElement {
             return;
         }
 
+        // The click opens the usages: the caret stays where it is.
+        if opens_usages(event.modifiers)
+            && text_hitbox.is_hovered(window)
+            && position_map.usage_count_for_position(event.position).is_some()
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         let is_singleton = editor.buffer().read(cx).is_singleton();
         if click_count == 2
             && !modifiers.modified()
@@ -624,6 +645,18 @@ impl EditorElement {
                     cx,
                 )
             {
+                cx.stop_propagation();
+                return;
+            }
+
+            if let ClickEvent::Mouse(MouseClickEvent { down, up }) = event
+                && opens_usages(down.modifiers)
+                && let Some(index) = position_map.usage_count_for_position(up.position)
+                && position_map.usage_count_for_position(down.position) == Some(index)
+            {
+                if up.click_count == 1 {
+                    editor.open_counted_usages(index, window, cx);
+                }
                 cx.stop_propagation();
                 return;
             }

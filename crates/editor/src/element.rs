@@ -4178,8 +4178,8 @@ impl EditorElement {
     fn paint_text(&self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
         window.with_content_mask(Some(ContentMask { bounds: layout.position_map.text_hitbox.bounds }), |window| {
             let editor = self.editor.read(cx);
-            if editor.hovered_link_state.as_ref().is_some_and(|hovered_link_state| !hovered_link_state.links.is_empty())
-            {
+            let is_on_link = editor.hovered_link_state.as_ref().is_some_and(|state| !state.links.is_empty());
+            if is_on_link || editor.usage_counts.hovered.is_some() {
                 window.set_cursor_style(CursorStyle::PointingHand, &layout.position_map.text_hitbox);
             } else if !window.modifiers().modified()
                 && let Some(hovered_command) = editor.hovered_inlay_hint_command()
@@ -7171,6 +7171,15 @@ impl PointForPosition {
 
 impl PositionMap {
     pub(crate) fn inlay_hint_glyph_for_position(&self, position: gpui::Point<Pixels>) -> Option<DisplayPoint> {
+        self.glyph_for_position(position).filter(|glyph| self.snapshot.inlay_hint_at(*glyph).is_some())
+    }
+
+    /// The number of the usage count at `position`.
+    pub(crate) fn usage_count_for_position(&self, position: gpui::Point<Pixels>) -> Option<usize> {
+        self.glyph_for_position(position).and_then(|glyph| self.snapshot.usage_count_at(glyph))
+    }
+
+    fn glyph_for_position(&self, position: gpui::Point<Pixels>) -> Option<DisplayPoint> {
         let position = position - self.content_origin;
         if position.y < Pixels::ZERO {
             return None;
@@ -7183,8 +7192,7 @@ impl PositionMap {
         if x < Pixels::ZERO {
             return None;
         }
-        let glyph = DisplayPoint::new(DisplayRow(row), line.index_for_x(x)? as u32);
-        self.snapshot.inlay_hint_at(glyph).map(|_| glyph)
+        Some(DisplayPoint::new(DisplayRow(row), line.index_for_x(x)? as u32))
     }
 
     pub(crate) fn point_for_position(&self, position: gpui::Point<Pixels>) -> PointForPosition {

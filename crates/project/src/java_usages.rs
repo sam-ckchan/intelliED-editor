@@ -34,6 +34,7 @@ use crate::java_index::constructor_call;
 use crate::java_index::field;
 use crate::java_index::node_at;
 use crate::java_search::Belongs;
+use crate::java_search::Effort;
 use crate::java_search::JavaQuery;
 use crate::java_search::Place;
 use crate::java_search::Role;
@@ -60,16 +61,16 @@ struct Found {
 }
 
 /// What usages are searched of.
-struct Target {
+pub(crate) struct Target {
     kind: SymbolKind,
     /// The declaration. For a method also those that it overrides: calls of them may run it.
-    places: HashSet<Place>,
+    pub(crate) places: HashSet<Place>,
     arities: Vec<(usize, bool)>,
     names: Vec<String>,
     /// The only file that can have usages.
     file: Option<String>,
     /// It overrides a library's method, so there may be more calls than are found.
-    called_by_library: bool,
+    pub(crate) called_by_library: bool,
 }
 
 impl Project {
@@ -177,7 +178,7 @@ fn find(query: &JavaQuery) -> Result<Found> {
     drop(index);
     let mut usages = Vec::new();
     let mut unsure = Vec::new();
-    for found in search(&scan.sources, &scan.with, &targets) {
+    for found in search(&query.effort, &scan, &targets) {
         usages.extend(found.usages);
         unsure.extend(found.unsure);
     }
@@ -232,7 +233,13 @@ fn is_constructor_name(node: tree_sitter::Node) -> bool {
 
 type Heirs = HashMap<TypeId, Vec<TypeId>>;
 
-fn target(index: &mut Index, scan: &Scan, heirs_of: &mut Heirs, name: &str, (kind, (file, at)): Declared) -> Target {
+pub(crate) fn target(
+    index: &mut Index,
+    scan: &Scan,
+    heirs_of: &mut Heirs,
+    name: &str,
+    (kind, (file, at)): Declared,
+) -> Target {
     let path = index.files[file].path.clone();
     let types = index.files[file].types.clone();
     let mut target = Target {
@@ -357,7 +364,7 @@ fn is_marked_override(index: &Index, (owner, method): MethodId) -> bool {
 }
 
 /// The simple names of a declaration's annotations.
-fn annotations<'t>(
+pub(crate) fn annotations<'t>(
     file: &'t crate::java_index::File,
     declaration: tree_sitter::Node<'t>,
 ) -> impl Iterator<Item = &'t str> {
@@ -370,13 +377,13 @@ fn annotations<'t>(
 }
 
 #[derive(Default)]
-struct Places {
-    usages: Vec<(String, Range<usize>)>,
-    unsure: Vec<(String, Range<usize>)>,
+pub(crate) struct Places {
+    pub(crate) usages: Vec<(String, Range<usize>)>,
+    pub(crate) unsure: Vec<(String, Range<usize>)>,
 }
 
-/// The usages of each target. `with`: the files that contain a name.
-fn search(sources: &Sources, with: &HashMap<String, Vec<String>>, targets: &[Target]) -> Vec<Places> {
+/// The usages of each target.
+pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Places> {
     let mut names: Vec<&str> = targets.iter().flat_map(|target| target.names.iter().map(String::as_str)).collect();
     names.sort_unstable();
     names.dedup();
@@ -384,7 +391,7 @@ fn search(sources: &Sources, with: &HashMap<String, Vec<String>>, targets: &[Tar
     for target in targets {
         match &target.file {
             Some(file) => files.push(file.clone()),
-            None => files.extend(with.get(&target.names[0]).into_iter().flatten().cloned()),
+            None => files.extend(scan.with.get(&target.names[0]).into_iter().flatten().cloned()),
         }
     }
     files.sort_unstable();
@@ -399,7 +406,7 @@ fn search(sources: &Sources, with: &HashMap<String, Vec<String>>, targets: &[Tar
     }
     let constructors = targets.iter().any(|target| target.kind == SymbolKind::Constructor);
     let mut found: Vec<Places> = targets.iter().map(|_| Places::default()).collect();
-    for (path, occurrences) in occurrences(sources, &files, &names, constructors) {
+    for (path, occurrences) in occurrences(effort, &scan.sources, &files, &names, constructors) {
         for occurrence in occurrences.into_iter().filter(|occurrence| !occurrence.only_named) {
             let place = (path.clone(), occurrence.range.start);
             for number in &named[occurrence.name] {

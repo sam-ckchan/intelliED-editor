@@ -11,6 +11,7 @@ pub mod buffer_store;
 pub mod color_extractor;
 pub mod git_store;
 pub mod image_store;
+pub mod java_counts;
 mod java_index;
 pub mod java_navigation;
 pub mod java_rename;
@@ -366,6 +367,8 @@ pub enum InlayId {
     Color(usize),
     /// The new name behind an old one, before a rename is made.
     Rename(usize),
+    /// How often what the line declares is used.
+    Usages(usize),
 }
 
 impl InlayId {
@@ -374,6 +377,7 @@ impl InlayId {
             Self::Hint(id) => *id,
             Self::Color(id) => *id,
             Self::Rename(id) => *id,
+            Self::Usages(id) => *id,
         }
     }
 }

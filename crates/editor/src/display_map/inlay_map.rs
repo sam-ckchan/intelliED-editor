@@ -343,7 +343,7 @@ impl<'a> Iterator for InlayChunks<'a> {
 
                 let mut renderer = None;
                 let mut highlight_style = match inlay.id {
-                    InlayId::Hint(_) => self.highlight_styles.inlay_hint,
+                    InlayId::Hint(_) | InlayId::Usages(_) => self.highlight_styles.inlay_hint,
                     InlayId::Rename(_) => None,
                     InlayId::Color(_) => {
                         if let InlayContent::Color(color) = inlay.content {
@@ -1052,10 +1052,10 @@ impl InlaySnapshot {
         None
     }
 
-    pub(super) fn inlay_hint_at_offset(&self, offset: InlayOffset) -> Option<(&Inlay, usize)> {
+    pub(super) fn inlay_at_offset(&self, offset: InlayOffset) -> Option<(&Inlay, usize)> {
         let (start, _, transform) = self.transforms.find::<InlayOffset, _>((), &offset, Bias::Right);
         match transform {
-            Some(Transform::Inlay(inlay)) if matches!(inlay.id, InlayId::Hint(_)) => Some((inlay, offset - start)),
+            Some(Transform::Inlay(inlay)) => Some((inlay, offset - start)),
             _ => None,
         }
     }

@@ -143,7 +143,8 @@
   the LSP hover popover, above the signature and docs; they're fetched and
   resolved alongside the hover request. Always on whenever a language server
   provides lenses: there is no `code_lens` setting or `editor::ToggleCodeLens`
-  action.
+  action. rust-analyzer's reference lenses are left out, as they are the usage
+  counts at the ends of lines (see `languages.md`).
 - Inlay hints and LSP semantic highlights are always on whenever a language
   server provides them; stop the server to get rid of them. Semantic tokens
   are requested only for languages with semantic token rules (see

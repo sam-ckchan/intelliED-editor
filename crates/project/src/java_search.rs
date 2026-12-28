@@ -4,7 +4,9 @@
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -43,6 +45,29 @@ use crate::java_navigation::library_sources;
 /// memory is only used when touched.
 const STACK_SIZE: usize = 256 << 20;
 const MAX_WORKERS: usize = 8;
+/// How many files a worker keeps the syntax trees of.
+const MAX_LOADED_FILES: usize = 250;
+
+/// How much a search takes of the computer.
+#[derive(Clone, Default)]
+pub(crate) struct Effort {
+    /// Nobody waits for it, so it leaves more of the processor to others.
+    pub(crate) in_background: bool,
+    /// The result isn't wanted any more.
+    pub(crate) stopped: Arc<AtomicBool>,
+}
+
+impl Effort {
+    const fn workers(&self) -> usize {
+        if self.in_background { MAX_WORKERS / 2 } else { MAX_WORKERS }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+const BUILD_FOLDERS: [&str; 4] = ["build", "out", "target", "node_modules"];
 
 /// What a search reads.
 pub(crate) struct JavaQuery {
@@ -55,6 +80,7 @@ pub(crate) struct JavaQuery {
     /// Texts of open files with unsaved changes.
     pub(crate) unsaved: HashMap<PathBuf, String>,
     pub(crate) library: Library,
+    pub(crate) effort: Effort,
 }
 
 /// The name at the caret.
@@ -147,21 +173,30 @@ impl Project {
         let roots: Vec<PathBuf> = worktrees.iter().map(|worktree| worktree.abs_path().to_path_buf()).collect();
         let path = path_of(buffer.read(cx)).filter(|path| roots.iter().any(|root| path.starts_with(root)))?;
         let offset = position.to_offset(&buffer.read(cx).snapshot());
-        let open = self.buffer_store.read(cx).buffers().map(|buffer| buffer.read(cx));
-        let unsaved = open.filter(|open| open.is_dirty() || open.has_conflict());
+        let open = self.buffer_store.read(cx).buffers();
+        let unsaved = open.filter(|open| open == buffer || open.read(cx).is_dirty() || open.read(cx).has_conflict());
+        let unsaved = unsaved.map(|open| open.read(cx));
         let unsaved = unsaved.filter_map(|open| Some((path_of(open)?, open.text())));
         let unsaved = unsaved.filter(|(path, _)| path.extension().is_some_and(|extension| extension == "java"));
         let unsaved = unsaved.collect();
         Some(move || {
             let mut files = Vec::new();
             let mut gradle_files = Vec::new();
+            let mut add = |name: &str, path: &dyn Fn() -> PathBuf| {
+                if name.ends_with(".java") {
+                    files.push(path());
+                } else if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
+                    gradle_files.push(path());
+                }
+            };
             for worktree in &worktrees {
                 for entry in worktree.files(false, 0) {
-                    let name = entry.path.file_name().unwrap_or_default();
-                    if name.ends_with(".java") {
-                        files.push(worktree.absolutize(&entry.path));
-                    } else if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
-                        gradle_files.push(worktree.absolutize(&entry.path));
+                    add(entry.path.file_name().unwrap_or_default(), &|| worktree.absolutize(&entry.path));
+                }
+                let folders = worktree.directories(false, 0);
+                for folder in folders.filter(|folder| folder.kind.is_unloaded() && !folder.is_external) {
+                    for path in files_below(&worktree.absolutize(&folder.path)) {
+                        add(&path.file_name().unwrap_or_default().to_string_lossy(), &|| path.clone());
                     }
                 }
             }
@@ -170,7 +205,7 @@ impl Project {
             }
             let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
             let library = library_sources(parents, roots.clone());
-            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library }
+            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, effort: Effort::default() }
         })
     }
 
@@ -317,6 +352,25 @@ pub(crate) fn directory(path: &str) -> &str {
 
 // ---- reading the project
 
+/// The files in a folder that the project hasn't looked into yet: a deep one, outside of git.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let is_skipped = name.to_string_lossy().starts_with('.') || BUILD_FOLDERS.iter().any(|it| name == *it);
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && !is_skipped => folders.push(entry.path()),
+                Ok(kind) if kind.is_file() => found.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn read(query: &JavaQuery, path: &Path) -> Option<String> {
     query.unsaved.get(path).cloned().or_else(|| read_source(path))
 }
@@ -398,9 +452,11 @@ pub(crate) fn scan(query: &JavaQuery, names: &HashSet<&str>) -> Scan {
         heirs: HashMap::default(),
     });
     std::thread::scope(|scope| {
-        for _ in 0..MAX_WORKERS {
+        for _ in 0..query.effort.workers() {
             scope.spawn(|| {
-                while let Some(path) = query.files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while !query.effort.is_stopped()
+                    && let Some(path) = query.files.get(next.fetch_add(1, Ordering::Relaxed))
+                {
                     let Some(source) = read(query, path) else {
                         continue;
                     };
@@ -479,6 +535,7 @@ pub(crate) fn role(node: Node) -> Role {
 /// What `names` mean at every place in the code of `files`. With `constructors`, calls of them are
 /// found too, besides the class that they name.
 pub(crate) fn occurrences(
+    effort: &Effort,
     sources: &Sources,
     files: &[String],
     names: &[&str],
@@ -489,7 +546,12 @@ pub(crate) fn occurrences(
     let found = Mutex::new(Vec::new());
     let work = || {
         let mut index = Index::new(sources);
-        while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while !effort.is_stopped()
+            && let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if index.files.len() > MAX_LOADED_FILES {
+                index = Index::new(sources);
+            }
             let Some(file) = index.load(path, true) else {
                 continue;
             };
@@ -520,7 +582,7 @@ pub(crate) fn occurrences(
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..MAX_WORKERS.min(files.len().div_ceil(8)) {
+        for _ in 1..effort.workers().min(files.len().div_ceil(8)) {
             let spawned = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, work);
             if spawned.is_err() {
                 break;
@@ -673,9 +735,35 @@ pub(crate) mod tests {
             gradle_files: all("gradle"),
             roots: vec![root],
             unsaved: HashMap::default(),
+            effort: Effort::default(),
             library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
         };
         Ok((directory, query))
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_files_below() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for path in ["a/b/A.java", "a/B.java", "a/build/C.java", "a/.git/D.java"] {
+            let path = directory.path().join(path);
+            std::fs::create_dir_all(path.parent().context("it has one")?)?;
+            std::fs::write(path, "")?;
+        }
+        let mut found = files_below(directory.path());
+        found.sort();
+        assert_eq!(found, ["a/B.java", "a/b/A.java"].map(|path| directory.path().join(path)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_stopped_search_reads_nothing() -> Result<()> {
+        let (_directory, query) = project(&[("src/main/java/A.java", "class ^A { A a; }")])?;
+        let names = HashSet::from_iter(["A"]);
+        assert_eq!(scan(&query, &names).with.len(), 1);
+        query.effort.stopped.store(true, Ordering::Relaxed);
+        assert!(scan(&query, &names).with.is_empty());
+        Ok(())
     }
 
     #[test]

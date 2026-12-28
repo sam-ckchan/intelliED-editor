@@ -205,7 +205,7 @@ fn plan_inner(query: &JavaQuery, new_name: &str) -> Result<JavaRename> {
     let files = if file_only { vec![own_file.clone()] } else { scan.with(&old_name).to_vec() };
     let mut usages: HashMap<String, Vec<usize>> = HashMap::default();
     let mut unsure: HashMap<String, Vec<usize>> = HashMap::default();
-    for (path, occurrences) in occurrences(&scan.sources, &files, &[&old_name], false) {
+    for (path, occurrences) in occurrences(&query.effort, &scan.sources, &files, &[&old_name], false) {
         for Occurrence { range, role, meaning, .. } in occurrences {
             match belongs(symbol.kind, &symbol.places, &symbol.arities, role, &meaning) {
                 Belongs::Yes => usages.entry(path.clone()).or_default().push(range.start),
@@ -233,14 +233,14 @@ fn plan_inner(query: &JavaQuery, new_name: &str) -> Result<JavaRename> {
         scan.with(new_name).iter().filter(near).cloned().collect()
     };
     nearby.retain(|path| scan.with(new_name).contains(path));
-    let before = occurrences(&scan.sources, &nearby, &[new_name], false);
+    let before = occurrences(&query.effort, &scan.sources, &nearby, &[new_name], false);
 
     apply(&mut scan.sources, &usages, &old_name, new_name, moved.as_ref());
     let renamed = Renamed { usages: &usages, moved: moved.as_ref(), old: &old_name, new: new_name };
     let mut files: Vec<_> = usages.keys().chain(&nearby).map(|path| renamed.path(path)).collect();
     files.sort();
     files.dedup();
-    let after: HashMap<Place, Occurrence> = occurrences(&scan.sources, &files, &[new_name], false)
+    let after: HashMap<Place, Occurrence> = occurrences(&query.effort, &scan.sources, &files, &[new_name], false)
         .into_iter()
         .flat_map(|(path, all)| all.into_iter().map(move |one| ((path.clone(), one.range.start), one)))
         .collect();
