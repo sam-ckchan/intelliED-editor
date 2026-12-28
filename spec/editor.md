@@ -72,6 +72,12 @@
   - Navigation: go to definition shows the usages when it finds nothing else
     than the name itself, and centers the target. Results open in a multibuffer
     unless the action asks for the picker (`open_results_in`).
+  - The popup that lists usages, definitions or implementations is as wide as its longest row needs, up to the window.
+    Its sides, lower edge and lower corners can be dragged. It stays centered, never gets larger than the window, and
+    the size is kept across restarts (`<data dir>/usages-popup-size`); a double click on an edge goes back to the
+    default. A drag sideways leaves the height to the number of rows.
+  - A row that is too long always shows the match, with what follows it for up to a third of the row: the start of the
+    line is cut with "…", then the end. The whole line is in a tooltip.
   - LSP: diagnostics down to hints; inline code actions; document colors as
     inlays only; document links on.
   - Completions: kind letter always shown, details left-aligned, no scrollbar.

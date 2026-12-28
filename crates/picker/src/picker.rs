@@ -457,6 +457,12 @@ impl<D: PickerDelegate> Picker<D> {
         self
     }
 
+    /// Sets the size, as when it is dragged to one. Without `height` the picker keeps fitting its content.
+    pub const fn set_size(&mut self, width: Pixels, height: Option<Pixels>) {
+        self.shape.set_width = Some(width);
+        self.shape.set_height = height;
+    }
+
     pub const fn show_scrollbar(mut self, show_scrollbar: bool) -> Self {
         self.show_scrollbar = show_scrollbar;
         self

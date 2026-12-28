@@ -2270,6 +2270,7 @@ dependencies = [
  "gpui",
  "language",
  "log",
+ "paths",
  "picker",
  "project",
  "rustc-hash",

@@ -41,7 +41,8 @@ migrator, or Vim/Helix mode.
   window deactivates, formatting on save; closing a dirty, autosavable buffer
   saves it instead of prompting. Reopening a file in the same pane restores
   its selections, folds and scroll position.
-- Not persisted: panel sizes (except the commit details' height, see `git.md`), window bounds (every new window, restored
+- Not persisted: panel sizes (except the commit details' height, see `git.md`, and the usages popup's size, see
+  `editor.md`), window bounds (every new window, restored
   ones included, is created filling the visible area of its display so all
   windows match; not zoomed, since macOS zooms a not-yet-shown window against
   the wrong screen. The display is ed's frontmost window's, which works even
@@ -205,7 +206,8 @@ migrator, or Vim/Helix mode.
 - The command palette keeps no persisted state: commands are listed
   alphabetically with no usage-based ranking, there is no query history
   (up/down only moves the selection), and no `command_palette` setting.
-- Pickers keep no persisted state: every picker opens at its fixed size.
+- Pickers keep no persisted state: every picker opens at its fixed size, except
+  the popup of usages, definitions and implementations (see `editor.md`).
   `PickerDelegate` has no `name()` key.
 - Terminal-panel (dock) terminals keep no persisted state: they and their
   splits are not restored after a restart, and the panel opens a fresh shell

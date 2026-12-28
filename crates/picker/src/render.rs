@@ -107,6 +107,7 @@ impl<D: PickerDelegate> Picker<D> {
             .key_context("Picker")
             .relative()
             .w(self.shape.width(window))
+            .when_some(self.shape.set_height, |this, height| this.h(height))
             .child(
                 canvas(
                     move |bounds, _window, _cx| {
@@ -152,7 +153,7 @@ impl<D: PickerDelegate> Picker<D> {
                         .relative()
                         .flex_grow_1()
                         .min_h_0()
-                        .max_h(self.shape.max_height(window))
+                        .when(self.shape.set_height.is_none(), |this| this.max_h(self.shape.max_height(window)))
                         .overflow_hidden()
                         .children(self.delegate.render_header(window, cx))
                         .child(self.render_element_container(cx))

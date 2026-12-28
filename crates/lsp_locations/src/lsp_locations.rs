@@ -1,3 +1,7 @@
+mod popup_size;
+mod visible_part;
+
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,28 +22,42 @@ use gpui::AnyElement;
 use gpui::App;
 use gpui::AppContext;
 use gpui::AsyncWindowContext;
+use gpui::ClickEvent;
 use gpui::Context;
 use gpui::DismissEvent;
+use gpui::DragMoveEvent;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::FocusHandle;
 use gpui::Focusable;
 use gpui::HighlightStyle;
+use gpui::LineLayout;
+use gpui::MouseButton;
+use gpui::Pixels;
+use gpui::Rems;
 use gpui::StyledText;
 use gpui::Subscription;
 use gpui::Task;
 use gpui::TaskExt as _;
+use gpui::TextRun;
 use gpui::TextStyle;
 use gpui::WeakEntity;
+use gpui::prelude::InteractiveElement;
 use gpui::prelude::IntoElement;
 use gpui::prelude::ParentElement;
 use gpui::prelude::Render;
+use gpui::prelude::StatefulInteractiveElement;
 use gpui::prelude::Styled;
+use gpui::px;
 use language::Buffer;
 use language::HighlightId;
 use language::LanguageAwareStyling;
+use picker::DEFAULT_MODAL_WIDTH;
 use picker::Picker;
 use picker::PickerDelegate;
+use popup_size::ChosenSize;
+use popup_size::Edge;
+use popup_size::max_size;
 use project::Location;
 use project::LocationLink;
 use project::ProjectPath;
@@ -51,6 +69,7 @@ use ui::Divider;
 use ui::FluentBuilder;
 use ui::ListItem;
 use ui::ListItemSpacing;
+use ui::TextSize;
 use ui::font;
 use ui::prelude::ActiveTheme;
 use ui::prelude::Color;
@@ -67,8 +86,11 @@ use ui::prelude::div;
 use ui::prelude::h_flex;
 use ui::prelude::relative;
 use ui::prelude::rems;
-use ui::prelude::v_flex;
+use ui::tooltip_container;
 use util::ResultExt as _;
+use visible_part::ELLIPSIS;
+use visible_part::shown_range;
+use visible_part::visible_part;
 use workspace::ModalView;
 use workspace::Toast;
 use workspace::Workspace;
@@ -76,6 +98,7 @@ use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 
 pub fn init(cx: &mut App) {
+    popup_size::init(cx);
     cx.set_global(ReferencesPicker(|references, editor, window, cx| {
         let Some(workspace) = editor.upgrade().and_then(|editor| editor.read(cx).workspace()) else {
             return;
@@ -321,9 +344,8 @@ impl LspLocationsPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = LspLocationsDelegate::new(kind, matches, editor, origin);
-        // Wide enough for most lines of code.
-        let picker = cx.new(|cx| Picker::list(delegate, window, cx).initial_width(rems(50.)));
+        let delegate = LspLocationsDelegate::new(kind, matches, editor, origin, window, cx);
+        let picker = cx.new(|cx| Picker::list(delegate, window, cx));
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
         });
@@ -342,8 +364,67 @@ impl Focusable for LspLocationsPicker {
 }
 
 impl Render for LspLocationsPicker {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (width, height) = popup_size(self.picker.read(cx).delegate.needed_width, window, cx);
+        self.picker.update(cx, |picker, _| picker.set_size(width, height));
+        div()
+            .relative()
+            .child(self.picker.clone())
+            .on_drag_move(cx.listener(|_, event: &DragMoveEvent<Edge>, window, cx| {
+                let edge = *event.drag(cx);
+                let max = max_size(window.viewport_size(), MODAL_TOP.to_pixels(window.rem_size()));
+                ChosenSize::get(cx).dragged(edge, event.bounds, event.event.position, max).set(cx);
+                cx.notify();
+            }))
+            .children(Edge::ALL.map(|edge| Self::render_handle(edge, cx)))
+    }
+}
+
+/// Where the workspace shows its modals.
+const MODAL_TOP: Rems = Rems(5.);
+/// How far the area that an edge can be dragged by goes into the popup, and out of it.
+const HANDLE_INSIDE: Pixels = px(3.);
+const HANDLE_OUTSIDE: Pixels = px(5.);
+const CORNER: Pixels = px(14.);
+
+fn popup_size(needed_width: Pixels, window: &Window, cx: &App) -> (Pixels, Option<Pixels>) {
+    let max = max_size(window.viewport_size(), MODAL_TOP.to_pixels(window.rem_size()));
+    ChosenSize::get(cx).fitted(needed_width, max)
+}
+
+impl LspLocationsPicker {
+    fn render_handle(edge: Edge, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let thickness = HANDLE_INSIDE + HANDLE_OUTSIDE;
+        div()
+            .id(match edge {
+                Edge::Left => "resize-left",
+                Edge::Right => "resize-right",
+                Edge::Bottom => "resize-bottom",
+                Edge::BottomLeft => "resize-bottom-left",
+                Edge::BottomRight => "resize-bottom-right",
+            })
+            .absolute()
+            .occlude()
+            .map(|this| match edge {
+                Edge::Left => this.left(-HANDLE_OUTSIDE).top_0().bottom_0().w(thickness).cursor_ew_resize(),
+                Edge::Right => this.right(-HANDLE_OUTSIDE).top_0().bottom_0().w(thickness).cursor_ew_resize(),
+                Edge::Bottom => this.bottom(-HANDLE_OUTSIDE).left_0().right_0().h(thickness).cursor_ns_resize(),
+                Edge::BottomLeft => {
+                    this.bottom(-HANDLE_OUTSIDE).left(-HANDLE_OUTSIDE).size(CORNER).cursor_nesw_resize()
+                }
+                Edge::BottomRight => {
+                    this.bottom(-HANDLE_OUTSIDE).right(-HANDLE_OUTSIDE).size(CORNER).cursor_nwse_resize()
+                }
+            })
+            // Not a click outside, which would close the popup.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    ChosenSize::default().set(cx);
+                    cx.notify();
+                }
+            }))
+            .on_drag(edge, |_, _, _, cx| cx.new(|_| gpui::Empty))
     }
 }
 
@@ -379,6 +460,8 @@ struct LspLocationsDelegate {
     entries: Vec<Entry>,
     selected_index: usize,
     max_line_number: u32,
+    /// For the longest row to show whole.
+    needed_width: Pixels,
 }
 
 impl LspLocationsDelegate {
@@ -387,6 +470,8 @@ impl LspLocationsDelegate {
         all_matches: Vec<LocationMatch>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
+        window: &Window,
+        cx: &App,
     ) -> Self {
         // Match against the line text and the file path, mirroring the fuzzy
         // matching every other ed picker uses.
@@ -411,8 +496,10 @@ impl LspLocationsDelegate {
             entries: Vec::new(),
             selected_index: 0,
             max_line_number: 0,
+            needed_width: Pixels::ZERO,
         };
         this.rebuild_entries();
+        this.needed_width = this.measure_width(window, cx);
         this
     }
 
@@ -444,6 +531,32 @@ impl LspLocationsDelegate {
         self.entries = entries;
         self.max_line_number = max_line_number;
         self.selected_index = self.first_selectable_index().unwrap_or(0);
+    }
+
+    fn measure_width(&self, window: &Window, cx: &App) -> Pixels {
+        // The longest in bytes may not be the widest, but that is among the first.
+        let mut lines: Vec<&str> = self.all_matches.iter().map(|it| it.display_text.as_str()).collect();
+        lines.sort_unstable_by_key(|line| Reverse(line.len()));
+        let widths = lines.into_iter().take(20).map(|line| shape_code(line, window, cx).width);
+        let widest_line = widths.fold(Pixels::ZERO, Pixels::max) + self.row_padding(window, cx);
+        let paths = self.all_matches.iter().map(|it| it.path.path.as_unix_str());
+        let longest_path = paths.max_by_key(|path| path.len()).unwrap_or_default().to_string();
+        let run = TextRun { len: longest_path.len(), font: font::ui_font().clone(), ..TextRun::default() };
+        let font_size = TextSize::Small.rems(cx).to_pixels(window.rem_size());
+        let path = window.text_system().layout_line(longest_path, font_size, &[run], None).width;
+        let widest_path = path + PATH_PADDING.to_pixels(window.rem_size());
+        // Room for rounding.
+        (widest_line.max(widest_path) + px(2.)).max(DEFAULT_MODAL_WIDTH.to_pixels(window.rem_size()))
+    }
+
+    fn line_number_width(&self) -> Rems {
+        rems((self.max_line_number.max(1).ilog10() + 1) as f32 * 0.5)
+    }
+
+    /// What a row needs besides the code: the paddings of a `ListItem` and the line number.
+    fn row_padding(&self, window: &Window, cx: &App) -> Pixels {
+        let paddings = (DynamicSpacing::Base04.px(cx) + DynamicSpacing::Base06.px(cx)) * 2.;
+        paddings + (self.line_number_width() + LINE_NUMBER_GAP).to_pixels(window.rem_size())
     }
 
     fn first_selectable_index(&self) -> Option<usize> {
@@ -627,7 +740,7 @@ impl PickerDelegate for LspLocationsDelegate {
         &self,
         ix: usize,
         selected: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         match self.entries.get(ix)? {
@@ -659,42 +772,40 @@ impl PickerDelegate for LspLocationsDelegate {
                         .py_1()
                         .gap_1p5()
                         .children(file_icon)
-                        .child(h_flex().gap_1().child(Label::new(file_name).size(LabelSize::Small)).when(
-                            !directory.is_empty(),
-                            |this| {
-                                this.child(
-                                    Label::new(directory).size(LabelSize::Small).color(Color::Muted).truncate_start(),
-                                )
-                            },
-                        ))
+                        .child(div().flex_none().child(Label::new(file_name).size(LabelSize::Small)))
+                        .when(!directory.is_empty(), |this| {
+                            let directory = Label::new(directory).size(LabelSize::Small).color(Color::Muted);
+                            this.child(div().min_w_0().child(directory.truncate_start()))
+                        })
                         .into_any_element(),
                 )
             }
             Entry::Match(match_index) => {
                 let location_match = self.all_matches.get(*match_index)?;
+                let width = popup_size(self.needed_width, window, cx).0 - self.row_padding(window, cx);
+                let (line, is_cut) = render_matched_line(location_match, width, window, cx);
                 Some(
                     ListItem::new(ix)
                         .spacing(ListItemSpacing::Sparse)
                         .inset(true)
                         .toggle_state(selected)
+                        .when(is_cut, |this| {
+                            let line = SharedString::from(&location_match.display_text);
+                            this.tooltip(move |_, cx| cx.new(|_| WholeLine(line.clone())).into())
+                        })
                         .child(
                             h_flex()
                                 .w_full()
                                 .min_w_0()
-                                .gap_2p5()
+                                .gap(LINE_NUMBER_GAP)
                                 .text_sm()
                                 .child(
-                                    h_flex()
-                                        .w(rems((self.max_line_number.max(1).ilog10() + 1) as f32 * 0.5))
-                                        .justify_end()
-                                        .child(
-                                            Label::new(location_match.line_number.to_string())
-                                                .color(Color::Custom(cx.theme().colors().text_muted.opacity(0.5))),
-                                        ),
+                                    h_flex().flex_none().w(self.line_number_width()).justify_end().child(
+                                        Label::new(location_match.line_number.to_string())
+                                            .color(Color::Custom(cx.theme().colors().text_muted.opacity(0.5))),
+                                    ),
                                 )
-                                .child(
-                                    div().flex_1().min_w_0().truncate().child(render_matched_line(location_match, cx)),
-                                ),
+                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(line)),
                         )
                         .into_any_element(),
                 )
@@ -703,11 +814,15 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 }
 
-/// Renders the precomputed displayed line, resolving the stored syntax highlight
-/// ids against the current theme and overlaying the match with a highlighted
-/// background and bold weight.
-fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
-    let text_style = TextStyle {
+const LINE_NUMBER_GAP: Rems = Rems(0.625);
+/// The icon, the gaps and the paddings of a file's row.
+const PATH_PADDING: Rems = Rems(3.);
+
+/// The size that a row's text is drawn in, as set by `text_sm`.
+const CODE_SIZE: Rems = Rems(0.875);
+
+fn code_style(cx: &App) -> TextStyle {
+    TextStyle {
         color: cx.theme().colors().text,
         font_family: font::buffer_font().family.clone(),
         font_features: font::buffer_font().features.clone(),
@@ -716,13 +831,34 @@ fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
         font_weight: font::buffer_font().weight,
         line_height: relative(1.),
         ..Default::default()
-    };
+    }
+}
+
+fn shape_code(text: &str, window: &Window, cx: &App) -> Arc<LineLayout> {
+    let run = code_style(cx).to_run(text.len());
+    window.text_system().layout_line(text, CODE_SIZE.to_pixels(window.rem_size()), &[run], None)
+}
+
+/// Renders what fits into `width` of the precomputed line, resolving the stored syntax highlight
+/// ids against the current theme and overlaying the match with a highlighted
+/// background and bold weight. Also returns whether something was left out.
+fn render_matched_line(location_match: &LocationMatch, width: Pixels, window: &Window, cx: &App) -> (StyledText, bool) {
+    let text = &location_match.display_text;
+    let line = shape_code(text, window, cx);
+    let ellipsis = shape_code(ELLIPSIS, window, cx).width;
+    let x = |index| line.x_for_index(index).into();
+    let part = visible_part(text, &location_match.match_range, width.into(), ellipsis.into(), x);
+    let is_start_cut = part.start > 0;
+    let is_end_cut = part.end < text.len();
+    let before = if is_start_cut { ELLIPSIS } else { "" };
+    let after = if is_end_cut { ELLIPSIS } else { "" };
+    let shown = format!("{before}{}{after}", &text[part.clone()]);
 
     let syntax_theme = cx.theme().syntax();
     let syntax_highlights = location_match
         .syntax_highlights
         .iter()
-        .filter_map(|(range, id)| Some((range.clone(), syntax_theme.get(*id).copied()?)))
+        .filter_map(|(range, id)| Some((shown_range(range, &part, before.len())?, syntax_theme.get(*id).copied()?)))
         .collect::<Vec<_>>();
 
     let match_style = HighlightStyle {
@@ -730,8 +866,20 @@ fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
         font_weight: Some(gpui::FontWeight::BOLD),
         ..Default::default()
     };
-    let match_highlight = (location_match.match_range.clone(), match_style);
+    let match_highlight =
+        shown_range(&location_match.match_range, &part, before.len()).map(|range| (range, match_style));
 
-    let highlights = gpui::combine_highlights(syntax_highlights, [match_highlight]);
-    StyledText::new(location_match.display_text.clone()).with_default_highlights(&text_style, highlights)
+    let highlights = gpui::combine_highlights(syntax_highlights, match_highlight);
+    (StyledText::new(shown).with_default_highlights(&code_style(cx), highlights), is_start_cut || is_end_cut)
+}
+
+/// The tooltip of a row that shows only a part of its line.
+struct WholeLine(SharedString);
+
+impl Render for WholeLine {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_width = window.viewport_size().width * 0.8;
+        let line = div().max_w(max_width).font(font::buffer_font().clone()).text_sm().child(self.0.clone());
+        tooltip_container(cx, |this, _| this.child(line))
+    }
 }

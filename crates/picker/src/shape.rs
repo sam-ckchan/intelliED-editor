@@ -9,16 +9,23 @@ const VERTICAL_CHROME: Rems = Rems(10.0);
 const MIN_HEIGHT: Rems = Rems(20.0);
 
 /// The picker's size: a fixed width and a max height it shrinks below to fit
-/// its content.
+/// its content, unless whoever shows it has set a size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Shape {
     pub(crate) width: Rems,
     pub(crate) max_height: Rems,
+    pub(crate) set_width: Option<Pixels>,
+    pub(crate) set_height: Option<Pixels>,
 }
 
 impl Default for Shape {
     fn default() -> Self {
-        Self { width: crate::DEFAULT_MODAL_WIDTH, max_height: crate::DEFAULT_MODAL_MAX_HEIGHT }
+        Self {
+            width: crate::DEFAULT_MODAL_WIDTH,
+            max_height: crate::DEFAULT_MODAL_MAX_HEIGHT,
+            set_width: None,
+            set_height: None,
+        }
     }
 }
 
@@ -26,6 +33,9 @@ impl Shape {
     /// The picker's width, kept within 95% of the viewport but never narrower
     /// than it was asked to be.
     pub(crate) fn width(&self, window: &Window) -> Pixels {
+        if let Some(width) = self.set_width {
+            return width;
+        }
         let width = self.width * window.rem_size();
         clamp_size(width, width, window.viewport_size().width * 0.95)
     }
