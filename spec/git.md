@@ -505,7 +505,8 @@ the selected commit, so the shortcuts also work in the log:
     Pull has no terminal (`GIT_TERMINAL_PROMPT=0`), so a remote that needs a
     typed password fails instead of hanging.
   - Delete for a local branch other than the current one: `branch -d`,
-    and `-D` only after asking when it isn't fully merged.
+    and `-D` only after asking when it isn't fully merged. When another worktree uses the branch, a message names
+    that worktree and offers to open it; git never deletes such a branch.
   - Rebase, merge and pull use `--autostash`, so uncommitted changes don't
     block them. Conflicts stop as usual: the Commit panel shows the rebase
     or merge in progress.

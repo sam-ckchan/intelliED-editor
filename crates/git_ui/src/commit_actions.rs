@@ -19,6 +19,7 @@ use ui::prelude::*;
 use workspace::Workspace;
 
 use crate::branch_diff::BranchDiff;
+use crate::branch_worktree::explain_branch_in_use;
 use crate::branch_worktree::offer_worktree_on_branch;
 use crate::conflicts_modal::show_conflicts;
 use crate::git_panel::show_error_toast;
@@ -538,6 +539,7 @@ pub(crate) fn delete_branch(
                 }
             }
             if let Err(error) = result
+                && !explain_branch_in_use(&branch.name, &error, &workspace, cx).await
                 && let Some(workspace) = workspace.upgrade()
             {
                 cx.update(|_, cx| show_error_toast(workspace, "delete branch", error, cx)).ok();

@@ -88,6 +88,7 @@ use workspace::Workspace;
 use workspace::notifications::DetachAndPromptErr;
 
 use crate::branch_picker;
+use crate::branch_worktree::explain_branch_in_use;
 use crate::branch_worktree::offer_worktree_on_branch;
 use crate::commit_actions::BranchRef;
 
@@ -1004,7 +1005,9 @@ impl BranchListDelegate {
             };
 
             if let Err(error) = result {
-                if let Some(workspace) = workspace.upgrade() {
+                if !explain_branch_in_use(entry.name(), &error, &workspace, cx).await
+                    && let Some(workspace) = workspace.upgrade()
+                {
                     cx.update(|_window, cx| {
                         show_error_toast(
                             workspace,

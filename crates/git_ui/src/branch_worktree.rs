@@ -109,6 +109,48 @@ pub(crate) async fn offer_worktree_on_branch(
     true
 }
 
+/// The worktree that git names as the reason why a branch can't be deleted.
+fn worktree_using_branch(error: &str) -> Option<&Path> {
+    let (_, path) = error.split_once("used by worktree at '").or_else(|| error.split_once("checked out at '"))?;
+    path.lines().next()?.strip_suffix('\'').map(Path::new)
+}
+
+/// If `error` is about another worktree that uses the branch, says which one, offers to open it, and
+/// returns `true`.
+pub(crate) async fn explain_branch_in_use(
+    branch: &str,
+    error: &anyhow::Error,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> bool {
+    let error = error.to_string();
+    let Some(path) = worktree_using_branch(&error) else {
+        return false;
+    };
+    let message = format!("Branch '{branch}' can't be deleted: another worktree uses it.");
+    let is_there = path.is_dir();
+    let detail = branch_in_use_detail(path, is_there);
+    let answers: &[&str] = if is_there { &["Open in New Window", "Cancel"] } else { &["OK"] };
+    let answer = cx.update(|window, cx| window.prompt(PromptLevel::Info, &message, Some(&detail), answers, cx));
+    let Ok(answer) = answer else {
+        return true;
+    };
+    if answer.await == Ok(0) && is_there {
+        let path = path.to_path_buf();
+        workspace.update_in(cx, |workspace, window, cx| open_worktree_window(workspace, path, window, cx)).log_err();
+    }
+    true
+}
+
+fn branch_in_use_detail(path: &Path, is_there: bool) -> String {
+    let next = if is_there {
+        "Check out another branch there or remove that worktree first."
+    } else {
+        "Its folder is gone: run `git worktree prune` first."
+    };
+    format!("It is used by the worktree at {}. {next}", path.display())
+}
+
 /// Open in New Worktree: checks `branch` out in a new worktree and opens that in its own window.
 pub(crate) fn open_in_new_worktree(
     branch: &BranchRef,
@@ -222,6 +264,24 @@ mod tests {
         assert_eq!(path("main"), Some("/repo".into()));
         assert_eq!(path("task"), None);
         assert_eq!(path("other"), None);
+    }
+
+    #[test]
+    fn test_worktree_using_branch() {
+        let path = |error| worktree_using_branch(error).map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(
+            path("Git command failed: error: cannot delete branch 'a/b' used by worktree at '/tmp/it's here'\n"),
+            Some("/tmp/it's here".into())
+        );
+        assert_eq!(path("error: Cannot delete branch 'a' checked out at '/tmp/a'"), Some("/tmp/a".into()));
+        assert_eq!(path("error: the branch 'a' is not fully merged."), None);
+    }
+
+    #[test]
+    fn test_branch_in_use_detail() {
+        let detail = |is_there| branch_in_use_detail(Path::new("/tmp/a"), is_there);
+        assert!(detail(true).starts_with("It is used by the worktree at /tmp/a. Check out another branch"));
+        assert!(detail(false).ends_with("run `git worktree prune` first."));
     }
 
     #[test]
