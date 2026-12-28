@@ -10,6 +10,7 @@ use anyhow::Result;
 use async_macos::yield_now;
 use buffer_diff::BufferDiff;
 use editor::Addon;
+use editor::DiffSides;
 use editor::DiffViewStyle;
 use editor::EXCERPT_CONTEXT_LINES;
 use editor::Editor;
@@ -119,6 +120,7 @@ use crate::commit_details_panel::CommitDetailsPanel;
 use crate::commit_details_panel::CommitRange;
 use crate::commit_tooltip;
 use crate::diff_comparison::short_revision;
+use crate::diff_versions::CommitVersions;
 use crate::git_graph::OpenAtCommit;
 use crate::git_panel::GitPanel;
 use crate::revision_semantics::RevisionSemanticsProvider;
@@ -340,11 +342,20 @@ struct LoadedCommitFile {
 struct CommitDiffAddon {
     file_statuses: FxHashMap<language::BufferId, FileStatus>,
     commit_view: WeakEntity<CommitView>,
+    versions: CommitVersions,
 }
 
 impl Addon for CommitDiffAddon {
     fn to_any(&self) -> &dyn Any {
         self
+    }
+
+    fn to_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
+    fn diff_sides(&self, buffer: &language::BufferSnapshot, cx: &App) -> Option<DiffSides> {
+        self.versions.sides(buffer, cx)
     }
 
     fn override_status_for_buffer_id(&self, buffer_id: language::BufferId, _cx: &App) -> Option<FileStatus> {
@@ -753,6 +764,18 @@ impl CommitView {
 
         let semantics_provider = Rc::new(RevisionSemanticsProvider::new(project.downgrade(), repository.downgrade()));
         let commit_view = cx.weak_entity();
+        let versions = CommitVersions {
+            repository: repository.downgrade(),
+            sha: commit.sha.to_string(),
+            range: range.clone(),
+            renamed: None,
+        };
+        // Its parent names the older side.
+        if let Some(oldest) = versions.oldest() {
+            repository.update(cx, |repository, cx| {
+                repository.fetch_commit_data(oldest, false, cx);
+            });
+        }
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
                 DiffViewStyle::global(cx),
@@ -764,7 +787,7 @@ impl CommitView {
             );
             editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
             editor.rhs_editor().update(cx, |editor, _cx| {
-                editor.register_addon(CommitDiffAddon { file_statuses: FxHashMap::default(), commit_view });
+                editor.register_addon(CommitDiffAddon { file_statuses: FxHashMap::default(), commit_view, versions });
                 editor.set_semantics_provider(Some(semantics_provider.clone()));
             });
 
@@ -793,7 +816,13 @@ impl CommitView {
             let (files, order) = match &joined {
                 Some((old_path, file)) => {
                     this.update(cx, |this, cx| {
-                        this.renamed = Some((old_path.clone(), file.path.clone()));
+                        let renamed = Some((old_path.clone(), file.path.clone()));
+                        this.renamed.clone_from(&renamed);
+                        this.editor.read(cx).rhs_editor().clone().update(cx, |editor, _| {
+                            if let Some(addon) = editor.addon_mut::<CommitDiffAddon>() {
+                                addon.versions.renamed = renamed;
+                            }
+                        });
                         cx.notify();
                     })?;
                     (std::slice::from_ref(file), vec![0])
@@ -1068,7 +1097,19 @@ impl CommitView {
     /// The buffer of `editor` when it shows one of this commit's file revisions.
     fn revision_buffer(&self, editor: &Entity<Editor>, cx: &App) -> Option<Entity<language::Buffer>> {
         let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
-        self.multibuffer.read(cx).buffer(buffer.read(cx).buffer_id())
+        if let Some(buffer) = self.multibuffer.read(cx).buffer(buffer.read(cx).buffer_id()) {
+            return Some(buffer);
+        }
+        let file = buffer.read(cx).file()?;
+        let diff_editor = self.editor.read(cx).rhs_editor().read(cx);
+        let versions = &diff_editor.addon::<CommitDiffAddon>()?.versions;
+        let is_older_side = self.multibuffer.read(cx).all_buffers_iter().any(|newer| {
+            versions
+                .sides(&newer.read(cx).snapshot(), cx)
+                .and_then(|sides| sides.older)
+                .is_some_and(|older| older.file.path() == file.path() && older.file.file_name(cx) == file.file_name(cx))
+        });
+        is_older_side.then_some(buffer)
     }
 
     /// Whether the active history tab is another tab showing this commit's
@@ -1776,6 +1817,7 @@ mod tests {
     use super::shows_sidebar_beside_other_tab;
     use super::tab_title;
     use super::text_similarity;
+    use crate::diff_versions::CommitVersions;
 
     fn commit_file(path: &str) -> CommitFile {
         CommitFile {
@@ -1812,15 +1854,24 @@ mod tests {
         );
     }
 
+    fn commit_diff_addon() -> CommitDiffAddon {
+        let repository = WeakEntity::new_invalid();
+        CommitDiffAddon {
+            file_statuses: FxHashMap::default(),
+            commit_view: WeakEntity::new_invalid(),
+            versions: CommitVersions { repository, sha: String::new(), range: None, renamed: None },
+        }
+    }
+
     #[test]
     fn test_commit_diff_addon_open_file_label() {
-        let addon = CommitDiffAddon { file_statuses: FxHashMap::default(), commit_view: WeakEntity::new_invalid() };
+        let addon = commit_diff_addon();
         assert_eq!(addon.open_file_label(), Some("Open Revision"));
     }
 
     #[test]
     fn test_commit_diff_addon_hides_project_file_actions() {
-        let addon = CommitDiffAddon { file_statuses: FxHashMap::default(), commit_view: WeakEntity::new_invalid() };
+        let addon = commit_diff_addon();
         assert!(!addon.shows_project_file_actions());
     }
 

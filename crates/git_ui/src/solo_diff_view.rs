@@ -84,6 +84,7 @@ use workspace::notifications::NotifyTaskExt;
 use workspace::searchable::SearchableItemHandle;
 
 use crate::diff_comparison::WORKING_TREE;
+use crate::diff_versions::LocalVersions;
 use crate::git_status_icon;
 
 pub struct SoloDiffView {
@@ -166,7 +167,10 @@ impl SoloDiffView {
                 window,
                 cx,
             );
-            editor.rhs_editor().update(cx, |editor, cx| editor.set_allow_git_diff_scrollbar_markers(true, cx));
+            editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_allow_git_diff_scrollbar_markers(true, cx);
+                editor.register_addon(LocalVersions::File(repository.clone()));
+            });
             editor
         });
 

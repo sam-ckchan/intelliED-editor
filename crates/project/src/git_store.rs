@@ -454,7 +454,7 @@ impl IndexTextFile {
         Self {
             path: file.path().clone(),
             full_path: file.full_path(cx),
-            file_name: file.file_name(cx).to_string(),
+            file_name: format!("Staged - {}", file.file_name(cx)),
             worktree_id: file.worktree_id(cx),
         }
     }
@@ -4032,6 +4032,14 @@ impl Repository {
         }
 
         self.commit_data.get(&sha).unwrap_or_else(|| &CommitDataState::Loading(None))
+    }
+
+    /// What `fetch_commit_data` has read of `sha` so far.
+    pub fn loaded_commit_data(&self, sha: &Oid) -> Option<&Arc<CommitData>> {
+        match self.commit_data.get(sha)? {
+            CommitDataState::Loaded(data) => Some(data),
+            CommitDataState::Loading(_) => None,
+        }
     }
 
     fn get_handler(&mut self, cx: &Context<Self>) -> &mut CommitDataHandler {

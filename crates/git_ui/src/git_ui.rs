@@ -103,6 +103,7 @@ mod conflict_view;
 pub(crate) mod conflicts_modal;
 pub mod diff_comparison;
 mod diff_multibuffer;
+mod diff_versions;
 mod file_grouping;
 pub mod git_graph;
 pub mod git_panel;

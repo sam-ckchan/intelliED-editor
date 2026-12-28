@@ -588,6 +588,7 @@ impl SplittableEditor {
         let rhs_editor = cx.new(|cx| {
             let mut editor = Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
             editor.set_expand_all_diff_hunks(cx);
+            editor.set_number_deleted_lines(true, cx);
             editor.disable_runnables();
             editor.disable_inline_diagnostics();
             editor.set_minimap_visibility(crate::MinimapVisibility::Disabled, window, cx);
@@ -730,7 +731,7 @@ impl SplittableEditor {
                         if !translated.is_empty() {
                             let workspace = this.workspace.clone();
                             let split = *split;
-                            Editor::open_buffers_in_workspace(workspace, translated, split, window, cx);
+                            Editor::open_buffers_in_workspace(workspace, translated, None, split, window, cx);
                         }
                     }
                 }

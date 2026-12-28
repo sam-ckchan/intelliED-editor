@@ -58,6 +58,7 @@ mod completions;
 mod config;
 mod cursor_motion;
 mod diagnostics;
+mod diff_sides;
 mod input;
 mod markdown_actions;
 mod navigation;
@@ -362,6 +363,8 @@ pub use diagnostics::DiagnosticRenderer;
 use diagnostics::GlobalDiagnosticRenderer;
 use diagnostics::InlineDiagnostic;
 pub use diagnostics::set_diagnostic_renderer;
+pub use diff_sides::DiffSide;
+pub use diff_sides::DiffSides;
 use display_map::BlockContext;
 use display_map::BlockId;
 use display_map::BlockPlacement;
@@ -650,6 +653,7 @@ use util::RangeExt;
 use util::ResultExt;
 use util::TryFutureExt;
 use util::post_inc;
+use util::rel_path::RelPath;
 use workspace::Item as WorkspaceItem;
 use workspace::ItemNavHistory;
 use workspace::NavigationEntry;
@@ -1059,6 +1063,11 @@ pub trait Addon: 'static {
 
     /// Opens a diff of the whole file the excerpt is from, offered on its buffer header.
     fn full_file_diff_opener(&self, _: &language::BufferSnapshot, _: &App) -> Option<FullFileDiffOpener> {
+        None
+    }
+
+    /// The two versions that a diff of `buffer` compares, for opening each from its line numbers.
+    fn diff_sides(&self, _: &language::BufferSnapshot, _: &App) -> Option<DiffSides> {
         None
     }
 
@@ -7327,13 +7336,12 @@ impl Editor {
     /// Opens the buffer under the newest cursor at that cursor, e.g. when a
     /// commit view opens a file's revision right after moving its cursor there.
     pub fn open_excerpt_at_newest_cursor(&self, window: &Window, cx: &mut Context<Self>) {
-        let head = self.selections.newest::<Point>(&self.display_snapshot(cx)).head();
-        let mut new_selections_by_buffer = FxHashMap::default();
-        if let Some((buffer, buffer_point)) = self.buffer.read(cx).point_to_buffer_point(head, cx) {
-            let buffer_offset = BufferOffset(buffer.read(cx).point_to_offset(buffer_point));
-            new_selections_by_buffer.insert(buffer, (vec![buffer_offset..buffer_offset], None));
-        }
-        self.open_selections_by_buffer(new_selections_by_buffer, false, window, cx);
+        let head = self.selections.newest_anchor().head();
+        let Some((buffer, anchor)) = self.buffer.read(cx).text_anchor_for_position(head, cx) else {
+            return;
+        };
+        let point = language::ToPoint::to_point(&anchor, &buffer.read(cx).snapshot());
+        self.open_file_side(&buffer, point, None, false, window, cx);
     }
 
     /// Opens the single buffer `jump_data` points at, with one cursor there.
@@ -7344,7 +7352,6 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let mut new_selections_by_buffer = FxHashMap::default();
         match jump_data {
             JumpData::MultiBufferPoint { anchor, position, line_offset_from_top } => {
                 if let Some(buffer) = self.buffer.read(cx).buffer(anchor.buffer_id) {
@@ -7354,29 +7361,20 @@ impl Editor {
                     } else {
                         buffer_snapshot.clip_point(position, Bias::Left)
                     };
-                    let jump_to_offset = buffer_snapshot.point_to_offset(jump_to_point);
-                    new_selections_by_buffer.insert(
-                        buffer,
-                        (vec![BufferOffset(jump_to_offset)..BufferOffset(jump_to_offset)], Some(line_offset_from_top)),
-                    );
+                    self.open_file_side(&buffer, jump_to_point, Some(line_offset_from_top), split, window, cx);
                 }
             }
             JumpData::MultiBufferRow { row, line_offset_from_top } => {
-                let point = MultiBufferPoint::new(row.0, 0);
-                if let Some((buffer, buffer_point)) = self.buffer.read(cx).point_to_buffer_point(point, cx) {
-                    let buffer_offset = BufferOffset(buffer.read(cx).point_to_offset(buffer_point));
-                    new_selections_by_buffer
-                        .insert(buffer, (vec![buffer_offset..buffer_offset], Some(line_offset_from_top)));
-                }
+                self.open_line(row, line_offset_from_top, split, window, cx);
             }
         }
-        self.open_selections_by_buffer(new_selections_by_buffer, split, window, cx);
     }
 
     #[allow(clippy::type_complexity)]
     fn open_selections_by_buffer(
         &self,
         mut new_selections_by_buffer: FxHashMap<Entity<language::Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)>,
+        other_side: Option<Arc<RelPath>>,
         split: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -7408,13 +7406,15 @@ impl Editor {
             return;
         }
 
-        Self::open_buffers_in_workspace(workspace.downgrade(), new_selections_by_buffer, split, window, cx);
+        Self::open_buffers_in_workspace(workspace.downgrade(), new_selections_by_buffer, other_side, split, window, cx);
     }
 
+    /// `other_side` is the path of the version that a diff compares the buffer with. Its tab stays.
     #[allow(clippy::type_complexity)]
     pub(crate) fn open_buffers_in_workspace(
         workspace: WeakEntity<Workspace>,
         new_selections_by_buffer: FxHashMap<Entity<language::Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)>,
+        other_side: Option<Arc<RelPath>>,
         split: bool,
         window: &Window,
         cx: &mut App,
@@ -7440,6 +7440,18 @@ impl Editor {
                             if in_history { workspace.git_history_pane().clone() } else { workspace_pane.clone() };
                         let target_pane = (split || in_history).then(|| pane.clone());
 
+                        if let Some(other_side) = &other_side {
+                            let own_path = buffer_read.file().map_or(other_side, |file| file.path());
+                            let paths = [own_path, other_side];
+                            let preview = pane.read(cx).preview_item().filter(|item| {
+                                item.downcast::<Editor>()
+                                    .is_some_and(|editor| diff_sides::shows_one_of(editor.read(cx), &paths, cx))
+                            });
+                            if let Some(preview) = preview {
+                                pane.update(cx, |pane, _| pane.unpreview_item_if_preview(preview.item_id()));
+                            }
+                        }
+
                         // If project file is none workspace.open_project_item will fail to open the excerpt
                         // in a pre existing workspace item if one exists, because Buffer entity_id will be None
                         // so we check if there's a tab match in that case first
@@ -7452,7 +7464,13 @@ impl Editor {
                                     pane.read(cx).items().enumerate().find_map(|(i, item)| {
                                         let editor = item.downcast::<Editor>()?;
                                         let singleton_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
-                                        if singleton_buffer == buffer { Some((editor, i)) } else { None }
+                                        let is_open = singleton_buffer == buffer
+                                            || diff_sides::is_same_version(
+                                                singleton_buffer.read(cx),
+                                                buffer.read(cx),
+                                                cx,
+                                            );
+                                        is_open.then_some((editor, i))
                                     })?;
                                 pane.update(cx, |pane, cx| pane.activate_item(pane_item_index, true, true, window, cx));
                                 Some(editor)

@@ -33,7 +33,7 @@ use crate::staged_diff::StagedDiff;
 use crate::unstaged_diff::UnstagedDiff;
 
 pub(crate) const WORKING_TREE: &str = "Working tree";
-const STAGED: &str = "Staged";
+pub(crate) const STAGED: &str = "Staged";
 /// Branches the tooltip lists before "and N more".
 const MAX_TOOLTIP_BRANCHES: usize = 10;
 

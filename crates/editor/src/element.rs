@@ -65,6 +65,7 @@ use gpui::ScaledPixels;
 use gpui::ShapedLine;
 use gpui::SharedString;
 use gpui::Size;
+use gpui::StatefulInteractiveElement as _;
 use gpui::Style;
 use gpui::Styled;
 use gpui::TaskExt;
@@ -2039,6 +2040,35 @@ impl EditorElement {
         Arc::new(line_numbers)
     }
 
+    /// Over each line number that opens a file, what says which.
+    fn layout_line_number_tooltips(
+        &self,
+        line_numbers: &FxHashMap<MultiBufferRow, LineNumberLayout>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        if self.editor.read(cx).buffer_kind(cx) == ItemBufferKind::Singleton {
+            return Vec::new();
+        }
+        let mut tooltips = Vec::with_capacity(line_numbers.len());
+        for (row, line_number) in line_numbers {
+            for (index, hitbox) in line_number.segments.iter().filter_map(|it| it.hitbox.as_ref()).enumerate() {
+                let (row, editor) = (*row, self.editor.clone());
+                let mut element = div()
+                    .id(("line-number", (u64::from(row.0) << 8) + index as u64))
+                    .size_full()
+                    .tooltip(move |_, cx| {
+                        let text = editor.read(cx).line_number_tooltip(row, cx);
+                        Tooltip::simple(text, cx)
+                    })
+                    .into_any_element();
+                element.prepaint_as_root(hitbox.origin, hitbox.size.into(), window, cx);
+                tooltips.push(element);
+            }
+        }
+        tooltips
+    }
+
     fn layout_crease_toggles(
         &self,
         rows: Range<DisplayRow>,
@@ -3982,6 +4012,10 @@ impl EditorElement {
                     expand_toggle.paint(window, cx);
                 }
             });
+
+            for tooltip in &mut layout.line_number_tooltips {
+                tooltip.paint(window, cx);
+            }
 
             for test_indicator in &mut layout.test_indicators {
                 test_indicator.paint(window, cx);
@@ -6090,6 +6124,7 @@ impl Element for EditorElement {
                     };
 
                     let line_numbers = self.layout_line_numbers(&gutter, &active_rows, window, cx);
+                    let line_number_tooltips = self.layout_line_number_tooltips(&line_numbers, window, cx);
 
                     let mut expand_toggles = window.with_element_namespace("expand_toggles", |window| {
                         self.layout_expand_toggles(
@@ -6735,6 +6770,7 @@ impl Element for EditorElement {
                         highlighted_gutter_ranges,
                         line_elements,
                         line_numbers,
+                        line_number_tooltips,
                         blamed_display_rows,
                         inline_diagnostics,
                         point_diagnostic_underline_offset,
@@ -6905,6 +6941,7 @@ pub struct EditorLayout {
     highlighted_rows: BTreeMap<DisplayRow, LineHighlight>,
     line_elements: SmallVec<[AnyElement; 1]>,
     line_numbers: Arc<FxHashMap<MultiBufferRow, LineNumberLayout>>,
+    line_number_tooltips: Vec<AnyElement>,
     display_hunks: Vec<(DisplayDiffHunk, Option<Hitbox>)>,
     blamed_display_rows: Option<BlameLayout>,
     inline_diagnostics: FxHashMap<DisplayRow, AnyElement>,

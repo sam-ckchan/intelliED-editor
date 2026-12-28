@@ -450,6 +450,21 @@ together, and it opens at the first change.
   `pin.rs — ce89bc3..b1a8513` for a full file, `pin.rs — Working tree` for a local one. A tab keeps showing what it was
   opened for: selecting other commits in the log changes the changed files there, not the tab.
 
+## Line numbers of a diff
+
+A click on a line's number opens the version of the file that the line is in, at that line, and the number's tooltip
+says which: "Open index.tsx at aef4775".
+
+- The left side opens the older version (for a renamed file under its old name), the right side the newer one. In the
+  unified diff a deleted line, which has its old number, opens the older version, any other line the newer.
+- A commit's older version is its first parent's, a range's the one before its first commit. For local changes the
+  left is `HEAD` or what is staged and the right the file on disk, which can be edited; in Staged Changes the right
+  is what is staged. In the branch diff the left is the version where the branches parted, under the branch's name.
+- A version is a read-only tab named after it, `aef4775 - index.tsx` or `Staged - index.tsx`. One that is open is
+  used again, and the preview tab of one version isn't replaced by the other's.
+- An added or deleted file has nothing to open on its empty side, and the tooltip says so. "Open File" and
+  "Open Revision" of a deleted file open the version before.
+
 ## Changed files context menu
 
 Right-clicking a changed file in the commit details sidebar (graph or commit

@@ -76,6 +76,7 @@ use workspace::item::Item;
 use workspace::item::SaveOptions;
 
 use crate::conflict_view;
+use crate::diff_versions::LocalVersions;
 use crate::file_grouping::FileGrouping;
 use crate::file_grouping::GlobalFileGrouping;
 use crate::git_panel::GitPanel;
@@ -136,6 +137,8 @@ impl DiffMultibuffer {
                 cx,
             );
             configure_editor(&mut diff_display_editor, cx);
+            let versions = LocalVersions::List(branch_diff.clone());
+            diff_display_editor.rhs_editor().clone().update(cx, |editor, _| editor.register_addon(versions));
             diff_display_editor
         });
         let editor_subscription = cx.subscribe_in(&editor, window, Self::handle_editor_event);
