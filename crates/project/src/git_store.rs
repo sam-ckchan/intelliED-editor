@@ -6,6 +6,9 @@ use std::path::Component;
 
 use async_channel::Receiver;
 use async_channel::Sender;
+use git::authors::Author;
+use git::authors::CommitAuthors;
+use git::authors::limited_log;
 use git::repository;
 mod conflict_set;
 pub mod diff_buffer_list;
@@ -602,11 +605,15 @@ enum CommitDataHandlerState {
     Closed,
 }
 
+type CommitAuthorsTask = Shared<Task<Result<Arc<CommitAuthors>, SharedString>>>;
+
 pub struct InitialGitGraphData {
     fetch_task: Task<()>,
     pub error: Option<SharedString>,
     pub commit_data: Vec<Arc<InitialGraphCommitData>>,
     pub commit_oid_to_index: FxHashMap<Oid, usize>,
+    /// The whole log, for one that is limited to some authors.
+    pub of_all_authors: Option<Arc<Vec<Arc<InitialGraphCommitData>>>>,
     subscribers: Vec<async_channel::Sender<Result<Vec<Arc<InitialGraphCommitData>>, SharedString>>>,
 }
 
@@ -641,6 +648,8 @@ pub struct Repository {
     job_id: JobId,
     repository_state: Shared<Task<Result<RepositoryState, String>>>,
     initial_graph_data: FxHashMap<(LogSource, LogOrder), InitialGitGraphData>,
+    /// Read when they are first asked for, and again after the refs changed.
+    commit_authors: Option<CommitAuthorsTask>,
     commit_data_handler: CommitDataHandlerState,
     commit_data: FxHashMap<Oid, CommitDataState>,
 }
@@ -3301,6 +3310,7 @@ impl Repository {
             job_id: 0,
             active_jobs: FxHashMap::default(),
             initial_graph_data: FxHashMap::default(),
+            commit_authors: None,
             commit_data: FxHashMap::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
         };
@@ -3316,14 +3326,16 @@ impl Repository {
             RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
                 if self.scan_id > 2 {
                     self.initial_graph_data.clear();
+                    self.commit_authors = None;
                 }
             }
             // Tags are only changed by explicit user actions, never during the initial scan.
             RepositoryEvent::TagsChanged => {
                 self.initial_graph_data.clear();
+                self.commit_authors = None;
             }
             RepositoryEvent::StashEntriesChanged if self.scan_id > 2 => {
-                self.initial_graph_data.retain(|(log_source, _), _| *log_source != LogSource::All);
+                self.initial_graph_data.retain(|(source, _), _| *source.of_all_authors() != LogSource::All);
             }
             _ => {}
         }
@@ -3738,6 +3750,21 @@ impl Repository {
     /// from git again.
     pub fn forget_graph_data(&mut self, log_source: &LogSource, log_order: LogOrder) {
         self.initial_graph_data.remove(&(log_source.clone(), log_order));
+        self.initial_graph_data.remove(&(log_source.of_all_authors().clone(), log_order));
+        self.commit_authors = None;
+    }
+
+    pub fn commit_authors(&mut self, cx: &Context<Self>) -> CommitAuthorsTask {
+        let state = self.repository_state.clone();
+        self.commit_authors
+            .get_or_insert_with(|| {
+                cx.background_spawn(async move {
+                    let RepositoryState { backend, .. } = state.await.map_err(SharedString::from)?;
+                    backend.commit_authors().await.map(Arc::new).map_err(|error| error.to_string().into())
+                })
+                .shared()
+            })
+            .clone()
     }
 
     pub fn search_commits(
@@ -3748,13 +3775,34 @@ impl Repository {
         cx: &mut Context<Self>,
     ) {
         let repository_state = self.repository_state.clone();
+        let limit = match &log_source {
+            LogSource::ByAuthors { authors, .. } => Some((authors.clone(), self.commit_authors(cx))),
+            _ => None,
+        };
 
         cx.background_spawn(async move {
             let repo_state = repository_state.await;
 
             match repo_state {
                 Ok(RepositoryState { backend, .. }) => {
-                    backend.search_commits(log_source, search_args, request_tx).await.log_err();
+                    let Some((authors, known)) = limit else {
+                        backend.search_commits(log_source, search_args, request_tx).await.log_err();
+                        return;
+                    };
+                    let Some(known) = known.await.log_err() else {
+                        return;
+                    };
+                    let is_shown = known.by_any_of(&authors);
+                    let (found_tx, found_rx) = async_channel::unbounded();
+                    let forward = async {
+                        while let Ok(oid) = found_rx.recv().await {
+                            if is_shown(&oid) && request_tx.send(oid).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let search = backend.search_commits(log_source, search_args, found_tx);
+                    futures::future::join(search, forward).await.0.log_err();
                 }
 
                 Err(error) => {
@@ -3818,6 +3866,7 @@ impl Repository {
                 error: None,
                 commit_data: Vec::new(),
                 commit_oid_to_index: FxHashMap::default(),
+                of_all_authors: None,
                 subscribers: Vec::new(),
             }
         });
@@ -3873,6 +3922,10 @@ impl Repository {
         log_order: LogOrder,
         cx: &mut AsyncApp,
     ) -> Result<(), SharedString> {
+        if let LogSource::ByAuthors { source, authors } = &log_source {
+            let (source, authors) = (source.as_ref().clone(), authors.clone());
+            return Self::load_limited_log(this, backend, log_source, source, authors, log_order, cx).await;
+        }
         let (request_tx, request_rx) = async_channel::unbounded::<Vec<Arc<InitialGraphCommitData>>>();
 
         let task = cx.background_executor().spawn({
@@ -3892,6 +3945,53 @@ impl Repository {
         }
 
         task.await?;
+        Ok(())
+    }
+
+    async fn load_limited_log(
+        this: WeakEntity<Self>,
+        backend: Arc<dyn GitRepository>,
+        limited: LogSource,
+        source: LogSource,
+        authors: Vec<Author>,
+        log_order: LogOrder,
+        cx: &mut AsyncApp,
+    ) -> Result<(), SharedString> {
+        let gone = |_| SharedString::from("The repository was closed");
+        let (known, cached) = this
+            .update(cx, |this, cx| {
+                let cached = this.initial_graph_data.get(&(source.clone(), log_order));
+                let cached = cached.filter(|data| data.fetch_task.is_ready() && data.error.is_none());
+                let cached = cached.map(|data| data.commit_data.clone());
+                (this.commit_authors(cx), cached)
+            })
+            .map_err(gone)?;
+        let (all, shown) = cx
+            .background_spawn(async move {
+                let all = match cached {
+                    Some(all) => all,
+                    None => {
+                        let (tx, rx) = async_channel::unbounded();
+                        let load = backend.initial_graph_data(source, log_order, tx);
+                        let collect = rx.collect::<Vec<_>>();
+                        let (loaded, all) = futures::future::join(load, collect).await;
+                        loaded.map_err(|error| SharedString::from(error.to_string()))?;
+                        all.concat()
+                    }
+                };
+                let known = known.await?;
+                let shown = limited_log(&all, known.by_any_of(&authors));
+                Ok::<_, SharedString>((all, shown))
+            })
+            .await?;
+        let key = (limited, log_order);
+        this.update(cx, |this, _| {
+            if let Some(data) = this.initial_graph_data.get_mut(&key) {
+                data.of_all_authors = Some(Arc::new(all));
+            }
+        })
+        .map_err(gone)?;
+        Self::append_initial_graph_commits(&this, &key, shown, cx).await;
         Ok(())
     }
 

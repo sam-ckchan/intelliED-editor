@@ -510,6 +510,7 @@ the selected commit, so the shortcuts also work in the log:
   - Rebase, merge and pull use `--autostash`, so uncommitted changes don't
     block them. Conflicts stop as usual: the Commit panel shows the rebase
     or merge in progress.
+- Filter by This User: limits the log to the commit's author.
 - Go to Child Commit (`left`) / Go to Parent Commit (`right`): the nearest
   loaded child, the first parent.
 - While a rebase is stopped, the entries that move HEAD or rewrite history
@@ -600,7 +601,8 @@ them.
   that tracks it, or else the checked-out one, as its tooltip says; spins
   while a remote operation runs, disabled mid-rebase and for a remote branch
   nothing tracks; not in a file history),
-  the "Text or hash" search field, the branch filter, and Refresh at the right end.
+  the "Text or hash" search field, the branch filter, the user filter, and Refresh at the right end. In a
+  narrow window the search field gives its room to the filters' names.
   It uses the pane toolbar metrics (`ui-layout.md`).
 - The log has no header row. Columns are the graph, the subject, the author,
   the date and the short commit hash. The hash is in small text and shows whole
@@ -635,6 +637,17 @@ them.
   filter is session-only, is dropped when its branch disappears, and is
   cleared when opening the graph at a specific commit (e.g. "Show in Git
   History"), since that commit may not be on the branch.
+- User filter (file history too), as IntelliJ's: "User" opens a list of the commit authors, the most active first
+  after "me" (`user.name` / `user.email`). Each choice applies at once and the list stays open for more; the button
+  then shows the name, or the first and "+N", with a clear button. Session-only like the branch filter. A commit's
+  menu has "Filter by This User".
+  - It is about authors, not committers, after `.mailmap`. Spellings with the same address, or with names that differ
+    only in case, are one person, shown by the most used name with an address and the number of others.
+  - One `git log` over all refs gives the people and who wrote each commit. It is read when first needed and kept per
+    repository until refs change. Filtering is done from that in the background, without running git again.
+  - Branch, users and text must all match. The text search counts and steps through the commits shown.
+  - The list has only the chosen people's commits, joined by the lines between them, as in IntelliJ. A line that
+    leaves commits out is dashed. Lines and nodes keep the colour they have in the whole log.
 - Reloads (refs, HEAD, tags or stash changed, filter changed, Refresh) keep
   the selected commit by sha, not by row, since new commits shift the rows;
   the details sidebar stays up meanwhile. When it is gone (e.g. not on the

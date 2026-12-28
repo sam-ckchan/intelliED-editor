@@ -55,6 +55,8 @@ use util::shell::ShellKind;
 use crate::Oid;
 use crate::SHA256_HEX_LENGTH;
 use crate::SHORT_SHA_LENGTH;
+use crate::authors::Author;
+use crate::authors::CommitAuthors;
 use crate::blame::Blame;
 use crate::commit::CommitDiffObject;
 use crate::commit::CommitDiffObjectKind;
@@ -80,6 +82,8 @@ static GRAPH_COMMIT_FORMAT: &str = "--format=%H%x00%P%x00%D";
 /// Used to get commits that match with a search
 /// %H - Full commit hash
 static SEARCH_COMMIT_FORMAT: &str = "--format=%H";
+/// With `.mailmap` applied.
+static AUTHOR_FORMAT: &str = "--format=%H%x00%aN%x00%aE";
 
 /// Number of commits to load per chunk for the git graph.
 pub const GRAPH_CHUNK_SIZE: usize = 1000;
@@ -127,9 +131,25 @@ pub struct InitialGraphCommitData {
     pub sha: Oid,
     pub parents: SmallVec<[Oid; 1]>,
     pub ref_names: Vec<SharedString>,
+    /// In a log limited to some authors, what the commit is drawn above instead of its parents.
+    pub links: Option<Box<[ParentLink]>>,
+}
+
+/// From a commit to one shown below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParentLink {
+    pub parent: Oid,
+    /// Whether that is a parent, with no hidden commits between them.
+    pub is_direct: bool,
 }
 
 impl InitialGraphCommitData {
+    pub fn links(&self) -> impl Iterator<Item = ParentLink> + '_ {
+        let parents: &[Oid] = if self.links.is_some() { &[] } else { &self.parents };
+        let parents = parents.iter().map(|parent| ParentLink { parent: *parent, is_direct: true });
+        self.links.iter().flatten().copied().chain(parents)
+    }
+
     pub fn tag_names(&self) -> Vec<&str> {
         self.ref_names
             .iter()
@@ -901,11 +921,22 @@ pub enum LogSource {
         newer: Oid,
     },
     Path(RepoPath),
+    /// Only the commits that some people wrote. Git gives the whole `source`.
+    ByAuthors {
+        source: Arc<LogSource>,
+        authors: Vec<Author>,
+    },
 }
 
 impl LogSource {
+    /// The source without a limit to some authors.
+    pub fn of_all_authors(&self) -> &LogSource {
+        if let LogSource::ByAuthors { source, .. } = self { source.of_all_authors() } else { self }
+    }
+
     fn get_args(&self) -> Vec<Cow<'_, str>> {
         let mut args = match self {
+            LogSource::ByAuthors { source, .. } => return source.get_args(),
             LogSource::All => vec![
                 Cow::Borrowed("--ignore-missing"), // needed in case of unborn HEAD
                 Cow::Borrowed("--branches"),
@@ -1238,6 +1269,9 @@ pub trait GitRepository: Send + Sync {
         search_args: SearchCommitArgs,
         request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>>;
+
+    /// The authors of all commits that the log of the repository shows.
+    fn commit_authors(&self) -> BoxFuture<'_, Result<CommitAuthors>>;
 
     fn file_history_changed_files(
         &self,
@@ -3059,6 +3093,24 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
+    fn commit_authors(&self) -> BoxFuture<'_, Result<CommitAuthors>> {
+        let git = self.git_binary();
+        async move {
+            let source = LogSource::All.get_args();
+            let mut args = vec!["log", AUTHOR_FORMAT];
+            args.extend(source.iter().map(|arg| arg.as_ref()));
+            // Without a configured name and address this fails, and nobody is "me".
+            let me = async {
+                let ident = git.run(&["var", "GIT_AUTHOR_IDENT"]).await.ok()?;
+                let ident = ident.rsplit_once('>')?.0.to_string() + ">";
+                Author::parse(&git.run(&["check-mailmap", &ident]).await.ok()?)
+            };
+            let (log, me) = futures::future::join(git.run_raw(&args), me).await;
+            Ok(CommitAuthors::parse(&log?, me))
+        }
+        .boxed()
+    }
+
     fn file_history_changed_files(
         &self,
         paths: Vec<RepoPath>,
@@ -3253,7 +3305,7 @@ fn parse_initial_graph_output<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<A
                     .collect()
             };
 
-            Some(Arc::new(InitialGraphCommitData { sha, parents, ref_names }))
+            Some(Arc::new(InitialGraphCommitData { sha, parents, ref_names, links: None }))
         })
         .collect()
 }

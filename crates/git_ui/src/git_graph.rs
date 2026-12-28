@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use anyhow::anyhow;
 use ed_actions::buffer_search;
 pub use ed_actions::git_graph::Open;
 use ed_actions::mode::GitHistory;
@@ -17,13 +18,16 @@ use editor::EditorEvent;
 use editor::actions::Cancel;
 use editor::actions::SelectAll;
 use git::Oid;
+use git::authors::Author;
 use git::repository::Branch;
 use git::repository::InitialGraphCommitData;
 use git::repository::LogOrder;
 use git::repository::LogSource;
+use git::repository::ParentLink;
 use git::repository::RepoPath;
 use git::repository::SearchCommitArgs;
 use git::repository::commit_hash_search_query;
+use git_ui_core::notifications::show_error_toast;
 use gpui::Action;
 use gpui::Anchor;
 use gpui::AnyElement;
@@ -147,6 +151,8 @@ use workspace::item::ItemEvent;
 use workspace::item::ItemHandle;
 use workspace::item::TabTooltipContent;
 
+use crate::author_picker::AuthorPicker;
+use crate::author_picker::filter_label;
 use crate::branch_picker;
 use crate::branch_tree::BranchTreeRow;
 use crate::branch_tree::branch_tree_rows;
@@ -161,6 +167,7 @@ pub use crate::commit_context_menu::CopyCommitSha;
 pub use crate::commit_context_menu::CopyCommitTag;
 use crate::commit_context_menu::CreatePatch;
 use crate::commit_context_menu::DropCommit;
+use crate::commit_context_menu::FilterByUser;
 use crate::commit_context_menu::GoToChildCommit;
 use crate::commit_context_menu::GoToParentCommit;
 use crate::commit_context_menu::NewBranch;
@@ -193,6 +200,8 @@ const COMMIT_CIRCLE_HALO_WIDTH: Pixels = px(2.0);
 const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(2.0);
+const DASH: Pixels = px(3.0);
+const DASH_GAP: Pixels = px(3.0);
 const BRANCH_TREE_WIDTH: Pixels = px(240.0);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const TABLE_COLUMN_COUNT: usize = 4;
@@ -445,6 +454,7 @@ enum LaneState {
     Active {
         child: Oid,
         parent: Oid,
+        is_direct: bool,
         color: Option<LineColor>,
         starting_row: usize,
         starting_col: usize,
@@ -469,6 +479,7 @@ impl LaneState {
                 parent,
                 #[allow(unused_variables)]
                 child,
+                is_direct,
                 color,
                 starting_row,
                 starting_col,
@@ -482,6 +493,7 @@ impl LaneState {
                     child_column: starting_col,
                     full_interval: starting_row..ending_row,
                     color: final_color,
+                    is_direct,
                     segments: {
                         match segments.last_mut() {
                             Some(CommitLineSegment::Straight { to_row }) if *to_row == usize::MAX => {
@@ -612,6 +624,8 @@ struct CommitLine {
     child_column: usize,
     full_interval: Range<usize>,
     color: LineColor,
+    /// Dashed if not, as commits between its ends are left out.
+    is_direct: bool,
     segments: SmallVec<[CommitLineSegment; 1]>,
 }
 
@@ -653,6 +667,8 @@ struct CommitLineKey {
 
 struct GraphData {
     refs: RefContext,
+    /// Of the whole log, when only some of its commits are shown.
+    fixed_colors: Option<FxHashMap<Oid, LineColor>>,
     lane_states: SmallVec<[LaneState; 8]>,
     parent_to_lanes: FxHashMap<Oid, SmallVec<[usize; 1]>>,
     next_accent: u32,
@@ -668,6 +684,7 @@ impl GraphData {
     fn new() -> Self {
         GraphData {
             refs: RefContext::default(),
+            fixed_colors: None,
             lane_states: SmallVec::default(),
             parent_to_lanes: FxHashMap::default(),
             next_accent: 0,
@@ -702,6 +719,9 @@ impl GraphData {
     /// A line takes the colour of the last branch label above it. On the main line that is only its
     /// lead or the lead's upstream, and where lines meet it goes on in its colour, the lead's first.
     fn commit_color(&mut self, commit: &InitialGraphCommitData, lane: ActiveLaneIdx) -> LineColor {
+        if let Some(color) = self.fixed_colors.as_ref().and_then(|colors| colors.get(&commit.sha)) {
+            return *color;
+        }
         let labels = self.refs.labels(&commit.ref_names);
         if let Some(line) = self.refs.main_line(&labels) {
             return LineColor::Main(line);
@@ -729,6 +749,15 @@ impl GraphData {
             return;
         }
         self.refs = refs;
+        self.color_again();
+    }
+
+    fn set_fixed_colors(&mut self, colors: FxHashMap<Oid, LineColor>) {
+        self.fixed_colors = Some(colors);
+        self.color_again();
+    }
+
+    fn color_again(&mut self) {
         if self.commits.is_empty() {
             return;
         }
@@ -780,10 +809,11 @@ impl GraphData {
                 }
             }
 
-            commit.parents.iter().enumerate().for_each(|(parent_idx, parent)| {
+            commit.links().enumerate().for_each(|(parent_idx, ParentLink { parent, is_direct })| {
                 if parent_idx == 0 {
                     self.lane_states[commit_lane] = LaneState::Active {
-                        parent: *parent,
+                        parent,
+                        is_direct,
                         child: commit.sha,
                         color: Some(commit_color),
                         starting_col: commit_lane,
@@ -792,12 +822,13 @@ impl GraphData {
                         segments: smallvec![CommitLineSegment::Straight { to_row: usize::MAX }],
                     };
 
-                    self.parent_to_lanes.entry(*parent).or_default().push(commit_lane);
+                    self.parent_to_lanes.entry(parent).or_default().push(commit_lane);
                 } else {
                     let new_lane = self.first_empty_lane_idx();
 
                     self.lane_states[new_lane] = LaneState::Active {
-                        parent: *parent,
+                        parent,
+                        is_direct,
                         child: commit.sha,
                         color: None,
                         starting_col: commit_lane,
@@ -810,7 +841,7 @@ impl GraphData {
                         },],
                     };
 
-                    self.parent_to_lanes.entry(*parent).or_default().push(new_lane);
+                    self.parent_to_lanes.entry(parent).or_default().push(new_lane);
                 }
             });
 
@@ -820,6 +851,54 @@ impl GraphData {
         }
 
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
+    }
+}
+
+/// The colour that each commit has in the whole log.
+fn line_colors(refs: RefContext, commits: &[Arc<InitialGraphCommitData>]) -> FxHashMap<Oid, LineColor> {
+    let mut graph = GraphData::new();
+    graph.refs = refs;
+    graph.add_commits(commits);
+    graph.commits.iter().map(|commit| (commit.data.sha, commit.color)).collect()
+}
+
+/// The dashes of a line, as distances from its start. Those that end before `from` are left out, in
+/// whole periods, so the others stay where they are while scrolling.
+fn dashes(length: Pixels, from: Pixels) -> impl Iterator<Item = (Pixels, Pixels)> {
+    let period = DASH + DASH_GAP;
+    let skipped = (from / period).floor().max(0.) as usize;
+    (skipped..).map(move |index| period * index as f32).take_while(move |start| *start < length).map(move |start| {
+        let end = (start + DASH).min(length);
+        (start, end)
+    })
+}
+
+/// Draws a horizontal or vertical line. Not `PathBuilder::dash_array`: lyon panics measuring a path
+/// with empty parts, which these lines have.
+fn draw_straight(
+    builder: &mut PathBuilder,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    is_dashed: bool,
+    visible: Bounds<Pixels>,
+) {
+    if !is_dashed {
+        builder.move_to(start);
+        builder.line_to(end);
+        return;
+    }
+    if start.x == end.x {
+        let end_y = end.y.min(visible.bottom());
+        for (from, to) in dashes(end_y - start.y, visible.top() - start.y) {
+            builder.move_to(point(start.x, start.y + from));
+            builder.line_to(point(start.x, start.y + to));
+        }
+    } else {
+        let direction = if end.x > start.x { 1. } else { -1. };
+        for (from, to) in dashes((end.x - start.x).abs(), px(0.)) {
+            builder.move_to(point(start.x + from * direction, start.y));
+            builder.line_to(point(start.x + to * direction, start.y));
+        }
     }
 }
 
@@ -1032,8 +1111,9 @@ pub fn open_or_reuse_graph(
     if let Some(sha) = sha {
         cx.defer(move |cx| {
             git_graph.update(cx, |graph, cx| {
-                // The commit may not be on the filtered branch.
+                // The commit may not be on the filtered branch, or by someone else.
                 graph.set_branch_filter(None, cx);
+                graph.set_author_filter(Vec::new(), cx);
                 graph.select_commit_by_sha(sha.as_str(), cx);
             });
         });
@@ -1081,11 +1161,16 @@ pub(crate) fn open_update_graph(
 }
 
 /// The commits a graph of `log_source` loads: one branch's when the
-/// repository graph is filtered to it.
-fn graph_data_source(log_source: &LogSource, branch_filter: Option<&SharedString>) -> LogSource {
-    match branch_filter {
+/// repository graph is filtered to it, and only those of `authors` if there are any.
+fn graph_data_source(log_source: &LogSource, branch_filter: Option<&SharedString>, authors: &[Author]) -> LogSource {
+    let source = match branch_filter {
         Some(ref_name) if is_repository_graph(log_source) => LogSource::Branch(ref_name.clone()),
         _ => log_source.clone(),
+    };
+    if authors.is_empty() {
+        source
+    } else {
+        LogSource::ByAuthors { source: Arc::new(source), authors: authors.to_vec() }
     }
 }
 
@@ -1250,6 +1335,7 @@ const fn is_repository_graph(log_source: &LogSource) -> bool {
 fn history_reveal_path(log_source: &LogSource) -> Option<RepoPath> {
     match log_source {
         LogSource::Path(path) => Some(path.clone()),
+        LogSource::ByAuthors { source, .. } => history_reveal_path(source),
         LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) | LogSource::Range { .. } => None,
     }
 }
@@ -1348,6 +1434,10 @@ pub struct GitGraph {
     /// The branch ref (e.g. `refs/remotes/origin/main`) the repository graph is
     /// limited to; `None` shows all branches.
     branch_filter: Option<SharedString>,
+    /// The people whose commits are shown; empty shows all.
+    author_filter: Vec<Author>,
+    /// Works out the line colours of a log limited to some authors.
+    coloring: Option<Task<()>>,
     /// The newest commit before a reload, to count the commits it brought in.
     previous_newest_sha: Option<Oid>,
     /// Commits a reload added above the previous newest one, shown as a pill.
@@ -1362,6 +1452,8 @@ pub struct GitGraph {
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         self.graph_data.clear();
+        self.graph_data.fixed_colors = None;
+        self.coloring = None;
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
@@ -1373,7 +1465,7 @@ impl GitGraph {
     /// The commits shown: the repository graph limited to `branch_filter`, or
     /// the graph's own source.
     fn data_source(&self) -> LogSource {
-        graph_data_source(&self.log_source, self.branch_filter.as_ref())
+        graph_data_source(&self.log_source, self.branch_filter.as_ref(), &self.author_filter)
     }
 
     /// Reloads the commits after the repository changed. The selection follows
@@ -1402,6 +1494,65 @@ impl GitGraph {
         self.branch_filter = ref_name;
         self.reload(cx);
         self.previous_newest_sha = None;
+    }
+
+    /// Limits the log to the commits of these people, or shows all with none.
+    fn set_author_filter(&mut self, authors: Vec<Author>, cx: &mut Context<Self>) {
+        if self.author_filter == authors {
+            return;
+        }
+        self.author_filter = authors;
+        self.reload(cx);
+        self.previous_newest_sha = None;
+    }
+
+    fn filter_by_user(&mut self, _: &FilterByUser, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some((commit, repository)), workspace) = (self.selected_commit_target(cx), self.workspace.clone()) else {
+            return;
+        };
+        let authors = repository.update(cx, |repository, cx| repository.commit_authors(cx));
+        cx.spawn(async move |this, cx| {
+            let found = authors.await.log_err().and_then(|it| Some(it.author_of(&commit.sha)?.author().clone()));
+            match found {
+                Some(author) => this.update(cx, |this, cx| this.set_author_filter(vec![author], cx)).log_err(),
+                None => workspace
+                    .update(cx, |_, cx| {
+                        show_error_toast(cx.entity(), "filter by user", anyhow!("The author isn't known"), cx);
+                    })
+                    .log_err(),
+            }
+        })
+        .detach();
+    }
+
+    /// The lines of a limited log keep the colours they have in the whole log. That is gone through in
+    /// the background; the graph is drawn when it is done.
+    fn color_limited_log(&mut self, cx: &Context<Self>) {
+        if self.author_filter.is_empty() {
+            self.coloring = None;
+            self.graph_data.fixed_colors = None;
+            return;
+        }
+        if self.graph_data.fixed_colors.is_some() || self.coloring.is_some() {
+            return;
+        }
+        let whole = self.get_repository(cx).and_then(|repository| {
+            repository.read(cx).get_graph_data(self.data_source(), self.log_order)?.of_all_authors.clone()
+        });
+        let Some(whole) = whole else {
+            return;
+        };
+        let refs = self.graph_data.refs.clone();
+        let colors = cx.background_spawn(async move { line_colors(refs, &whole) });
+        self.coloring = Some(cx.spawn(async move |this, cx| {
+            let colors = colors.await;
+            this.update(cx, |this, cx| {
+                this.graph_data.set_fixed_colors(colors);
+                this.coloring = None;
+                cx.notify();
+            })
+            .log_err();
+        }));
     }
 
     /// Rescans the project and then
@@ -1648,6 +1799,8 @@ impl GitGraph {
             pending_select_sha: None,
             nav_history: None,
             branch_filter: None,
+            author_filter: Vec::new(),
+            coloring: None,
             previous_newest_sha: None,
             new_commit_count: 0,
             refreshing: None,
@@ -1731,7 +1884,7 @@ impl GitGraph {
                     self.reload(cx);
                 }
             }
-            RepositoryEvent::StashEntriesChanged if self.data_source() == LogSource::All => {
+            RepositoryEvent::StashEntriesChanged if *self.data_source().of_all_authors() == LogSource::All => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
                     self.reload(cx);
@@ -2545,12 +2698,13 @@ impl GitGraph {
     /// The row of the nearest loaded child of the commit at `index` (children are listed above it).
     fn child_index(&self, index: usize) -> Option<usize> {
         let sha = self.graph_data.commits.get(index)?.data.sha;
-        self.graph_data.commits.get(..index)?.iter().rposition(|commit| commit.data.parents.contains(&sha))
+        let is_child = |commit: &Rc<CommitEntry>| commit.data.links().any(|link| link.parent == sha);
+        self.graph_data.commits.get(..index)?.iter().rposition(is_child)
     }
 
     /// The row of the first parent of the commit at `index`, when it is loaded.
     fn parent_index(&self, index: usize, cx: &App) -> Option<usize> {
-        let parent = *self.graph_data.commits.get(index)?.data.parents.first()?;
+        let parent = self.graph_data.commits.get(index)?.data.links().next()?.parent;
         let repository = self.get_repository(cx)?;
         let index = repository
             .read(cx)
@@ -2671,6 +2825,7 @@ impl GitGraph {
                     .collect(),
                 is_head: target.is_head,
                 has_parent: target.parent_count > 0,
+                has_parent_in_log: commit.data.links().next().is_some(),
                 has_child: self.child_index(index).is_some(),
                 rebase_in_progress: repository.read(cx).merge.rebase_in_progress,
                 branches: {
@@ -2807,13 +2962,16 @@ impl GitGraph {
             .tab_index(1)
             .tab_group()
             .tab_stop(false)
+            .min_w_0()
             .gap_1()
             .child(
                 h_flex()
                     .id("git-graph-search-field")
                     .h_7()
                     .w_64()
-                    .flex_none()
+                    // Gives its room to the filters' names.
+                    .flex_shrink(1.)
+                    .min_w_24()
                     .pl_2()
                     .pr_1()
                     .gap_1()
@@ -2853,6 +3011,7 @@ impl GitGraph {
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .gap_1()
                     // Match navigation only while a search is active.
                     .when(!self.search_state.shown, |this| this.hidden())
@@ -2933,6 +3092,7 @@ impl GitGraph {
             .when(is_repository_graph(&self.log_source), |this| this.child(self.render_update_button(window, cx)))
             .child(self.render_search_bar(cx))
             .when(is_repository_graph(&self.log_source), |this| this.child(self.render_branch_filter(cx)))
+            .child(self.render_author_filter(cx))
             .child(div().flex_1())
             .child(if is_loading {
                 h_flex()
@@ -2987,6 +3147,7 @@ impl GitGraph {
             .map_or_else(|| "Branch".into(), |ref_name| branch_filter_label(ref_name).to_string().into());
 
         h_flex()
+            .flex_none()
             .gap_0p5()
             .child(
                 PopoverMenu::new("git-graph-branch-filter-menu")
@@ -3022,6 +3183,49 @@ impl GitGraph {
                         .shape(ui::IconButtonShape::Square)
                         .tooltip(Tooltip::text("Show All Branches"))
                         .on_click(cx.listener(|this, _, _, cx| this.set_branch_filter(None, cx))),
+                )
+            })
+    }
+
+    /// The people the log is limited to, with a button to show everyone's commits again.
+    fn render_author_filter(&self, cx: &Context<Self>) -> impl IntoElement {
+        let repository = self.get_repository(cx);
+        let graph = cx.weak_entity();
+        let chosen = self.author_filter.clone();
+        let is_active = !chosen.is_empty();
+
+        h_flex()
+            .flex_none()
+            .gap_0p5()
+            .child(
+                PopoverMenu::new("git-graph-author-filter-menu")
+                    .menu({
+                        let chosen = chosen.clone();
+                        move |window, cx| {
+                            let graph = graph.clone();
+                            let on_change = Arc::new(move |authors: Vec<Author>, _: &mut Window, cx: &mut App| {
+                                graph.update(cx, |graph, cx| graph.set_author_filter(authors, cx)).ok();
+                            });
+                            let repository = repository.as_ref()?;
+                            let picker =
+                                cx.new(|cx| AuthorPicker::new(repository, chosen.clone(), on_change, window, cx));
+                            picker.focus_handle(cx).focus(window, cx);
+                            Some(picker)
+                        }
+                    })
+                    .trigger_with_tooltip(
+                        Button::new("git-graph-author-filter", filter_label(&chosen))
+                            .when(is_active, |this| this.color(Color::Accent))
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small).color(Color::Muted)),
+                        Tooltip::text("Filter by User"),
+                    ),
+            )
+            .when(is_active, |this| {
+                this.child(
+                    IconButton::new("git-graph-clear-author-filter", IconName::Close)
+                        .shape(ui::IconButtonShape::Square)
+                        .tooltip(Tooltip::text("Show All Users"))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_author_filter(Vec::new(), cx))),
                 )
             })
     }
@@ -3138,12 +3342,16 @@ impl GitGraph {
         let viewport_range =
             first_visible_row.min(loaded_commit_count.saturating_sub(1))..(last_visible_row).min(loaded_commit_count);
         let rows = self.graph_data.commits[viewport_range.clone()].to_vec();
+        // The colours of a limited log are still being worked out.
+        let is_colored = self.author_filter.is_empty() || self.graph_data.fixed_colors.is_some();
         let commit_lines: Vec<_> = self
             .graph_data
             .lines
             .iter()
             .filter(|line| {
-                line.full_interval.start <= viewport_range.end && line.full_interval.end >= viewport_range.start
+                is_colored
+                    && line.full_interval.start <= viewport_range.end
+                    && line.full_interval.end >= viewport_range.start
             })
             .cloned()
             .collect();
@@ -3214,7 +3422,8 @@ impl GitGraph {
                         let mut current_column = line_x;
 
                         let mut builder = PathBuilder::stroke(LINE_WIDTH);
-                        builder.move_to(point(line_x, from_y));
+                        let is_dashed = !line.is_direct;
+                        builder.move_to(point(line_x, current_row));
 
                         let segments = &line.segments[start_segment_idx..];
                         let desired_curve_height = row_height / 3.0;
@@ -3236,9 +3445,10 @@ impl GitGraph {
                                     }
 
                                     let dest_point = point(current_column, dest_row);
+                                    let start_point = point(current_column, current_row);
 
                                     current_row = dest_point.y;
-                                    builder.line_to(dest_point);
+                                    draw_straight(&mut builder, start_point, dest_point, is_dashed, bounds);
                                     builder.move_to(dest_point);
                                 }
                                 CommitLineSegment::Curve { to_column, on_row, curve_kind } => {
@@ -3275,12 +3485,12 @@ impl GitGraph {
                                             let curve_end = point(current_column + signed_curve_width, to_row);
                                             let curve_control = point(current_column, to_row);
 
-                                            builder.move_to(point(current_column, current_row));
-                                            builder.line_to(curve_start);
+                                            let line_start = point(current_column, current_row);
+                                            draw_straight(&mut builder, line_start, curve_start, is_dashed, bounds);
                                             builder.move_to(curve_start);
                                             builder.curve_to(curve_end, curve_control);
-                                            builder.move_to(curve_end);
-                                            builder.line_to(point(to_column, to_row));
+                                            let line_end = point(to_column, to_row);
+                                            draw_straight(&mut builder, curve_end, line_end, is_dashed, bounds);
                                         }
                                         CurveKind::Merge => {
                                             if is_last {
@@ -3301,12 +3511,11 @@ impl GitGraph {
                                             let curve_end = point(to_column, merge_start.y + curve_height);
                                             let curve_control = point(to_column, merge_start.y);
 
-                                            builder.move_to(merge_start);
-                                            builder.line_to(curve_start);
+                                            draw_straight(&mut builder, merge_start, curve_start, is_dashed, bounds);
                                             builder.move_to(curve_start);
                                             builder.curve_to(curve_end, curve_control);
-                                            builder.move_to(curve_end);
-                                            builder.line_to(point(to_column, to_row));
+                                            let line_end = point(to_column, to_row);
+                                            draw_straight(&mut builder, curve_end, line_end, is_dashed, bounds);
                                         }
                                     }
                                     current_row = to_row;
@@ -3528,8 +3737,14 @@ impl GitGraph {
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(repository) = self.get_repository(cx) {
-            self.graph_data.set_refs(RefContext::new(repository.read(cx), self.branch_filter.as_ref()));
+            let refs = RefContext::new(repository.read(cx), self.branch_filter.as_ref());
+            if self.graph_data.refs != refs {
+                self.graph_data.fixed_colors = None;
+                self.coloring = None;
+            }
+            self.graph_data.set_refs(refs);
         }
+        self.color_limited_log(cx);
 
         // This happens when we changed branches, we should refresh our search as well
         if let QueryState::Pending(query) = &mut self.search_state.state {
@@ -3788,6 +4003,7 @@ impl Render for GitGraph {
             }))
             .on_action(cx.listener(Self::go_to_child_commit))
             .on_action(cx.listener(Self::go_to_parent_commit))
+            .on_action(cx.listener(Self::filter_by_user))
             .on_action(cx.listener(Self::copy_selected_commit_tag))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.show_search(window, cx)))
             .on_action(cx.listener(Self::refresh))
@@ -4047,6 +4263,7 @@ mod tests {
                 Arc::new(InitialGraphCommitData {
                     sha: oid(*id),
                     parents: parents.iter().map(|id| oid(*id)).collect(),
+                    links: None,
                     ref_names: refs.iter().map(|name| SharedString::from(name.to_string())).collect(),
                 })
             })
@@ -4179,10 +4396,47 @@ mod tests {
     fn test_graph_data_source() {
         let main = SharedString::from("refs/remotes/origin/main");
         let path = LogSource::Path(RepoPath::new("README.md").unwrap());
-        assert_eq!(graph_data_source(&LogSource::All, None), LogSource::All);
-        assert_eq!(graph_data_source(&LogSource::All, Some(&main)), LogSource::Branch(main.clone()));
-        assert_eq!(graph_data_source(&path, Some(&main)), path);
-        assert_eq!(graph_data_source(&path, None), path);
+        assert_eq!(graph_data_source(&LogSource::All, None, &[]), LogSource::All);
+        assert_eq!(graph_data_source(&LogSource::All, Some(&main), &[]), LogSource::Branch(main.clone()));
+        assert_eq!(graph_data_source(&path, Some(&main), &[]), path);
+        assert_eq!(graph_data_source(&path, None, &[]), path);
+    }
+
+    #[test]
+    fn test_authors_limit_the_source() {
+        let authors = [git::authors::Author::new("Ann", "a@x")];
+        let limited = graph_data_source(&LogSource::All, Some(&"refs/heads/main".into()), &authors);
+        assert_eq!(limited.of_all_authors(), &LogSource::Branch("refs/heads/main".into()));
+        assert!(matches!(limited, LogSource::ByAuthors { authors: by, .. } if by == authors));
+    }
+
+    #[test]
+    fn test_a_limited_log_keeps_its_colours_and_tells_where_commits_are_left_out() {
+        let commits: [TestCommit; 4] =
+            [(4, &[3], &["HEAD -> main"]), (3, &[2], &[]), (2, &[1], &["old"]), (1, &[], &[])];
+        let commits = test_commits(&commits);
+        let refs = refs(None);
+        let whole = super::line_colors(refs.clone(), &commits);
+        let mut graph = GraphData::new();
+        graph.set_refs(refs);
+        graph.add_commits(&git::authors::limited_log(&commits, |oid| [3, 1].contains(&oid.as_bytes()[0])));
+        // The label of the branch isn't in the list.
+        assert_ne!(graph.commits[0].color, LineColor::Main(MainLine::Lead));
+        graph.set_fixed_colors(whole);
+        assert!(graph.commits.iter().all(|commit| commit.color == LineColor::Main(MainLine::Lead)));
+        assert_eq!(graph.lines.iter().map(|line| line.is_direct).collect::<Vec<_>>(), [false]);
+    }
+
+    #[test]
+    fn test_dashes() {
+        let px = gpui::px;
+        assert_eq!(super::dashes(px(8.), px(-20.)).collect::<Vec<_>>(), [(px(0.), px(3.)), (px(6.), px(8.))]);
+        // Whole dashes and gaps are left out, so they stay where they are while scrolling.
+        assert_eq!(
+            super::dashes(px(1012.), px(1000.)).collect::<Vec<_>>(),
+            [(px(996.), px(999.)), (px(1002.), px(1005.)), (px(1008.), px(1011.))]
+        );
+        assert_eq!(super::dashes(px(-4.), px(0.)).count(), 0);
     }
 
     #[test]

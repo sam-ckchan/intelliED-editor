@@ -9,6 +9,7 @@ use git_ui_core::worktree_service;
 use workspace::Toast;
 use workspace::notifications::NotificationId;
 
+mod author_picker;
 mod blame_ui;
 pub mod clone;
 

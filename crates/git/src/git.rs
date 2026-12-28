@@ -1,6 +1,7 @@
 use std::result;
 
 use serde::de;
+pub mod authors;
 pub mod blame;
 pub mod commit;
 mod remote;

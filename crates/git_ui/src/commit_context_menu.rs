@@ -48,6 +48,8 @@ actions!(
         NewBranch,
         /// Creates a tag at the selected commit.
         NewTag,
+        /// Limits the log to the commits of the selected commit's author.
+        FilterByUser,
         /// Selects a child of the selected commit.
         GoToChildCommit,
         /// Selects the first parent of the selected commit.
@@ -63,6 +65,8 @@ pub(crate) struct CommitContextMenuData {
     pub(crate) tag_names: Vec<SharedString>,
     pub(crate) is_head: bool,
     pub(crate) has_parent: bool,
+    /// The log can show a commit below it: it may leave out the parents.
+    pub(crate) has_parent_in_log: bool,
     pub(crate) has_child: bool,
     /// Commits can't be picked, reset to or rewritten while a rebase is stopped.
     pub(crate) rebase_in_progress: bool,
@@ -131,8 +135,9 @@ pub(crate) fn commit_context_menu(
             .action_disabled_when(busy, "New Branch…", NewBranch.boxed_clone())
             .action("New Tag…", NewTag.boxed_clone())
             .separator()
+            .action("Filter by This User", FilterByUser.boxed_clone())
             .action_disabled_when(!commit.has_child, "Go to Child Commit", GoToChildCommit.boxed_clone())
-            .action_disabled_when(!commit.has_parent, "Go to Parent Commit", GoToParentCommit.boxed_clone())
+            .action_disabled_when(!commit.has_parent_in_log, "Go to Parent Commit", GoToParentCommit.boxed_clone())
     })
 }
 
