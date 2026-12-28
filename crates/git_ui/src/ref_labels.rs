@@ -1,16 +1,21 @@
 //! The branch and tag labels of a commit, coloured by kind as in IntelliJ's log.
 
+use std::cmp::Reverse;
+
+use git::repository::Branch;
 use gpui::App;
 use gpui::Hsla;
 use gpui::SharedString;
+use itertools::Itertools as _;
 use project::git_store::Repository;
 use ui::Chip;
 use ui::prelude::*;
 
 use crate::commit_actions::split_remote;
+use crate::git_graph::branch_filter_label as branch_name;
 
 /// In the order the labels are listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RefKind {
     /// The checked-out branch, or a detached `HEAD`.
     Head,
@@ -20,7 +25,7 @@ pub(crate) enum RefKind {
 }
 
 impl RefKind {
-    fn color(self, cx: &App) -> Hsla {
+    pub(crate) fn color(self, cx: &App) -> Hsla {
         match self {
             RefKind::Head => cx.theme().status().warning,
             RefKind::Local => cx.theme().colors().version_control_added,
@@ -40,12 +45,20 @@ pub(crate) struct RefLabel {
 }
 
 impl RefLabel {
+    pub(crate) fn kind(&self) -> RefKind {
+        self.kinds[0]
+    }
+
     pub(crate) fn name(&self) -> &SharedString {
         &self.names[0]
     }
 
     pub(crate) fn color(&self, cx: &App) -> Hsla {
         self.kinds[0].color(cx)
+    }
+
+    fn is_local(&self) -> bool {
+        self.kinds.contains(&RefKind::Local)
     }
 
     pub(crate) fn tooltip(&self) -> SharedString {
@@ -68,6 +81,17 @@ impl RefLabel {
     }
 }
 
+/// The kind of a branch, or of a detached `HEAD`.
+fn branch_kind(name: &str, head_branch: Option<&str>, remote_names: &[&str]) -> RefKind {
+    if name == "HEAD" || Some(name) == head_branch {
+        RefKind::Head
+    } else if split_remote(name, remote_names).is_some() {
+        RefKind::Remote
+    } else {
+        RefKind::Local
+    }
+}
+
 /// The labels of a commit's `%D` decorations, one per ref: the checked-out branch, then local
 /// branches, remote ones and tags. `origin/HEAD` is left out.
 fn ref_labels(decorations: &[SharedString], head_branch: Option<&str>, remote_names: &[&str]) -> Vec<RefLabel> {
@@ -77,17 +101,13 @@ fn ref_labels(decorations: &[SharedString], head_branch: Option<&str>, remote_na
             let name = decoration.strip_prefix("HEAD -> ").unwrap_or(decoration);
             let (name, kinds) = if let Some(tag) = name.strip_prefix("tag: ") {
                 (tag, vec![RefKind::Tag])
-            } else if name == "HEAD" {
-                (name, vec![RefKind::Head])
-            } else if Some(name) == head_branch {
-                (name, vec![RefKind::Head, RefKind::Local])
-            } else if let Some((_, branch)) = split_remote(name, remote_names) {
-                if branch == "HEAD" {
-                    return None;
-                }
-                (name, vec![RefKind::Remote])
+            } else if split_remote(name, remote_names).is_some_and(|(_, branch)| branch == "HEAD") {
+                return None;
             } else {
-                (name, vec![RefKind::Local])
+                match branch_kind(name, head_branch, remote_names) {
+                    RefKind::Head if name != "HEAD" => (name, vec![RefKind::Head, RefKind::Local]),
+                    kind => (name, vec![kind]),
+                }
             };
             Some(RefLabel { kinds, names: vec![name.to_string().into()] })
         })
@@ -96,22 +116,24 @@ fn ref_labels(decorations: &[SharedString], head_branch: Option<&str>, remote_na
     labels
 }
 
-/// The label a log row shows, with a local branch taking in its remote branches, and the refs left over.
-fn row_label(labels: Vec<RefLabel>, remote_names: &[&str]) -> Option<(RefLabel, Vec<SharedString>)> {
+/// The label a log row shows, with the branches that `are_paired` with it taken in, and the refs left over.
+fn row_label(labels: Vec<RefLabel>, are_paired: impl Fn(&str, &str) -> bool) -> Option<(RefLabel, Vec<SharedString>)> {
     let mut labels = labels.into_iter();
     let mut shown = labels.next()?;
+    let first = shown.clone();
     let mut hidden = Vec::new();
     for label in labels {
-        let is_its_remote = shown.kinds.contains(&RefKind::Local)
-            && label.kinds == [RefKind::Remote]
-            && split_remote(label.name(), remote_names).is_some_and(|(_, branch)| branch == shown.name().as_ref());
-        if !is_its_remote {
+        let is_paired = match (first.is_local(), label.is_local()) {
+            (true, false) if label.kinds == [RefKind::Remote] => are_paired(first.name(), label.name()),
+            (false, true) if first.kinds == [RefKind::Remote] => are_paired(label.name(), first.name()),
+            _ => false,
+        };
+        if !is_paired {
             hidden.extend(label.names);
             continue;
         }
-        if !shown.kinds.contains(&RefKind::Remote) {
-            shown.kinds.push(RefKind::Remote);
-        }
+        shown.kinds.extend(label.kinds);
+        shown.kinds = shown.kinds.into_iter().unique().collect();
         shown.names.extend(label.names);
     }
     Some((shown, hidden))
@@ -127,21 +149,46 @@ fn add_branch_labels(labels: &mut Vec<RefLabel>, branches: Vec<RefLabel>) {
     }
 }
 
-/// What tells the kinds of a repository's refs apart.
+/// Which branch of the line that a log is about a commit starts, going down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MainLine {
+    Upstream,
+    Lead,
+}
+
+/// What tells the kinds of a repository's refs apart, and the branch that a log is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RefContext {
     head_branch: Option<String>,
     remote_names: Vec<String>,
+    /// Local branches with the branch they are configured to track.
+    upstreams: Vec<(String, String)>,
+    /// The branch the log is limited to, else the checked-out one, or a detached `HEAD`.
+    lead: String,
 }
 
 impl RefContext {
-    pub(crate) fn new(repository: &Repository) -> Self {
-        let mut remote_names: Vec<&str> =
-            repository.branch_list.iter().filter_map(|branch| branch.remote_name()).collect();
-        remote_names.sort_unstable();
-        remote_names.dedup();
+    pub(crate) fn new(repository: &Repository, branch_filter: Option<&SharedString>) -> Self {
+        Self::from_branches(&repository.branch_list, repository.branch.as_ref(), branch_filter)
+    }
+
+    pub(crate) fn from_branches(
+        branches: &[Branch],
+        head: Option<&Branch>,
+        branch_filter: Option<&SharedString>,
+    ) -> Self {
+        let remote_names = branches.iter().filter_map(|branch| branch.remote_name());
+        let tracked = head.into_iter().chain(branches).filter_map(|branch| Some((branch, branch.upstream.as_ref()?)));
+        let head_branch = head.map(|branch| branch.name().to_string());
+        let lead = branch_filter.map(|ref_name| branch_name(ref_name).to_string());
         Self {
-            head_branch: repository.branch.as_ref().map(|branch| branch.name().to_string()),
-            remote_names: remote_names.into_iter().map(String::from).collect(),
+            remote_names: remote_names.sorted_unstable().dedup().map(String::from).collect(),
+            upstreams: tracked
+                .map(|(branch, upstream)| (branch.name().to_string(), branch_name(&upstream.ref_name).to_string()))
+                .unique_by(|(branch, _)| branch.clone())
+                .collect(),
+            lead: lead.or_else(|| head_branch.clone()).unwrap_or_else(|| "HEAD".to_string()),
+            head_branch,
         }
     }
 
@@ -149,7 +196,14 @@ impl RefContext {
         self.remote_names.iter().map(String::as_str).collect()
     }
 
+    pub(crate) fn branch_kind(&self, name: &str) -> RefKind {
+        branch_kind(name, self.head_branch.as_deref(), &self.remote_names())
+    }
+
     pub(crate) fn labels(&self, decorations: &[SharedString]) -> Vec<RefLabel> {
+        if decorations.is_empty() {
+            return Vec::new();
+        }
         ref_labels(decorations, self.head_branch.as_deref(), &self.remote_names())
     }
 
@@ -160,8 +214,45 @@ impl RefContext {
         labels
     }
 
+    /// The label of a log row: of the branch that the line below has its colour from, if that is here.
     pub(crate) fn row_label(&self, decorations: &[SharedString]) -> Option<(RefLabel, Vec<SharedString>)> {
-        row_label(self.labels(decorations), &self.remote_names())
+        let mut labels = self.labels(decorations);
+        labels.sort_by_key(|label| Reverse(self.main_line_of(label)));
+        row_label(labels, |local, remote| self.tracks(local, remote) || self.is_namesake(local, remote))
+    }
+
+    fn tracks(&self, local: &str, upstream: &str) -> bool {
+        self.upstreams.iter().any(|(branch, tracked)| branch == local && tracked == upstream)
+    }
+
+    fn is_namesake(&self, local: &str, remote: &str) -> bool {
+        split_remote(remote, &self.remote_names()).is_some_and(|(_, branch)| branch == local)
+    }
+
+    fn main_line_of(&self, label: &RefLabel) -> Option<MainLine> {
+        if label.kinds[0] == RefKind::Tag {
+            None
+        } else if *label.name() == self.lead {
+            Some(MainLine::Lead)
+        } else {
+            self.tracks(&self.lead, label.name()).then_some(MainLine::Upstream)
+        }
+    }
+
+    /// Which branch of the log's main line is among a commit's labels, the lead before its upstream.
+    pub(crate) fn main_line(&self, labels: &[RefLabel]) -> Option<MainLine> {
+        labels.iter().filter_map(|label| self.main_line_of(label)).max()
+    }
+
+    pub(crate) fn main_line_kind(&self, line: MainLine) -> RefKind {
+        let name = match line {
+            MainLine::Lead => &self.lead,
+            MainLine::Upstream => {
+                let tracked = self.upstreams.iter().find(|(branch, _)| *branch == self.lead);
+                tracked.map_or(&self.lead, |(_, upstream)| upstream)
+            }
+        };
+        self.branch_kind(name)
     }
 }
 
@@ -197,26 +288,95 @@ mod tests {
         assert_eq!(labels(&[], Some("main")), []);
     }
 
+    fn branch(ref_name: &str, upstream: Option<&str>) -> Branch {
+        Branch {
+            is_head: false,
+            ref_name: ref_name.to_string().into(),
+            upstream: upstream.map(|name| git::repository::Upstream {
+                ref_name: name.to_string().into(),
+                tracking: git::repository::UpstreamTracking::Gone,
+            }),
+            most_recent_commit: None,
+        }
+    }
+
+    /// `main` is checked out and tracks `origin/trunk`, not the branch of its name.
+    fn context(branch_filter: Option<&str>) -> RefContext {
+        let branches = [
+            branch("refs/heads/main", Some("refs/remotes/origin/trunk")),
+            branch("refs/heads/a", Some("refs/remotes/origin/a")),
+            branch("refs/remotes/origin/trunk", None),
+            branch("refs/remotes/fork/main", None),
+        ];
+        let filter = branch_filter.map(|name| SharedString::from(name.to_string()));
+        RefContext::from_branches(&branches, branches.first(), filter.as_ref())
+    }
+
+    #[test]
+    fn test_branch_kind() {
+        let kinds = |context: RefContext| ["main", "a", "origin/a", "HEAD"].map(|name| context.branch_kind(name));
+        assert_eq!(kinds(context(None)), [Head, Local, Remote, Head]);
+        // The filter changes which branch leads, not the colours of the branches.
+        assert_eq!(kinds(context(Some("refs/remotes/origin/a"))), [Head, Local, Remote, Head]);
+    }
+
+    #[test]
+    fn test_main_line_kind() {
+        let kinds = |filter| [MainLine::Lead, MainLine::Upstream].map(|line| context(filter).main_line_kind(line));
+        assert_eq!(kinds(None), [Head, Remote]);
+        assert_eq!(kinds(Some("refs/heads/a")), [Local, Remote]);
+        assert_eq!(kinds(Some("refs/remotes/origin/trunk"))[0], Remote);
+        assert_eq!(RefContext::from_branches(&[], None, None).main_line_kind(MainLine::Lead), Head);
+    }
+
+    #[test]
+    fn test_main_line_is_the_configured_upstream() {
+        let line = |names: &[&str]| {
+            let names: Vec<SharedString> = names.iter().map(|name| name.to_string().into()).collect();
+            let context = context(None);
+            context.main_line(&context.labels(&names))
+        };
+        assert_eq!(line(&["origin/trunk", "HEAD -> main"]), Some(MainLine::Lead));
+        assert_eq!(line(&["a", "origin/trunk"]), Some(MainLine::Upstream));
+        assert_eq!(line(&["fork/main", "a", "tag: main", "origin/HEAD"]), None);
+    }
+
     #[test]
     fn test_row_label() {
-        let row = |decorations: &[&str], head| row_label(labels(decorations, head), &["origin", "fork"]);
+        let row = |filter, decorations: &[&str]| {
+            let names: Vec<SharedString> = decorations.iter().map(|name| name.to_string().into()).collect();
+            context(filter).row_label(&names)
+        };
+        // The upstream and the branches of its name go with a local branch.
         assert_eq!(
-            row(&["HEAD -> main", "origin/main", "fork/main", "origin/next", "tag: v1"], Some("main")),
+            row(None, &["HEAD -> main", "origin/trunk", "fork/main", "origin/next", "tag: v1"]),
             Some((
-                label(&[Head, Local, Remote], &["main", "origin/main", "fork/main"]),
+                label(&[Head, Local, Remote], &["main", "origin/trunk", "fork/main"]),
                 vec!["origin/next".into(), "v1".into()]
             ))
         );
-        assert_eq!(row(&["origin/a", "a"], Some("main")), Some((label(&[Local, Remote], &["a", "origin/a"]), vec![])));
+        assert_eq!(row(None, &["origin/a", "a"]), Some((label(&[Local, Remote], &["a", "origin/a"]), vec![])));
         // Remote branches alone don't take each other in.
-        assert_eq!(row(&["origin/a", "fork/a"], None), Some((label(&[Remote], &["origin/a"]), vec!["fork/a".into()])));
-        assert_eq!(row(&["origin/HEAD"], None), None);
+        assert_eq!(row(None, &["origin/b", "fork/b"]), Some((label(&[Remote], &["origin/b"]), vec!["fork/b".into()])));
+        assert_eq!(row(None, &["origin/HEAD"]), None);
+
+        // The label has the colour of the line below it.
+        assert_eq!(row(None, &["a", "origin/trunk"]), Some((label(&[Remote], &["origin/trunk"]), vec!["a".into()])));
+        let names = ["HEAD -> main", "a", "origin/trunk"];
+        assert_eq!(
+            row(Some("refs/remotes/origin/trunk"), &names),
+            Some((label(&[Remote, Head, Local], &["origin/trunk", "main"]), vec!["a".into()]))
+        );
+        assert_eq!(
+            row(Some("refs/heads/a"), &names),
+            Some((label(&[Local], &["a"]), vec!["main".into(), "origin/trunk".into()]))
+        );
     }
 
     #[test]
     fn test_commit_labels() {
-        let context =
-            RefContext { head_branch: Some("main".into()), remote_names: vec!["origin".into(), "fork".into()] };
+        let head = branch("refs/heads/main", None);
+        let context = RefContext::from_branches(&[branch("refs/remotes/origin/main", None)], Some(&head), None);
         let names =
             |names: &[&str]| -> Vec<SharedString> { names.iter().map(|name| name.to_string().into()).collect() };
         let branches = names(&["hotfix", "main", "origin/hotfix", "origin/main"]);

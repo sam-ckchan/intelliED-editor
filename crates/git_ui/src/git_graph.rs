@@ -183,7 +183,9 @@ use crate::commit_view::open_file_in_project;
 use crate::create_tag_at_commit;
 use crate::file_grouping::FileGrouping;
 use crate::git_panel::GitPanel;
+use crate::ref_labels::MainLine;
 use crate::ref_labels::RefContext;
+use crate::ref_labels::RefKind;
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
@@ -416,39 +418,25 @@ pub(crate) fn format_timestamp(timestamp: i64) -> String {
 /// The theme's accents a line without a branch label takes turns in; the rest are label colours.
 const UNLABELED_LINE_COLORS: u32 = 4;
 
-/// Colours are resolved when painting, so a line always matches its label.
+/// Painted in this order. The colour of a branch comes from `RefKind`, as that of its label does.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum LineColor {
-    /// The colour of the branch label on the commit in this row.
-    Label { row: usize },
     /// A line no branch points at, such as a merged branch that was deleted.
     Accent(u32),
+    /// A line of other branches.
+    Branch(RefKind),
+    /// The line of the branch that the log is about: only it and its upstream colour it.
+    Main(MainLine),
 }
 
 impl LineColor {
-    fn resolve(self, commits: &[Rc<CommitEntry>], ref_context: Option<&RefContext>, cx: &App) -> Hsla {
-        let label = match self {
-            LineColor::Label { row } => commits
-                .get(row)
-                .zip(ref_context)
-                .and_then(|(commit, refs)| refs.labels(&commit.data.ref_names).into_iter().next()),
-            LineColor::Accent(_) => None,
-        };
-        match (label, self) {
-            (Some(label), _) => label.color(cx),
-            (None, LineColor::Accent(index)) => cx.theme().accents().color_for_index(index),
-            (None, LineColor::Label { .. }) => cx.theme().accents().color_for_index(0),
+    fn resolve(self, refs: &RefContext, cx: &App) -> Hsla {
+        match self {
+            LineColor::Accent(index) => cx.theme().accents().color_for_index(index),
+            LineColor::Branch(kind) => kind.color(cx),
+            LineColor::Main(line) => refs.main_line_kind(line).color(cx),
         }
     }
-}
-
-fn is_head_decoration(name: &SharedString) -> bool {
-    name.as_ref() == "HEAD" || name.starts_with("HEAD -> ")
-}
-
-/// Whether a `%D` decoration has a branch label; tags and `origin/HEAD` don't.
-fn is_branch_decoration(name: &SharedString) -> bool {
-    !name.starts_with("tag: ") && !name.ends_with("/HEAD")
 }
 
 #[derive(Debug)]
@@ -664,6 +652,7 @@ struct CommitLineKey {
 }
 
 struct GraphData {
+    refs: RefContext,
     lane_states: SmallVec<[LaneState; 8]>,
     parent_to_lanes: FxHashMap<Oid, SmallVec<[usize; 1]>>,
     next_accent: u32,
@@ -678,6 +667,7 @@ struct GraphData {
 impl GraphData {
     fn new() -> Self {
         GraphData {
+            refs: RefContext::default(),
             lane_states: SmallVec::default(),
             parent_to_lanes: FxHashMap::default(),
             next_accent: 0,
@@ -709,28 +699,44 @@ impl GraphData {
         })
     }
 
-    /// A line takes the colour of the last branch label above it. Where lines meet, the
-    /// checked-out branch keeps its colour, otherwise the commit's own lane does.
-    fn commit_color(&mut self, commit: &InitialGraphCommitData, row: usize, lane: ActiveLaneIdx) -> LineColor {
-        if commit.ref_names.iter().any(is_branch_decoration) {
-            return LineColor::Label { row };
+    /// A line takes the colour of the last branch label above it. On the main line that is only its
+    /// lead or the lead's upstream, and where lines meet it goes on in its colour, the lead's first.
+    fn commit_color(&mut self, commit: &InitialGraphCommitData, lane: ActiveLaneIdx) -> LineColor {
+        let labels = self.refs.labels(&commit.ref_names);
+        if let Some(line) = self.refs.main_line(&labels) {
+            return LineColor::Main(line);
         }
         let lane_color = |lane: usize| match self.lane_states.get(lane) {
             Some(LaneState::Active { color, .. }) => *color,
             _ => None,
         };
         let meeting = self.parent_to_lanes.get(&commit.sha).into_iter().flatten();
-        meeting
-            .filter_map(|lane| lane_color(*lane))
-            .find(|color| {
-                matches!(color, LineColor::Label { row } if self.commits[*row].data.ref_names.iter().any(is_head_decoration))
-            })
-            .or_else(|| lane_color(lane))
-            .unwrap_or_else(|| {
-                let accent = self.next_accent;
-                self.next_accent = (accent + 1) % UNLABELED_LINE_COLORS;
-                LineColor::Accent(accent)
-            })
+        let main = meeting.filter_map(|lane| lane_color(*lane)).filter(|color| matches!(color, LineColor::Main(_)));
+        if let Some(main) = main.max() {
+            return main;
+        }
+        let label = labels.into_iter().find(|label| label.kind() != RefKind::Tag);
+        label.map(|label| LineColor::Branch(label.kind())).or_else(|| lane_color(lane)).unwrap_or_else(|| {
+            let accent = self.next_accent;
+            self.next_accent = (accent + 1) % UNLABELED_LINE_COLORS;
+            LineColor::Accent(accent)
+        })
+    }
+
+    /// Colours the commits anew if they are about another branch, or a branch changed.
+    fn set_refs(&mut self, refs: RefContext) {
+        if self.refs == refs {
+            return;
+        }
+        self.refs = refs;
+        if self.commits.is_empty() {
+            return;
+        }
+        let commits: Vec<_> = self.commits.iter().map(|commit| commit.data.clone()).collect();
+        let count = mem::replace(&mut self.max_commit_count, AllCommitCount::NotLoaded);
+        self.clear();
+        self.add_commits(&commits);
+        self.max_commit_count = count;
     }
 
     fn add_commits(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
@@ -744,7 +750,7 @@ impl GraphData {
 
             let commit_lane = commit_lane.unwrap_or_else(|| self.first_empty_lane_idx());
 
-            let commit_color = self.commit_color(commit, commit_row, commit_lane);
+            let commit_color = self.commit_color(commit, commit_lane);
 
             if let Some(lanes) = self.parent_to_lanes.remove(&commit.sha) {
                 for lane_column in lanes {
@@ -1129,10 +1135,21 @@ fn render_branch_tree_row(
     ix: usize,
     row: &BranchTreeRow,
     selected: Option<&SharedString>,
+    refs: &RefContext,
     graph: WeakEntity<GitGraph>,
     cx: &App,
 ) -> AnyElement {
     let icon = |name: IconName, color: Color| Icon::new(name).size(IconSize::Small).color(color).into_any_element();
+    // On its own background in a selected row, which would swallow some of the colours.
+    let branch_icon = |ref_name: &SharedString, selected: bool| {
+        let color = refs.branch_kind(branch_filter_label(ref_name)).color(cx);
+        div()
+            .flex_none()
+            .rounded_xs()
+            .when(selected, |this| this.bg(cx.theme().colors().panel_background))
+            .child(icon(IconName::GitBranch, Color::Custom(color)))
+            .into_any_element()
+    };
     let filter_on_click = |ref_name: &SharedString| {
         let ref_name = ref_name.clone();
         let graph = graph.clone();
@@ -1161,10 +1178,7 @@ fn render_branch_tree_row(
             id,
             0,
             false,
-            [
-                icon(IconName::GitBranch, Color::Muted),
-                Label::new("HEAD (Current Branch)").truncate().into_any_element(),
-            ],
+            [branch_icon(ref_name, false), Label::new("HEAD (Current Branch)").truncate().into_any_element()],
             cx,
         )
         .on_click(filter_on_click(ref_name))
@@ -1196,11 +1210,14 @@ fn render_branch_tree_row(
             [
                 // Lines the branch up under its folder's name, past the chevron.
                 div().w(IconSize::Small.rems()).flex_none().into_any_element(),
-                icon(IconName::GitBranch, if *is_head { Color::Accent } else { Color::Muted }),
+                branch_icon(ref_name, selected == Some(ref_name)),
                 Label::new(label.clone()).truncate().into_any_element(),
             ]
             .into_iter()
-            .chain(is_head.then(|| Label::new("current").color(Color::Muted).into_any_element())),
+            .chain(is_head.then(|| {
+                let color = if selected == Some(ref_name) { Color::Default } else { Color::Muted };
+                Label::new("current").color(color).into_any_element()
+            })),
             cx,
         )
         .on_click(filter_on_click(ref_name))
@@ -1219,7 +1236,7 @@ fn new_commits_label(count: usize) -> String {
 }
 
 /// The branch name shown for a filter ref, without `refs/heads/` or `refs/remotes/`.
-fn branch_filter_label(ref_name: &str) -> &str {
+pub(crate) fn branch_filter_label(ref_name: &str) -> &str {
     ref_name.strip_prefix("refs/heads/").or_else(|| ref_name.strip_prefix("refs/remotes/")).unwrap_or(ref_name)
 }
 
@@ -1784,9 +1801,10 @@ impl GitGraph {
     /// The commit's ref labels, at the end of its subject as in IntelliJ's log:
     /// one label (the checked-out branch if it is among them) plus a "+N"
     /// counter for the refs it doesn't stand for, so the subject keeps its room.
-    fn render_ref_labels(&self, commit_idx: usize, ref_context: &RefContext, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_ref_labels(&self, commit_idx: usize, cx: &Context<Self>) -> Vec<AnyElement> {
+        let commit = self.graph_data.commits.get(commit_idx);
         let Some((label, hidden_refs)) =
-            self.graph_data.commits.get(commit_idx).and_then(|commit| ref_context.row_label(&commit.data.ref_names))
+            commit.and_then(|commit| self.graph_data.refs.row_label(&commit.data.ref_names))
         else {
             return Vec::new();
         };
@@ -1813,8 +1831,6 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> Vec<Vec<AnyElement>> {
         let repository = self.get_repository(cx);
-        let ref_context = repository.as_ref().map(|repository| RefContext::new(repository.read(cx)));
-
         let row_height = Self::row_height(window, cx);
 
         // We fetch data outside the visible viewport to avoid loading entries when
@@ -1891,9 +1907,7 @@ impl GitGraph {
                                 .gap_2()
                                 .overflow_hidden()
                                 .child(div().flex_1().min_w_0().overflow_hidden().child(subject_label))
-                                .children(
-                                    ref_context.iter().flat_map(|context| self.render_ref_labels(idx, context, cx)),
-                                ),
+                                .children(self.render_ref_labels(idx, cx)),
                         )
                         .into_any_element(),
                     h_flex()
@@ -3021,6 +3035,7 @@ impl GitGraph {
         let query = self.branch_search_editor.read(cx).text(cx);
         let rows = Rc::new(branch_tree_rows(&branches, &query, &self.branch_tree_collapsed));
         let selected = self.branch_filter.clone();
+        let refs = self.graph_data.refs.clone();
         let graph = cx.weak_entity();
         let colors = cx.theme().colors();
 
@@ -3057,7 +3072,7 @@ impl GitGraph {
             .child(
                 uniform_list("git-graph-branch-rows", rows.len(), move |range, _window, cx| {
                     range
-                        .map(|ix| render_branch_tree_row(ix, &rows[ix], selected.as_ref(), graph.clone(), cx))
+                        .map(|ix| render_branch_tree_row(ix, &rows[ix], selected.as_ref(), &refs, graph.clone(), cx))
                         .collect()
                 })
                 .flex_1()
@@ -3133,10 +3148,9 @@ impl GitGraph {
             .cloned()
             .collect();
 
-        let ref_context = self.get_repository(cx).map(|repository| RefContext::new(repository.read(cx)));
         let mut colors: FxHashMap<LineColor, Hsla> = FxHashMap::default();
         for color in rows.iter().map(|row| row.color).chain(commit_lines.iter().map(|line| line.color)) {
-            colors.entry(color).or_insert_with(|| color.resolve(&self.graph_data.commits, ref_context.as_ref(), cx));
+            colors.entry(color).or_insert_with(|| color.resolve(&self.graph_data.refs, cx));
         }
 
         let mut lines: BTreeMap<LineColor, Vec<_>> = BTreeMap::new();
@@ -3513,6 +3527,10 @@ impl GitGraph {
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(repository) = self.get_repository(cx) {
+            self.graph_data.set_refs(RefContext::new(repository.read(cx), self.branch_filter.as_ref()));
+        }
+
         // This happens when we changed branches, we should refresh our search as well
         if let QueryState::Pending(query) = &mut self.search_state.state {
             let query = mem::take(query);
@@ -3955,13 +3973,17 @@ mod tests {
 
     use git::repository::Branch;
 
+    use super::AllCommitCount;
     use super::Arc;
     use super::GraphData;
     use super::InitialGraphCommitData;
     use super::LineColor;
     use super::LogSource;
+    use super::MainLine;
     use super::Oid;
     use super::Range;
+    use super::RefContext;
+    use super::RefKind;
     use super::RepoPath;
     use super::RepositoryId;
     use super::SharedString;
@@ -3972,8 +3994,6 @@ mod tests {
     use super::graph_data_source;
     use super::graph_repo_to_show;
     use super::history_reveal_path;
-    use super::is_branch_decoration;
-    use super::is_head_decoration;
     use super::is_repository_graph;
     use super::kept_branch_filter;
     use super::loaded_index;
@@ -3983,10 +4003,45 @@ mod tests {
     use super::range_row_set;
     use super::search_match_ranges;
 
+    type TestCommit<'a> = (u8, &'a [u8], &'a [&'a str]);
+
+    const LOCAL: LineColor = LineColor::Branch(RefKind::Local);
+    const REMOTE: LineColor = LineColor::Branch(RefKind::Remote);
+
+    /// `main` is checked out; `main` and `topic` track the branch of their name at `origin`.
+    fn refs(branch_filter: Option<&str>) -> RefContext {
+        let branch = |name: &str| Branch {
+            is_head: name == "main",
+            ref_name: format!("refs/heads/{name}").into(),
+            upstream: Some(git::repository::Upstream {
+                ref_name: format!("refs/remotes/origin/{name}").into(),
+                tracking: git::repository::UpstreamTracking::Gone,
+            }),
+            most_recent_commit: None,
+        };
+        let remote = |name: &str| Branch {
+            is_head: false,
+            ref_name: format!("refs/remotes/{name}").into(),
+            upstream: None,
+            most_recent_commit: None,
+        };
+        let old = Branch { upstream: None, ..branch("old") };
+        let branches = [branch("main"), branch("topic"), old, remote("origin/main"), remote("origin/topic")];
+        let filter = branch_filter.map(|name| SharedString::from(name.to_string()));
+        RefContext::from_branches(&branches, branches.first(), filter.as_ref())
+    }
+
     /// The colour of each commit, newest first, given as (name, parents, decorations).
-    fn commit_colors(commits: &[(u8, &[u8], &[&str])]) -> Vec<LineColor> {
+    fn commit_colors(refs: RefContext, commits: &[TestCommit]) -> Vec<LineColor> {
+        let mut graph = GraphData::new();
+        graph.set_refs(refs);
+        graph.add_commits(&test_commits(commits));
+        graph.commits.iter().map(|commit| commit.color).collect()
+    }
+
+    fn test_commits(commits: &[TestCommit]) -> Vec<Arc<InitialGraphCommitData>> {
         let oid = |id: u8| Oid::from_bytes(&[id; 20]).unwrap();
-        let commits: Vec<_> = commits
+        commits
             .iter()
             .map(|(id, parents, refs)| {
                 Arc::new(InitialGraphCommitData {
@@ -3995,72 +4050,121 @@ mod tests {
                     ref_names: refs.iter().map(|name| SharedString::from(name.to_string())).collect(),
                 })
             })
-            .collect();
-        let mut graph = GraphData::new();
-        graph.add_commits(&commits);
-        graph.commits.iter().map(|commit| commit.color).collect()
+            .collect()
+    }
+
+    /// Four commits in a row with these labels, as the lead (`L`), its upstream (`U`) or otherwise (`-`).
+    fn row(branch_filter: Option<&str>, labels: [&[&str]; 4]) -> String {
+        let [a, b, c, d] = labels;
+        let commits: [TestCommit; 4] = [(4, &[3], a), (3, &[2], b), (2, &[1], c), (1, &[], d)];
+        let colors = commit_colors(refs(branch_filter), &commits);
+        let letter = |color: LineColor| match color {
+            LineColor::Main(MainLine::Lead) => 'L',
+            LineColor::Main(MainLine::Upstream) => 'U',
+            _ => '-',
+        };
+        colors.into_iter().map(letter).collect()
+    }
+
+    const IN_SYNC: [&[&str]; 4] = [&["HEAD -> main", "origin/main", "origin/HEAD"], &["old"], &["tag: v1"], &[]];
+    const AHEAD: [&[&str]; 4] = [&["HEAD -> main"], &["old"], &["origin/main", "tag: v1"], &[]];
+    const BEHIND: [&[&str]; 4] = [&["origin/main"], &["old"], &["HEAD -> main"], &["topic"]];
+
+    #[test]
+    fn test_only_the_current_branch_and_its_upstream_colour_its_line() {
+        assert_eq!(row(None, IN_SYNC), "LLLL");
+        assert_eq!(row(None, AHEAD), "LLUU");
+        assert_eq!(row(None, BEHIND), "UULL");
     }
 
     #[test]
-    fn test_line_takes_the_colour_of_the_label_above() {
-        let label = |row| LineColor::Label { row };
-        // Ahead of origin by one, with a tag that changes nothing.
+    fn test_the_filtered_branch_colours_its_line() {
+        let main = Some("refs/heads/main");
+        assert_eq!([row(main, IN_SYNC), row(main, AHEAD), row(main, BEHIND)], ["LLLL", "LLUU", "UULL"]);
+        // A remote branch has no upstream: its line keeps its colour, past the local branch too.
+        let remote = Some("refs/remotes/origin/main");
+        assert_eq!([row(remote, IN_SYNC), row(remote, BEHIND)], ["LLLL", "LLLL"]);
+        let topic: [&[&str]; 4] = [&["topic"], &["origin/topic"], &["HEAD -> main", "origin/main"], &[]];
+        assert_eq!(row(Some("refs/heads/topic"), topic), "LUUU");
+        // Without an upstream.
+        assert_eq!(row(Some("refs/heads/old"), [&["old"], &["origin/main"], &["HEAD -> main"], &[]]), "LLLL");
+    }
+
+    #[test]
+    fn test_detached_head_colours_its_line() {
+        let labels = |head| {
+            let commits: [TestCommit; 3] = [(3, &[2], &["origin/main", "main"]), (2, &[1], head), (1, &[], &["old"])];
+            commit_colors(RefContext::from_branches(&[], None, None), &commits)
+        };
+        let lead = LineColor::Main(MainLine::Lead);
+        assert_eq!(labels(&["HEAD"]), [LOCAL, lead, lead]);
+        assert_eq!(labels(&[]), [LOCAL, LOCAL, LOCAL]);
+    }
+
+    #[test]
+    fn test_diverged_lines_go_on_in_the_colour_of_the_current_branch() {
+        let (lead, upstream) = (LineColor::Main(MainLine::Lead), LineColor::Main(MainLine::Upstream));
+        // Whichever of them is newer, and so has the first lane.
         assert_eq!(
-            commit_colors(&[
-                (5, &[4], &["HEAD -> main"]),
-                (4, &[3], &["origin/main", "origin/HEAD"]),
-                (3, &[2], &["tag: v1"]),
-                (2, &[], &[]),
-            ]),
-            [label(0), label(1), label(1), label(1)]
+            commit_colors(refs(None), &[(3, &[1], &["origin/main"]), (2, &[1], &["HEAD -> main"]), (1, &[], &["old"])]),
+            [upstream, lead, lead]
+        );
+        assert_eq!(
+            commit_colors(refs(None), &[(3, &[1], &["HEAD -> main"]), (2, &[1], &["origin/main"]), (1, &[], &[])]),
+            [lead, upstream, lead]
         );
     }
 
     #[test]
-    fn test_checked_out_branch_keeps_its_colour_where_lines_meet() {
-        let label = |row| LineColor::Label { row };
+    fn test_lines_of_other_branches_keep_their_colour() {
+        let lead = LineColor::Main(MainLine::Lead);
         // `topic` is newer, so it has the first lane; both fork from 1.
         assert_eq!(
-            commit_colors(&[(3, &[1], &["topic"]), (2, &[1], &["HEAD -> main"]), (1, &[], &[])]),
-            [label(0), label(1), label(1)]
+            commit_colors(
+                refs(None),
+                &[
+                    (5, &[4], &["topic"]),
+                    (4, &[1], &["origin/topic"]),
+                    (3, &[1], &["HEAD -> main"]),
+                    (2, &[1], &["old"]),
+                    (1, &[], &[]),
+                ]
+            ),
+            [LOCAL, REMOTE, lead, LOCAL, lead]
         );
         assert_eq!(
-            commit_colors(&[(3, &[1], &["topic"]), (2, &[1], &["other"]), (1, &[], &[])]),
-            [label(0), label(1), label(0)]
+            commit_colors(refs(None), &[(3, &[1], &["topic"]), (2, &[1], &["origin/topic"]), (1, &[], &[])]),
+            [LOCAL, REMOTE, LOCAL]
         );
     }
 
     #[test]
     fn test_merged_lines_without_a_branch_take_turns_in_the_accents() {
+        let lead = LineColor::Main(MainLine::Lead);
         assert_eq!(
-            commit_colors(&[
-                (6, &[4, 5], &["HEAD -> main"]),
-                (5, &[4], &[]),
-                (4, &[1, 3], &[]),
-                (3, &[1], &[]),
-                (1, &[], &[]),
-            ]),
-            [
-                LineColor::Label { row: 0 },
-                LineColor::Accent(0),
-                LineColor::Label { row: 0 },
-                LineColor::Accent(1),
-                LineColor::Label { row: 0 },
-            ]
+            commit_colors(
+                refs(None),
+                &[(6, &[4, 5], &["HEAD -> main"]), (5, &[4], &[]), (4, &[1, 3], &[]), (3, &[1], &[]), (1, &[], &[]),]
+            ),
+            [lead, LineColor::Accent(0), lead, LineColor::Accent(1), lead]
         );
     }
 
     #[test]
-    fn test_decorations() {
-        let is = |name: &str| {
-            let name = SharedString::from(name.to_string());
-            (is_branch_decoration(&name), is_head_decoration(&name))
-        };
-        assert_eq!(is("HEAD -> main"), (true, true));
-        assert_eq!(is("HEAD"), (true, true));
-        assert_eq!(is("origin/main"), (true, false));
-        assert_eq!(is("origin/HEAD"), (false, false));
-        assert_eq!(is("tag: v1"), (false, false));
+    fn test_set_refs_colours_the_commits_anew() {
+        let [a, b, c, d] = AHEAD;
+        let mut graph = GraphData::new();
+        graph.set_refs(refs(None));
+        graph.add_commits(&test_commits(&[(4, &[3], a), (3, &[2], b), (2, &[1], c), (1, &[], d)]));
+        graph.max_commit_count = AllCommitCount::FullyLoaded(4);
+        let colors = |graph: &GraphData| graph.commits.iter().map(|commit| commit.color).collect::<Vec<_>>();
+        let before = colors(&graph);
+        graph.set_refs(refs(Some("refs/remotes/origin/main")));
+        assert_ne!(colors(&graph), before);
+        assert_eq!((graph.commits.len(), graph.lines.len()), (4, 3));
+        assert!(matches!(graph.max_commit_count, AllCommitCount::FullyLoaded(4)));
+        graph.set_refs(refs(None));
+        assert_eq!(colors(&graph), before);
     }
 
     #[test]

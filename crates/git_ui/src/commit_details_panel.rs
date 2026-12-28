@@ -805,7 +805,7 @@ impl CommitDetailsPanel {
     fn render_refs(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let repository = self.repository.upgrade()?;
         let branches = self.branches.as_deref().unwrap_or_default();
-        let labels = RefContext::new(repository.read(cx)).commit_labels(&self.ref_names, branches);
+        let labels = RefContext::new(repository.read(cx), None).commit_labels(&self.ref_names, branches);
         if labels.is_empty() {
             // Only once loaded: until then it isn't known.
             return self
@@ -845,7 +845,7 @@ impl CommitDetailsPanel {
 
     /// The number of commits, then both ends with their branches and tags, newer first as in the log.
     fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &App) -> impl IntoElement {
-        let ref_context = self.repository.upgrade().map(|repository| RefContext::new(repository.read(cx)));
+        let ref_context = self.repository.upgrade().map(|repository| RefContext::new(repository.read(cx), None));
         let end = |title: &'static str, sha: Oid, refs: &RangeEndRefs| {
             h_flex()
                 .w_full()

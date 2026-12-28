@@ -607,15 +607,24 @@ them.
   Right-clicking the toolbar opens the column menu; columns still resize by
   their dividers. A commit's ref label sits at the end of its subject: one
   label plus a "+N" counter for the refs it doesn't stand for. Subjects are full contrast; author and date are muted.
-- Ref labels (`ref_labels`) are coloured by kind, as in IntelliJ: the checked-out branch (or a detached `HEAD`) yellow, local branches
-  green, remote ones purple, tags grey, in that order. In the log a local
-  branch takes in the remote branches of its name, with an icon per kind; the
-  details list every ref on its own. `origin/HEAD` is left out.
-- A graph line takes the colour of the last branch label above it, so commits
-  not pushed yet show in the checked-out branch's colour down to `origin/…`.
-  Tags don't change it. Where lines meet, the checked-out branch keeps its
-  colour. Lines without a branch (merged and deleted) take turns in the accents
-  no label uses.
+- Branch colours come from one place (`ref_labels::RefKind`), as in IntelliJ: the checked-out branch (or a detached
+  `HEAD`) yellow, local branches green, remote ones purple, tags grey. The labels, the lines and the branches tree
+  all use them. In the tree the branch icon has the colour, on its own background in the selected row; folders stay
+  neutral. The branch picker has no colours.
+- In the log a branch's label takes in the branches that go with it at the same commit, with an icon per kind: a local
+  branch its upstream and the remote branches of its name. The details list every ref on its own, in the order
+  above. `origin/HEAD` is left out.
+- The log is about one branch, its lead: the one chosen in the filter or the tree, else the checked-out one or a
+  detached `HEAD`. Only the lead and its configured upstream colour the lead's line; other branches and tags on it
+  keep their own label.
+  - In sync, the whole line has the lead's colour. Ahead, it changes to the upstream's from the upstream down; behind,
+    the commits above the lead have the upstream's.
+  - Diverged, each side has its own colour, and below the point where they meet the line goes on in the lead's.
+  - A remote branch as the lead has no upstream, so its line is purple all the way, past a local branch that is
+    behind, and the label at a shared commit starts with the remote branch. A detached `HEAD` has none either.
+  - A row's label is the lead's or the upstream's if they are there, so that label and line agree.
+- Any other line takes the colour of the last branch label above it. Tags don't change it. Lines without a branch
+  (merged and deleted) take turns in the accents no label uses.
 - Branch filter (repository graph only, not file history): "Branch" by
   default; it opens the branch picker in select mode (local and remote
   branches, "Select a branch…") and limits the graph to that branch's history

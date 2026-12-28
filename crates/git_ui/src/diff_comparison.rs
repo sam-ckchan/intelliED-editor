@@ -195,7 +195,7 @@ impl Comparison {
         let branches = match range.filter(|range| range.is_compare) {
             // Two lines of commits, each with its own.
             Some(range) => {
-                let context = RefContext::new(repository.read(cx));
+                let context = RefContext::new(repository.read(cx), None);
                 let name = |refs: &RangeEndRefs| {
                     context
                         .row_label(&refs.names)
@@ -207,7 +207,7 @@ impl Comparison {
                     .map(|(older, newer)| Branches::one(format!("{older} → {newer}")))
             }
             None => details.read(cx).branches().and_then(|branches| {
-                let (label, hidden) = RefContext::new(repository.read(cx)).row_label(branches)?;
+                let (label, hidden) = RefContext::new(repository.read(cx), None).row_label(branches)?;
                 Some(Branches::new(label.name(), hidden.len(), branches))
             }),
         };
