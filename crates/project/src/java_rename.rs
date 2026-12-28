@@ -5,12 +5,10 @@
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 use anyhow::Context as _;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use gpui::App;
 use gpui::AppContext as _;
@@ -18,20 +16,16 @@ use gpui::Context;
 use gpui::Entity;
 use gpui::Task;
 use language::Buffer;
-use language::ToOffset as _;
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use text::Anchor;
-use tree_sitter::Node;
 
 use crate::Project;
-use crate::ProjectPath;
 use crate::buffer_store::ProjectTransaction;
 use crate::java_index::FileId;
 use crate::java_index::Gap;
 use crate::java_index::Index;
 use crate::java_index::Kind;
-use crate::java_index::Library;
 use crate::java_index::MethodId;
 use crate::java_index::Res;
 use crate::java_index::Sources;
@@ -42,38 +36,31 @@ use crate::java_index::Variable;
 use crate::java_index::field;
 use crate::java_index::kids;
 use crate::java_index::node_at;
-use crate::java_index::read_source;
 use crate::java_index::text;
-use crate::java_navigation::library_sources;
+use crate::java_search::Belongs;
+use crate::java_search::JavaQuery;
+use crate::java_search::Meaning;
+use crate::java_search::NameAtCaret;
+use crate::java_search::Occurrence;
+use crate::java_search::Place;
+use crate::java_search::Places;
+use crate::java_search::Scan;
+use crate::java_search::SymbolKind;
+use crate::java_search::accessor;
+use crate::java_search::belongs;
+use crate::java_search::check_name;
+use crate::java_search::directory;
+use crate::java_search::file_of;
+use crate::java_search::has_text;
+use crate::java_search::heirs;
+use crate::java_search::name_at_caret;
+use crate::java_search::occurrences;
+use crate::java_search::read;
+use crate::java_search::scan;
+use crate::java_search::short;
+use crate::java_search::with_deep_stack;
+use crate::java_search::words;
 use crate::lsp_store::LspStore;
-
-/// The resolver follows an expression's structure, which nests deeply in long call chains. The
-/// memory is only used when touched.
-const STACK_SIZE: usize = 256 << 20;
-const MAX_WORKERS: usize = 8;
-
-/// What a rename reads, collected on the main thread.
-struct RenameQuery {
-    path: PathBuf,
-    offset: usize,
-    /// Every Java file of the project.
-    files: Vec<PathBuf>,
-    gradle_files: Vec<PathBuf>,
-    roots: Vec<PathBuf>,
-    /// Texts of open files with unsaved changes.
-    unsaved: HashMap<PathBuf, String>,
-    library: Library,
-}
-
-/// The name at the caret.
-#[derive(Debug, PartialEq, Eq)]
-struct RenameStart {
-    name: String,
-    range: Range<usize>,
-}
-
-/// Places in the open buffers.
-pub type Places = Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>;
 
 /// A rename that is worked out and shown, but not made yet.
 #[derive(Debug)]
@@ -97,9 +84,6 @@ struct JavaRename {
     moved: Option<(PathBuf, PathBuf)>,
 }
 
-/// A declaration by its file and the offset of its name.
-type Place = (String, usize);
-
 /// Everything that has to get the new name together.
 struct Symbol {
     kind: SymbolKind,
@@ -111,94 +95,7 @@ struct Symbol {
     top_level_type: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SymbolKind {
-    Type,
-    Method,
-    Field,
-    /// A record's component is a field and a method.
-    Component,
-    Local,
-    TypeParameter,
-}
-
-/// The names in the project's files that matter to a rename.
-struct Scan {
-    sources: Sources,
-    with_old: Vec<String>,
-    with_new: Vec<String>,
-    /// Files that extend, implement or instantiate a type, by its simple name.
-    heirs: HashMap<String, Vec<String>>,
-}
-
-/// The role of a name in the code, as far as its syntax tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role {
-    Type,
-    /// The number of arguments, if it is a call.
-    Method(Option<usize>),
-    Variable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Meaning {
-    Places(Vec<Place>, Sure),
-    Library,
-    Unknown,
-    Other,
-}
-
-struct Occurrence {
-    at: usize,
-    role: Role,
-    meaning: Meaning,
-}
-
 impl Project {
-    pub fn is_java(buffer: &Entity<Buffer>, cx: &App) -> bool {
-        buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Java")
-    }
-
-    fn java_rename_query(&self, buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Result<RenameQuery> {
-        let path_of = |buffer: &Buffer| {
-            let path = ProjectPath::from_file(buffer.file()?.as_ref(), cx);
-            self.absolute_path(&path, cx)
-        };
-        let worktrees: Vec<_> = self.visible_worktrees(cx).map(|worktree| worktree.read(cx)).collect();
-        let roots: Vec<PathBuf> = worktrees.iter().map(|worktree| worktree.abs_path().to_path_buf()).collect();
-        let path = path_of(buffer.read(cx)).filter(|path| roots.iter().any(|root| path.starts_with(root)));
-        let path = path.context("Only files of the project can be renamed in")?;
-        let mut files = Vec::new();
-        let mut gradle_files = Vec::new();
-        for worktree in worktrees {
-            for entry in worktree.files(false, 0) {
-                let name = entry.path.file_name().unwrap_or_default();
-                if name.ends_with(".java") {
-                    files.push(worktree.absolutize(&entry.path));
-                } else if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
-                    gradle_files.push(worktree.absolutize(&entry.path));
-                }
-            }
-        }
-        if !files.contains(&path) {
-            files.push(path.clone());
-        }
-        let open = self.buffer_store.read(cx).buffers().map(|buffer| buffer.read(cx));
-        let unsaved = open.filter(|open| open.is_dirty() || open.has_conflict());
-        let unsaved = unsaved.filter_map(|open| Some((path_of(open)?, open.text())));
-        let unsaved = unsaved.filter(|(path, _)| path.extension().is_some_and(|extension| extension == "java"));
-        let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
-        Ok(RenameQuery {
-            offset: position.to_offset(&buffer.read(cx).snapshot()),
-            unsaved: unsaved.collect(),
-            library: library_sources(parents, roots.clone()),
-            path,
-            files,
-            gradle_files,
-            roots,
-        })
-    }
-
     /// The range of the name at `position`, if it can be renamed.
     pub fn prepare_java_rename(
         &self,
@@ -206,13 +103,12 @@ impl Project {
         position: Anchor,
         cx: &App,
     ) -> Task<Result<Range<Anchor>>> {
-        let query = match self.java_rename_query(buffer, position, cx) {
-            Ok(query) => query,
-            Err(error) => return Task::ready(Err(error)),
+        let Some(query) = self.java_query(buffer, position, cx) else {
+            return Task::ready(Err(anyhow!("Only files of the project can be renamed in")));
         };
         let snapshot = buffer.read(cx).snapshot();
         cx.background_spawn(async move {
-            let range = prepare(&query)?.range;
+            let range = prepare(&query())?.range;
             Ok(snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end))
         })
     }
@@ -225,31 +121,14 @@ impl Project {
         new_name: String,
         cx: &Context<Self>,
     ) -> Task<Result<JavaRenameReview>> {
-        let query = match self.java_rename_query(buffer, position, cx) {
-            Ok(query) => query,
-            Err(error) => return Task::ready(Err(error)),
+        let Some(query) = self.java_query(buffer, position, cx) else {
+            return Task::ready(Err(anyhow!("Only files of the project can be renamed in")));
         };
-        let planned = cx.background_spawn(async move { plan(&query, &new_name) });
+        let planned = cx.background_spawn(async move { plan(&query(), &new_name) });
         cx.spawn(async move |this, cx| {
             let JavaRename { old_name, new_name, usages, unsure, moved } = planned.await?;
-            let mut opened: [Places; 2] = Default::default();
-            for (files, opened) in [usages, unsure].into_iter().zip(&mut opened) {
-                for (path, ranges) in files {
-                    let buffer = this.update(cx, |project, cx| project.open_local_buffer(&path, cx))?.await?;
-                    let ranges = buffer.read_with(cx, |buffer, _| {
-                        let anchored = ranges.into_iter().map(|range| {
-                            let end = range.end.min(buffer.len());
-                            let range = buffer.anchor_after(range.start.min(end))..buffer.anchor_before(end);
-                            has_text(buffer, &range, &old_name).then_some(range)
-                        });
-                        anchored.collect::<Option<Vec<_>>>()
-                    });
-                    let ranges =
-                        ranges.with_context(|| format!("{} was changed meanwhile. Try again", path.display()))?;
-                    opened.push((buffer, ranges));
-                }
-            }
-            let [usages, unsure] = opened;
+            let usages = Self::open_java_places(&this, usages, &[&old_name], cx).await?;
+            let unsure = Self::open_java_places(&this, unsure, &[&old_name], cx).await?;
             Ok(JavaRenameReview { old_name, new_name, usages, unsure, moved })
         })
     }
@@ -291,15 +170,11 @@ impl Project {
     }
 }
 
-fn has_text(buffer: &Buffer, range: &Range<Anchor>, text: &str) -> bool {
-    buffer.text_for_range(range.clone()).collect::<String>() == text
-}
-
 /// Checks that the name at the caret can be renamed. Reads files, so not for the main thread.
-fn prepare(query: &RenameQuery) -> Result<RenameStart> {
+fn prepare(query: &JavaQuery) -> Result<NameAtCaret> {
     with_deep_stack(|| {
-        let start = name_at_caret(query)?;
-        let scan = scan(query, &start.name, None);
+        let start = name_at_caret(query).context("There is no name to rename at the caret")?;
+        let scan = scan(query, &HashSet::from_iter([start.name.as_str()]));
         let mut index = Index::new(&scan.sources);
         symbol_at(&mut index, &scan, query, &start)?;
         Ok(start)
@@ -307,25 +182,18 @@ fn prepare(query: &RenameQuery) -> Result<RenameStart> {
 }
 
 /// Works out the rename without changing anything. Reads files, so not for the main thread.
-fn plan(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
+fn plan(query: &JavaQuery, new_name: &str) -> Result<JavaRename> {
     with_deep_stack(|| plan_inner(query, new_name))
 }
 
-fn with_deep_stack<T: Send>(run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, run)?;
-        thread.join().unwrap_or_else(|_| bail!("The rename failed on this code. Nothing was changed"))
-    })
-}
-
-fn plan_inner(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
-    let start = name_at_caret(query)?;
+fn plan_inner(query: &JavaQuery, new_name: &str) -> Result<JavaRename> {
+    let start = name_at_caret(query).context("There is no name to rename at the caret")?;
     let old_name = start.name.clone();
     check_name(new_name)?;
     if new_name == old_name {
         bail!("{old_name} already has this name");
     }
-    let mut scan = scan(query, &old_name, Some(new_name));
+    let mut scan = scan(query, &HashSet::from_iter([old_name.as_str(), new_name]));
     let mut index = Index::new(&scan.sources);
     let symbol = symbol_at(&mut index, &scan, query, &start)?;
     check_declarations(&mut index, &scan, &symbol, &old_name, new_name)?;
@@ -334,14 +202,14 @@ fn plan_inner(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
 
     let file_only = matches!(symbol.kind, SymbolKind::Local | SymbolKind::TypeParameter);
     let own_file = query.path.to_string_lossy().into_owned();
-    let files = if file_only { vec![own_file.clone()] } else { scan.with_old.clone() };
+    let files = if file_only { vec![own_file.clone()] } else { scan.with(&old_name).to_vec() };
     let mut usages: HashMap<String, Vec<usize>> = HashMap::default();
     let mut unsure: HashMap<String, Vec<usize>> = HashMap::default();
-    for (path, occurrences) in occurrences(&scan.sources, &files, &old_name) {
-        for Occurrence { at, role, meaning } in occurrences {
-            match belongs(&symbol, role, &meaning) {
-                Belongs::Yes => usages.entry(path.clone()).or_default().push(at),
-                Belongs::Maybe => unsure.entry(path.clone()).or_default().push(at),
+    for (path, occurrences) in occurrences(&scan.sources, &files, &[&old_name], false) {
+        for Occurrence { range, role, meaning, .. } in occurrences {
+            match belongs(symbol.kind, &symbol.places, &symbol.arities, role, &meaning) {
+                Belongs::Yes => usages.entry(path.clone()).or_default().push(range.start),
+                Belongs::Maybe => unsure.entry(path.clone()).or_default().push(range.start),
                 Belongs::No => {}
                 Belongs::Shared => bail!(
                     "{old_name} is imported in {} together with other members of that name, which keep it",
@@ -362,19 +230,19 @@ fn plan_inner(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
                 || symbol.around.contains(*path)
                 || package.as_ref().is_some_and(|package| directory(path) == package)
         };
-        scan.with_new.iter().filter(near).cloned().collect()
+        scan.with(new_name).iter().filter(near).cloned().collect()
     };
-    nearby.retain(|path| scan.with_new.contains(path));
-    let before = occurrences(&scan.sources, &nearby, new_name);
+    nearby.retain(|path| scan.with(new_name).contains(path));
+    let before = occurrences(&scan.sources, &nearby, &[new_name], false);
 
     apply(&mut scan.sources, &usages, &old_name, new_name, moved.as_ref());
     let renamed = Renamed { usages: &usages, moved: moved.as_ref(), old: &old_name, new: new_name };
     let mut files: Vec<_> = usages.keys().chain(&nearby).map(|path| renamed.path(path)).collect();
     files.sort();
     files.dedup();
-    let after: HashMap<Place, Occurrence> = occurrences(&scan.sources, &files, new_name)
+    let after: HashMap<Place, Occurrence> = occurrences(&scan.sources, &files, &[new_name], false)
         .into_iter()
-        .flat_map(|(path, all)| all.into_iter().map(move |one| ((path.clone(), one.at), one)))
+        .flat_map(|(path, all)| all.into_iter().map(move |one| ((path.clone(), one.range.start), one)))
         .collect();
     let places: HashSet<Place> = symbol.places.iter().map(|place| renamed.place(place)).collect();
     for (path, offsets) in &usages {
@@ -388,16 +256,16 @@ fn plan_inner(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
         }
     }
     for (path, all) in &before {
-        for Occurrence { at, meaning, .. } in all {
+        for Occurrence { range, meaning, .. } in all {
             let expected = match meaning {
                 Meaning::Places(found, sure) => {
                     Meaning::Places(found.iter().map(|place| renamed.place(place)).collect(), *sure)
                 }
                 other => other.clone(),
             };
-            let now = after.get(&renamed.place(&(path.clone(), *at))).map(|occurrence| &occurrence.meaning);
+            let now = after.get(&renamed.place(&(path.clone(), range.start))).map(|occurrence| &occurrence.meaning);
             if now != Some(&expected) {
-                bail!("{new_name} already means something else in {}", line_of(query, path, *at));
+                bail!("{new_name} already means something else in {}", line_of(query, path, range.start));
             }
         }
     }
@@ -422,233 +290,18 @@ fn plan_inner(query: &RenameQuery, new_name: &str) -> Result<JavaRename> {
 
 // ---- names
 
-const KEYWORDS: [&str; 54] = [
-    "abstract",
-    "assert",
-    "boolean",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "class",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extends",
-    "final",
-    "finally",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "implements",
-    "import",
-    "instanceof",
-    "int",
-    "interface",
-    "long",
-    "native",
-    "new",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "return",
-    "short",
-    "static",
-    "strictfp",
-    "super",
-    "switch",
-    "synchronized",
-    "this",
-    "throw",
-    "throws",
-    "transient",
-    "try",
-    "void",
-    "volatile",
-    "while",
-    "true",
-    "false",
-    "null",
-    "_",
-];
 /// Names that a type can't have.
 const CONTEXTUAL_KEYWORDS: [&str; 5] = ["var", "yield", "record", "sealed", "permits"];
 
-fn check_name(name: &str) -> Result<()> {
-    let mut chars = name.chars();
-    let starts = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
-    if !starts || !chars.all(is_name_char) {
-        bail!("{name:?} is not a valid Java name");
-    }
-    if KEYWORDS.contains(&name) {
-        bail!("{name} is a Java keyword");
-    }
-    Ok(())
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
-}
-
-/// Where `word` is in `source` as a whole word.
-fn words<'s>(source: &'s str, word: &'s str) -> impl Iterator<Item = usize> + 's {
-    source.match_indices(word).map(|(at, _)| at).filter(move |at| {
-        !source[..*at].chars().next_back().is_some_and(is_name_char)
-            && !source[at + word.len()..].chars().next().is_some_and(is_name_char)
-    })
-}
-
-fn name_at_caret(query: &RenameQuery) -> Result<RenameStart> {
-    let source = read(query, &query.path).context("This file can't be read")?;
-    let before = source.get(..query.offset).unwrap_or(&source);
-    let start = before.len() - before.chars().rev().take_while(|c| is_name_char(*c)).map(char::len_utf8).sum::<usize>();
-    let name: String = source[start..].chars().take_while(|c| is_name_char(*c)).collect();
-    if name.is_empty() || check_name(&name).is_err() {
-        bail!("There is no name to rename at the caret");
-    }
-    Ok(RenameStart { range: start..start + name.len(), name })
-}
-
-fn short(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-fn directory(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(directory, _)| directory)
-}
-
-fn line_of(query: &RenameQuery, path: &str, at: usize) -> String {
+fn line_of(query: &JavaQuery, path: &str, at: usize) -> String {
     let source = read(query, path.as_ref()).unwrap_or_default();
     let line = source.get(..at).map_or(0, |before| before.matches('\n').count()) + 1;
     format!("{}, line {line}", short(path))
 }
 
-// ---- reading the project
-
-fn read(query: &RenameQuery, path: &Path) -> Option<String> {
-    query.unsaved.get(path).cloned().or_else(|| read_source(path))
-}
-
-/// The package that a source file is in.
-fn package_of(source: &str) -> &str {
-    for line in source.lines().map(str::trim_start) {
-        if let Some(name) = line.strip_prefix("package ") {
-            return name.split(';').next().unwrap_or_default().trim();
-        }
-        if line.starts_with("import ") || line.contains('{') {
-            break;
-        }
-    }
-    ""
-}
-
-/// The simple names after `extends`, `implements` and `new`: which types a file may inherit from.
-fn inherited_names(source: &str) -> HashSet<&str> {
-    let mut names = HashSet::default();
-    for keyword in ["extends", "implements"] {
-        for at in words(source, keyword) {
-            let list = &source[at + keyword.len()..];
-            let end = list.find(['{', ';', ')']).unwrap_or(list.len());
-            names.extend(list[..end].split(|c| !is_name_char(c)).filter(|name| !name.is_empty()));
-        }
-    }
-    for at in words(source, "new") {
-        let created = source[at + 3..].trim_start();
-        let end = created.find(|c| !is_name_char(c) && c != '.').unwrap_or(created.len());
-        names.extend(created[..end].rsplit('.').next());
-    }
-    names
-}
-
-/// The modules that each module's build file names, and theirs.
-fn dependencies(query: &RenameQuery) -> HashMap<String, HashSet<String>> {
-    let mut direct: HashMap<String, HashSet<String>> = HashMap::default();
-    for path in &query.gradle_files {
-        let Some(root) = query.roots.iter().find(|root| path.starts_with(root)) else {
-            continue;
-        };
-        let (Some(module), Some(build)) = (path.parent(), read(query, path)) else {
-            continue;
-        };
-        let named = build.split("project(").skip(1).filter_map(|call| call.split(['"', '\'']).nth(1));
-        let named = named.map(|name| root.join(name.trim_start_matches(':').replace(':', "/")));
-        let all = direct.entry(module.to_string_lossy().into_owned()).or_default();
-        all.extend(named.map(|path| path.to_string_lossy().into_owned()));
-    }
-    let mut all = direct.clone();
-    for modules in all.values_mut() {
-        let mut queue: Vec<_> = modules.iter().cloned().collect();
-        while let Some(module) = queue.pop() {
-            for next in direct.get(&module).into_iter().flatten() {
-                if modules.insert(next.clone()) {
-                    queue.push(next.clone());
-                }
-            }
-        }
-    }
-    all
-}
-
-fn scan(query: &RenameQuery, old: &str, new: Option<&str>) -> Scan {
-    let next = AtomicUsize::new(0);
-    let scan = Mutex::new(Scan {
-        sources: Sources {
-            project: HashMap::default(),
-            unsaved: query
-                .unsaved
-                .iter()
-                .map(|(path, text)| (path.to_string_lossy().into_owned(), text.clone()))
-                .collect(),
-            dependencies: dependencies(query),
-            library: query.library.clone(),
-        },
-        with_old: Vec::new(),
-        with_new: Vec::new(),
-        heirs: HashMap::default(),
-    });
-    std::thread::scope(|scope| {
-        for _ in 0..MAX_WORKERS {
-            scope.spawn(|| {
-                while let Some(path) = query.files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Some(source) = read(query, path) else {
-                        continue;
-                    };
-                    let package = package_of(&source).replace('.', "/");
-                    let name = path.to_string_lossy().into_owned();
-                    let relative = format!("{package}{}{}", if package.is_empty() { "" } else { "/" }, short(&name));
-                    let has_old = words(&source, old).next().is_some();
-                    let has_new = new.is_some_and(|new| words(&source, new).next().is_some());
-                    let inherited = inherited_names(&source);
-                    let mut scan = scan.lock().unwrap_or_else(|error| error.into_inner());
-                    scan.sources.project.entry(relative).or_default().push(name.clone());
-                    if has_old {
-                        scan.with_old.push(name.clone());
-                    }
-                    if has_new {
-                        scan.with_new.push(name.clone());
-                    }
-                    for inherited in inherited {
-                        scan.heirs.entry(inherited.to_string()).or_default().push(name.clone());
-                    }
-                }
-            });
-        }
-    });
-    let mut scan = scan.into_inner().unwrap_or_else(|error| error.into_inner());
-    scan.sources.project.values_mut().for_each(|paths| paths.sort());
-    scan
-}
-
 // ---- what is renamed
 
-fn symbol_at(index: &mut Index, scan: &Scan, query: &RenameQuery, start: &RenameStart) -> Result<Symbol> {
+fn symbol_at(index: &mut Index, scan: &Scan, query: &JavaQuery, start: &NameAtCaret) -> Result<Symbol> {
     let name = &start.name;
     let path = query.path.to_string_lossy();
     let file = index.load(&path, true).context("This file can't be read")?;
@@ -718,37 +371,6 @@ fn symbol(index: &mut Index, scan: &Scan, name: &str, (file, at): (FileId, usize
         symbol.kind = SymbolKind::TypeParameter;
     }
     Ok(symbol)
-}
-
-fn file_of(index: &Index, id: TypeId) -> String {
-    index.files[index.types[id].file].path.clone()
-}
-
-fn accessor(index: &Index, owner: TypeId, name: &str) -> Option<MethodId> {
-    let methods = &index.types[owner].methods;
-    let method = methods.iter().position(|method| method.name == name && !method.ctor && method.params.is_empty())?;
-    Some((owner, method))
-}
-
-/// `owner` and every project type below it.
-fn heirs(index: &mut Index, scan: &Scan, owner: TypeId) -> Vec<TypeId> {
-    let mut found = vec![owner];
-    let mut next = 0;
-    while let Some(id) = found.get(next).copied() {
-        next += 1;
-        let (name, own_file) = (index.types[id].name.clone(), file_of(index, id));
-        for path in scan.heirs.get(&name).into_iter().flatten().chain([&own_file]) {
-            let Some(file) = index.load(path, true) else {
-                continue;
-            };
-            for candidate in index.files[file].types.clone() {
-                if !found.contains(&candidate) && index.extends(candidate, id) {
-                    found.push(candidate);
-                }
-            }
-        }
-    }
-    found
 }
 
 /// The methods that override each other, seen from every type that has several of them, and the
@@ -945,7 +567,7 @@ fn check_type(
     }
     let own = format!("{}{}", package.replace('.', "/"), if package.is_empty() { "" } else { "/" });
     let mut taken = scan.sources.project.contains_key(&format!("{own}{new}.java"));
-    for path in &scan.with_new {
+    for path in scan.with(new) {
         if taken {
             break;
         }
@@ -1017,106 +639,6 @@ fn documented(index: &mut Index, symbol: &Symbol, old: &str) -> Vec<Place> {
     found
 }
 
-// ---- usages
-
-enum Belongs {
-    Yes,
-    Maybe,
-    No,
-    /// One name for the renamed declaration and for others.
-    Shared,
-}
-
-fn belongs(symbol: &Symbol, role: Role, meaning: &Meaning) -> Belongs {
-    let could_be = match (symbol.kind, role) {
-        (SymbolKind::Local | SymbolKind::TypeParameter, _) => false,
-        (SymbolKind::Type, Role::Type) | (SymbolKind::Field | SymbolKind::Component, Role::Variable) => true,
-        // `Name.member`: a variable or a type.
-        (SymbolKind::Type, Role::Variable) => true,
-        (SymbolKind::Method | SymbolKind::Component, Role::Method(arguments)) => arguments.is_none_or(|arguments| {
-            symbol.arities.iter().any(|(count, varargs)| arguments == *count || *varargs && arguments + 1 >= *count)
-        }),
-        _ => false,
-    };
-    match meaning {
-        Meaning::Places(found, sure) => {
-            let own = found.iter().filter(|place| symbol.places.contains(*place)).count();
-            match sure {
-                _ if own == 0 => Belongs::No,
-                Sure::All if own < found.len() => Belongs::Shared,
-                Sure::All | Sure::OneOf if own == found.len() => Belongs::Yes,
-                _ => Belongs::Maybe,
-            }
-        }
-        Meaning::Unknown if could_be => Belongs::Maybe,
-        _ => Belongs::No,
-    }
-}
-
-fn role(node: Node) -> Role {
-    let Some(parent) = node.parent() else {
-        return Role::Variable;
-    };
-    let is = |name: &str| field(parent, name).is_some_and(|child| child.id() == node.id());
-    match parent.kind() {
-        "method_invocation" if is("name") => {
-            Role::Method(field(parent, "arguments").map(|arguments| kids(arguments).len()))
-        }
-        "method_reference" if kids(parent).first().is_none_or(|first| first.id() != node.id()) => Role::Method(None),
-        "element_value_pair" if is("key") => Role::Method(None),
-        _ if node.kind() == "type_identifier" => Role::Type,
-        _ => Role::Variable,
-    }
-}
-
-/// What `name` means at every place in the code of `files`.
-fn occurrences(sources: &Sources, files: &[String], name: &str) -> Vec<(String, Vec<Occurrence>)> {
-    let next = AtomicUsize::new(0);
-    let found = Mutex::new(Vec::new());
-    let work = || {
-        let mut index = Index::new(sources);
-        while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let Some(file) = index.load(path, true) else {
-                continue;
-            };
-            let parsed = index.files[file].clone();
-            let mut all = Vec::new();
-            for at in words(&parsed.text, name) {
-                let node = node_at(&parsed, at);
-                if !matches!(node.kind(), "identifier" | "type_identifier") {
-                    continue;
-                }
-                let ambiguous = index.ambiguous.len();
-                let meaning = match index.resolve(file, at) {
-                    Res::Sym(found, sure) => {
-                        let places = found.iter().map(|(file, at)| (index.files[*file].path.clone(), *at));
-                        let mut places: Vec<_> = places.collect();
-                        places.sort();
-                        places.dedup();
-                        Meaning::Places(places, sure)
-                    }
-                    Res::Lib if index.ambiguous.len() > ambiguous || index.is_ambiguous(file) => Meaning::Unknown,
-                    Res::Lib => Meaning::Library,
-                    Res::Unknown => Meaning::Unknown,
-                    Res::Other => Meaning::Other,
-                };
-                all.push(Occurrence { at, role: role(node), meaning });
-            }
-            found.lock().unwrap_or_else(|error| error.into_inner()).push((path.clone(), all));
-        }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..MAX_WORKERS.min(files.len().div_ceil(8)) {
-            let spawned = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, work);
-            if spawned.is_err() {
-                break;
-            }
-        }
-        work();
-    });
-    found.into_inner().unwrap_or_else(|error| error.into_inner())
-}
-
 /// Makes the rename in `sources` only, to see what the names would mean afterwards.
 fn apply(
     sources: &mut Sources,
@@ -1171,30 +693,7 @@ impl Renamed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const LIBRARY: [(&str, &str); 9] = [
-        (
-            "java/lang/Object.java",
-            "package java.lang; public class Object { public String toString() { return null; } public boolean equals(Object o) { return true; } }",
-        ),
-        ("java/lang/String.java", "package java.lang; public final class String { public int length() { return 0; } }"),
-        ("java/lang/Integer.java", "package java.lang; public final class Integer { }"),
-        ("java/lang/Override.java", "package java.lang; public @interface Override { }"),
-        (
-            "java/lang/Enum.java",
-            "package java.lang; public abstract class Enum<E extends Enum<E>> { public final String name() { return null; } }",
-        ),
-        ("java/lang/Record.java", "package java.lang; public abstract class Record { }"),
-        ("java/lang/Runnable.java", "package java.lang; public interface Runnable { void run(); }"),
-        (
-            "java/util/List.java",
-            "package java.util; public interface List<E> { E get(int i); void forEach(java.util.function.Consumer<E> c); <R> List<R> map(java.util.function.Function<E, R> f); }",
-        ),
-        (
-            "java/util/function/Function.java",
-            "package java.util.function; public interface Function<T, R> { R apply(T t); }",
-        ),
-    ];
+    use crate::java_search::tests::project;
 
     struct Outcome {
         /// The files that change, with their new text.
@@ -1206,42 +705,8 @@ mod tests {
     /// Renames what `^` is in front of.
     #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
     fn rename(files: &[(&str, &str)], new: &str) -> Result<Outcome> {
-        let directory = tempfile::tempdir()?;
+        let (directory, query) = project(files)?;
         let root = directory.path().join("project");
-        let library = directory.path().join("library");
-        for (path, source) in LIBRARY {
-            std::fs::create_dir_all(library.join(path).parent().unwrap())?;
-            std::fs::write(library.join(path), source)?;
-        }
-        std::fs::write(
-            library.join("java/util/function/Consumer.java"),
-            "package java.util.function; public interface Consumer<T> { void accept(T t); }",
-        )?;
-        let mut caret = None;
-        for (path, source) in files {
-            std::fs::create_dir_all(root.join(path).parent().unwrap())?;
-            if let Some(at) = source.find('^') {
-                caret = Some((root.join(path), at));
-            }
-            std::fs::write(root.join(path), source.replacen('^', "", 1))?;
-        }
-        let (path, offset) = caret.context("no caret")?;
-        let all = |extension: &str| {
-            files
-                .iter()
-                .map(|(path, _)| root.join(path))
-                .filter(|path| path.extension().unwrap() == extension)
-                .collect()
-        };
-        let query = RenameQuery {
-            path,
-            offset,
-            files: all("java"),
-            gradle_files: all("gradle"),
-            roots: vec![root.clone()],
-            unsaved: HashMap::default(),
-            library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
-        };
         prepare(&query)?;
         let plan = plan(&query, new)?;
         let name = |path: &PathBuf| path.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
@@ -1593,25 +1058,5 @@ mod tests {
             error(rename_in("@interface A { String ^value(); }", "b")),
             "value is what an annotation's unnamed argument sets, so it keeps its name"
         );
-    }
-
-    #[test]
-    fn test_words() {
-        assert_eq!(words("a ab a_b $a a.a", "a").collect::<Vec<_>>(), [0, 12, 14]);
-    }
-
-    #[test]
-    fn test_package_of() {
-        assert_eq!(package_of("// x\npackage a.b;\nimport c;"), "a.b");
-        assert_eq!(package_of("import c;\nclass A {}"), "");
-    }
-
-    #[test]
-    fn test_inherited_names() {
-        let names =
-            inherited_names("class A<T extends X> extends b.B<C> implements D, E { Object o = new f.F() {}; G g; }");
-        let mut names: Vec<_> = names.into_iter().collect();
-        names.sort_unstable();
-        assert_eq!(names, ["B", "C", "D", "E", "F", "X", "b", "extends", "implements"]);
     }
 }

@@ -24,6 +24,8 @@ use crate::Editor;
 use crate::HighlightKey;
 use crate::SelectionEffects;
 use crate::ToOffset as _;
+use crate::references::Unsure;
+use crate::references::unsure_label;
 use crate::rename_review::review_buttons;
 
 #[derive(Clone)]
@@ -32,6 +34,7 @@ pub(crate) struct Occurrences {
     pub(crate) ranges: Arc<[Range<Anchor>]>,
     pub(crate) current: usize,
     by_buffer: HashMap<BufferId, usize>,
+    pub(crate) unsure: Option<Unsure>,
 }
 
 impl Occurrences {
@@ -49,7 +52,7 @@ impl Editor {
                 *by_buffer.entry(anchor.buffer_id).or_default() += 1;
             }
         }
-        self.occurrences = Some(Occurrences { ranges: ranges.into(), current: 0, by_buffer });
+        self.occurrences = Some(Occurrences { ranges: ranges.into(), current: 0, by_buffer, unsure: None });
         self.highlight_occurrences(cx);
         self.follow_occurrence(cx);
     }
@@ -210,6 +213,16 @@ impl Render for OccurrencesToolbar {
             .child(step("next-occurrence", IconName::ArrowDown, "Next Occurrence", true))
             .child(Label::new(position).size(LabelSize::Small).color(Color::Muted))
             .children(review_buttons(editor, cx))
+            .children(occurrences.unsure.as_ref().map(|unsure| {
+                let editor = editor.downgrade();
+                Button::new("unsure-places", unsure_label(unsure.count()))
+                    .label_size(LabelSize::Small)
+                    .color(Color::Warning)
+                    .tooltip(Tooltip::text(unsure.tooltip))
+                    .on_click(move |_, window, cx| {
+                        editor.update(cx, |editor, cx| editor.open_unsure_places(window, cx)).ok();
+                    })
+            }))
             .into_any_element()
     }
 }

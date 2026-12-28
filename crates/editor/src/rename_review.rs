@@ -15,7 +15,7 @@ use gpui::px;
 use language::Buffer;
 use project::InlayId;
 use project::java_rename::JavaRenameReview;
-use project::java_rename::Places;
+use project::java_search::Places;
 use text::Point;
 use text::ToPoint as _;
 use ui::ButtonStyle;
@@ -36,13 +36,13 @@ use crate::actions::ToggleRenameUsage;
 use crate::hover_links::InlayHighlight;
 use crate::inlays::Inlay;
 use crate::inlays::InlayContent;
+use crate::references::Unsure;
 
 pub(crate) struct RenameReview {
     old_name: String,
     new_name: String,
     /// By usage, in the order of the tab.
     left_out: Vec<bool>,
-    unsure: Places,
     moved: Option<(PathBuf, PathBuf)>,
     applying: bool,
 }
@@ -55,7 +55,7 @@ impl RenameReview {
 
 type Locations = HashMap<Entity<Buffer>, Vec<Range<Point>>>;
 
-fn locations(places: &Places, cx: &App) -> Locations {
+pub(crate) fn locations(places: &Places, cx: &App) -> Locations {
     let points = |(buffer, ranges): &(Entity<Buffer>, Vec<Range<text::Anchor>>)| {
         let snapshot = buffer.read(cx).snapshot();
         let ranges = ranges.iter().map(|range| range.start.to_point(&snapshot)..range.end.to_point(&snapshot));
@@ -70,10 +70,6 @@ fn toggle(left_out: &mut [bool], indices: &[usize]) {
     for index in indices {
         left_out[*index] = leave_out;
     }
-}
-
-fn unsure_label(count: usize) -> String {
-    if count == 1 { "1 place is uncertain".to_string() } else { format!("{count} places are uncertain") }
 }
 
 impl Editor {
@@ -95,7 +91,16 @@ impl Editor {
         editor.update(cx, |editor, cx| {
             let count = editor.occurrences.as_ref().map_or(0, |occurrences| occurrences.ranges.len());
             let left_out = vec![false; count];
-            editor.rename_review = Some(RenameReview { old_name, new_name, left_out, unsure, moved, applying: false });
+            if !unsure.is_empty()
+                && let Some(occurrences) = &mut editor.occurrences
+            {
+                occurrences.unsure = Some(Unsure {
+                    places: unsure,
+                    title: format!("Not renamed: {old_name}"),
+                    tooltip: "The name may mean the same thing there. These places are not renamed",
+                });
+            }
+            editor.rename_review = Some(RenameReview { old_name, new_name, left_out, moved, applying: false });
             editor.set_read_only(true);
             editor.show_rename_review(cx);
         });
@@ -198,7 +203,7 @@ impl Editor {
             usages.iter().any(|(source, _)| path(source).as_ref() == Some(from))
         });
         let names = (review.old_name.clone(), review.new_name.clone());
-        let unsure: usize = review.unsure.iter().map(|(_, ranges)| ranges.len()).sum();
+        let unsure = occurrences.unsure.as_ref().map_or(0, Unsure::count);
         let unsaved_before = project.read(cx).unsaved_buffers(cx);
         let applied = project
             .update(cx, |project, cx| project.apply_java_rename(names.0.clone(), names.1.clone(), usages, moved, cx));
@@ -254,20 +259,6 @@ impl Editor {
             });
         });
     }
-
-    fn open_unsure_places(&self, window: &Window, cx: &mut Context<Self>) {
-        let (Some(review), Some(workspace)) = (&self.rename_review, self.workspace()) else {
-            return;
-        };
-        let places = locations(&review.unsure, cx);
-        let title = format!("Not renamed: {}", review.old_name);
-        window.defer(cx, move |window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let mode = MultibufferSelectionMode::First;
-                Self::open_locations_in_multibuffer(workspace, places, title, false, mode, window, cx);
-            });
-        });
-    }
 }
 
 /// The review's part of the toolbar.
@@ -277,7 +268,6 @@ pub(crate) fn review_buttons(editor: &Entity<Editor>, cx: &App) -> Option<AnyEle
     let left_out = review.left_out.iter().filter(|left_out| **left_out).count();
     let (total, included) = (review.left_out.len(), review.left_out.len() - left_out);
     let is_out = review.is_left_out(occurrences.current);
-    let unsure = review.unsure.iter().map(|(_, ranges)| ranges.len()).sum();
     let button = |id: &'static str, label: String, run: fn(&mut Editor, &mut Window, &mut Context<Editor>)| {
         let editor = editor.clone();
         Button::new(id, label).label_size(LabelSize::Small).on_click(move |_, window, cx| {
@@ -324,15 +314,6 @@ pub(crate) fn review_buttons(editor: &Entity<Editor>, cx: &App) -> Option<AnyEle
         .child(button("cancel-rename", "Cancel".to_string(), |editor, window, cx| {
             editor.cancel_rename_review(window, cx)
         }))
-        .when(unsure > 0, |this| {
-            this.child(
-                button("unsure-places", unsure_label(unsure), |editor, window, cx| {
-                    editor.open_unsure_places(window, cx)
-                })
-                .color(Color::Warning)
-                .tooltip(Tooltip::text("The name may mean the same thing there. These places are not renamed")),
-            )
-        })
         .children(moves.map(|moves| Label::new(moves).size(LabelSize::Small).color(Color::Muted).truncate()));
     Some(buttons.into_any_element())
 }
@@ -350,11 +331,5 @@ mod tests {
         assert_eq!(left_out, [false; 4]);
         toggle(&mut left_out, &[3]);
         assert_eq!(left_out, [false, false, false, true]);
-    }
-
-    #[test]
-    fn test_unsure_label() {
-        assert_eq!(unsure_label(1), "1 place is uncertain");
-        assert_eq!(unsure_label(3), "3 places are uncertain");
     }
 }

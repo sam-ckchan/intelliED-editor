@@ -341,6 +341,51 @@ fn patterns(f: &File, n: Node<'_>, name: &str) -> Option<usize> {
     kids(n).into_iter().find_map(|k| patterns(f, k, name))
 }
 
+/// Whether the node is the name in a declaration.
+pub(crate) fn is_declared_name(name: Node) -> bool {
+    let Some(parent) = name.parent() else { return false };
+    let declares = matches!(
+        parent.kind(),
+        "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "annotation_type_element_declaration"
+            | "variable_declarator"
+            | "enum_constant"
+            | "formal_parameter"
+    );
+    (declares || type_kind(parent.kind()).is_some())
+        && field(parent, "name").is_some_and(|declared| declared.id() == name.id())
+}
+
+/// The call that a name in `new Name(…)`, `Name::new`, `this(…)`, `super(…)` or an enum constant is
+/// part of, with the number of arguments.
+pub(crate) fn constructor_call(name: Node<'_>) -> Option<(Node<'_>, Option<usize>)> {
+    let mut part = name;
+    let mut call = part.parent()?;
+    let is = |call: Node, part: Node, name: &str| field(call, name).is_some_and(|child| child.id() == part.id());
+    // `new a.Name<B>(…)`.
+    while matches!(call.kind(), "generic_type" | "scoped_type_identifier" | "annotated_type") {
+        let edge = if call.kind() == "generic_type" { kids(call).first().copied() } else { kids(call).last().copied() };
+        if edge.is_none_or(|edge| edge.id() != part.id()) {
+            return None;
+        }
+        part = call;
+        call = part.parent()?;
+    }
+    let calls = match call.kind() {
+        "object_creation_expression" => is(call, part, "type"),
+        "explicit_constructor_invocation" => is(call, part, "constructor"),
+        "enum_constant" => is(call, part, "name"),
+        "method_reference" => {
+            let last = call.child(call.child_count().checked_sub(1)?)?;
+            return (last.kind() == "new" && kids(call)[0].id() == part.id()).then_some((call, None));
+        }
+        _ => false,
+    };
+    calls.then(|| (call, Some(field(call, "arguments").map_or(0, |arguments| kids(arguments).len()))))
+}
+
 impl<'a> Index<'a> {
     pub(crate) fn new(src: &'a Sources) -> Self {
         let mut parser = tree_sitter::Parser::new();
@@ -2683,6 +2728,90 @@ impl<'a> Index<'a> {
             Recv::Package(_) => Res::Lib,
             _ => Res::Unknown,
         }
+    }
+
+    /// The constructor that a `constructor_call` runs. `Other` if the class writes none.
+    pub(crate) fn constructor(&mut self, fid: FileId, call: Node) -> Res {
+        let f = self.files[fid].clone();
+        let created = match call.kind() {
+            "object_creation_expression" => field(call, "type").map(|t| self.ty_of_node(fid, t)),
+            "enum_constant" => {
+                let mut e = call;
+                while !f.by_node.contains_key(&e.id()) {
+                    let Some(p) = e.parent() else { return Res::Other };
+                    e = p
+                }
+                Some(Ty::Class(f.by_node[&e.id()], vec![]))
+            }
+            "explicit_constructor_invocation" => field(call, "constructor").and_then(|k| match k.kind() {
+                "this" => self.enclosing(&f, call).first().map(|t| self.this_ty(*t)),
+                _ => Some(self.ty(fid, k)),
+            }),
+            _ => match self.receiver(fid, kids(call)[0]) {
+                Recv::Static(t) => Some(Ty::Class(t, vec![])),
+                Recv::Unknown => Some(Ty::Unknown),
+                _ => return Res::Lib,
+            },
+        };
+        let recv = created.unwrap_or(Ty::Unknown);
+        let Ty::Class(c, _) = &recv else {
+            return if recv == Ty::Unknown { Res::Unknown } else { Res::Lib };
+        };
+        let ty = self.types[*c].clone();
+        if !self.files[ty.file].project {
+            return Res::Lib;
+        }
+        let ctors: Vec<_> = ty.methods.iter().enumerate().filter(|(_, m)| m.ctor).map(|(i, _)| (*c, i)).collect();
+        if ctors.is_empty() {
+            return Res::Other;
+        }
+        let components = ty.fields.iter().filter(|f| f.component).count();
+        let (found, exact, count) = if call.kind() == "method_reference" {
+            let target = self.target(fid, call);
+            let params = self.functional(&target).map(|x| x.0);
+            let mut found = ctors;
+            if found.len() > 1
+                && let Some(params) = &params
+            {
+                found.retain(|id| {
+                    let m = &self.types[id.0].methods[id.1];
+                    let (count, varargs) = (m.params.len(), m.varargs);
+                    varargs
+                        || count == params.len()
+                            && (0..count).all(|i| {
+                                let p = self.param_ty(*id, i);
+                                self.fits(&p, &params[i], false) != Some(false)
+                            })
+                });
+            }
+            let exact = found.len() == 1;
+            (found, exact, params.map(|params| params.len()))
+        } else {
+            let args = field(call, "arguments").map(kids).unwrap_or_default();
+            let (found, exact, _) = self.select(fid, ctors, &recv, &args);
+            (found, exact, Some(args.len()))
+        };
+        // A record's own constructor may be meant, which isn't written out.
+        if ty.kind == Kind::Record && count.is_none_or(|count| count == components) {
+            let written = |id: &MethodId| ty.methods[id.1].params.len() == components;
+            if !found.iter().any(written) {
+                return Res::Other;
+            }
+            let syms = found.iter().map(|id| (ty.file, ty.methods[id.1].at)).collect();
+            return Res::Sym(syms, if self.is_canonical(&ty, &found) { Sure::All } else { Sure::No });
+        }
+        if found.is_empty() {
+            return Res::Unknown;
+        }
+        self.call_res(&Call { found, recv, exact, gap: Gap::None })
+    }
+    /// Whether the only one of `found` takes just the record's components.
+    fn is_canonical(&self, ty: &Type, found: &[MethodId]) -> bool {
+        let [id] = found else { return false };
+        let source = &self.files[ty.file].text;
+        let written = |t: Option<Span>| t.map(|t| &source[t.0..t.1]);
+        let components = ty.fields.iter().filter(|f| f.component);
+        ty.methods[id.1].params.iter().zip(components).all(|(p, f)| written(p.0) == written(f.ty))
     }
 
     pub(crate) fn resolve(&mut self, fid: FileId, at: usize) -> Res {

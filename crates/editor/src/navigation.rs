@@ -94,6 +94,7 @@ use super::PathKey;
 use super::Point;
 use super::Range;
 use super::RangeExt;
+use super::References;
 use super::Result;
 use super::ResultExt;
 use super::Reverse;
@@ -136,6 +137,11 @@ use super::find_url_from_range;
 use super::future;
 use super::hover_links;
 use super::movement;
+use super::references::Unsure;
+use super::references::by_buffer;
+use super::references::show_message;
+use super::references::show_no_usages;
+use super::rename_review;
 
 impl Editor {
     pub fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -884,16 +890,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Task<Result<Navigated>> {
         let definition = self.go_to_definition_of_kind(GotoDefinitionKind::Symbol, false, window, cx);
+        let position = self.selections.newest_anchor().head();
         cx.spawn_in(window, async move |editor, cx| {
             if definition.await? == Navigated::Yes {
                 return Ok(Navigated::Yes);
             }
-            match editor.update_in(cx, |editor, window, cx| {
-                editor.find_all_references(&FindAllReferences::default(), window, cx)
-            })? {
-                Some(references) => references.await,
-                None => Ok(Navigated::No),
-            }
+            editor.update_in(cx, |editor, window, cx| editor.go_to_usages(position, window, cx))?.await
         })
     }
 
@@ -1040,7 +1042,7 @@ impl Editor {
         let (buffer, text_head) = self.semantics_position(head, cx)?;
         let references = self.semantics_provider.clone()?.references(&buffer, text_head, cx)?;
         Some(cx.spawn_in(window, async move |editor, cx| -> Result<()> {
-            let Some(locations) = references.await? else {
+            let Some(References { locations, .. }) = references.await? else {
                 return Ok(());
             };
 
@@ -1147,9 +1149,9 @@ impl Editor {
     }
 
     /// Runs an LSP "find all references" query for the symbol under the cursor
-    /// and returns the raw [`Location`]s. Unlike [`Self::find_all_references`],
+    /// and returns the raw result. Unlike [`Self::find_all_references`],
     /// this does not group the results or open any UI
-    pub fn find_all_references_locations(&mut self, cx: &mut Context<Self>) -> Option<Task<Result<Vec<Location>>>> {
+    pub fn find_all_references_locations(&mut self, cx: &mut Context<Self>) -> Option<Task<Result<References>>> {
         let provider = self.semantics_provider.clone()?;
         let selection = self.selections.newest_anchor();
         let multi_buffer = self.buffer.read(cx);
@@ -1207,9 +1209,15 @@ impl Editor {
                 }
             });
 
-            let Some(locations) = references.await? else {
-                return anyhow::Ok(Navigated::No);
+            let References { locations, unsure, called_by_library, .. } = match references.await {
+                Ok(Some(references)) => references,
+                Ok(None) => return anyhow::Ok(Navigated::No),
+                Err(error) => {
+                    cx.update(|_, cx| show_message(error.to_string(), &workspace.downgrade(), cx))?;
+                    return Err(error);
+                }
             };
+            let unsure = by_buffer(unsure);
             let mut locations = cx.update(|_, cx| {
                 locations
                     .into_iter()
@@ -1228,7 +1236,8 @@ impl Editor {
                     })
                     .into_group_map()
             })?;
-            if locations.is_empty() {
+            if locations.is_empty() && unsure.is_empty() {
+                cx.update(|_, cx| show_no_usages(&buffer, head, called_by_library, &workspace.downgrade(), cx))?;
                 return anyhow::Ok(Navigated::No);
             }
             for ranges in locations.values_mut() {
@@ -1242,7 +1251,7 @@ impl Editor {
                 num_locations += ranges.len();
             }
 
-            if num_locations == 1 && !always_open_multibuffer {
+            if num_locations == 1 && unsure.is_empty() && !always_open_multibuffer {
                 let Some((target_buffer, target_ranges)) = locations.into_iter().next() else {
                     return anyhow::Ok(Navigated::No);
                 };
@@ -1286,24 +1295,27 @@ impl Editor {
             }
 
             workspace.update_in(cx, |workspace, window, cx| {
-                let target = locations
-                    .iter()
-                    .flat_map(|(k, v)| iter::repeat(k.clone()).zip(v))
-                    .map(|(buffer, location)| buffer.read(cx).text_for_range(location.clone()).collect::<String>())
-                    .filter(|text| !text.contains('\n'))
-                    .unique()
-                    .take(3)
-                    .join(", ");
-                let title = if target.is_empty() { "References".to_owned() } else { format!("References to {target}") };
-                Self::open_locations_in_multibuffer(
-                    workspace,
-                    locations,
-                    title,
-                    false,
-                    MultibufferSelectionMode::First,
-                    window,
-                    cx,
-                );
+                let snapshot = buffer.read(cx).snapshot();
+                let (range, _) = snapshot.surrounding_word(head, None);
+                let name: String = snapshot.text_for_range(range).collect();
+                let certain = !locations.is_empty();
+                let uncertain_title = format!("Uncertain usages of {name}");
+                let title = if certain { format!("References to {name}") } else { uncertain_title.clone() };
+                let locations = if certain { locations } else { rename_review::locations(&unsure, cx) };
+                let mode = MultibufferSelectionMode::First;
+                let opened = Self::open_locations_in_multibuffer(workspace, locations, title, false, mode, window, cx);
+                if let Some((editor, _)) = opened.filter(|_| certain && !unsure.is_empty()) {
+                    editor.update(cx, |editor, cx| {
+                        if let Some(occurrences) = &mut editor.occurrences {
+                            occurrences.unsure = Some(Unsure {
+                                places: unsure,
+                                title: uncertain_title,
+                                tooltip: "The name may mean the same thing there",
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
                 Navigated::Yes
             })
         }))

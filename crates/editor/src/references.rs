@@ -1,0 +1,209 @@
+//! From a declaration to where it is used: straight there if that is one place, else through a
+//! list to choose from.
+
+use std::ops::Range;
+
+use anyhow::Result;
+use gpui::Entity;
+use gpui::Global;
+use gpui::Task;
+use gpui::WeakEntity;
+use language::Buffer;
+use project::Location;
+use project::Project;
+use project::References;
+use project::java_search::Places;
+use text::ToOffset as _;
+use ui::prelude::*;
+use util::ResultExt as _;
+use workspace::Toast;
+use workspace::Workspace;
+use workspace::notifications::NotificationId;
+
+use crate::Anchor;
+use crate::Editor;
+use crate::MultibufferSelectionMode;
+use crate::Navigated;
+use crate::rename_review::locations;
+
+/// Opens the list. The picker is in a crate that builds on this one.
+#[derive(Clone, Copy)]
+pub struct ReferencesPicker(pub fn(References, WeakEntity<Editor>, &mut Window, &mut App));
+
+impl Global for ReferencesPicker {}
+
+/// Places that may belong to a list of code locations, but it isn't certain.
+#[derive(Clone)]
+pub(crate) struct Unsure {
+    pub(crate) places: Places,
+    /// Of the tab that lists them.
+    pub(crate) title: String,
+    pub(crate) tooltip: &'static str,
+}
+
+impl Unsure {
+    pub(crate) fn count(&self) -> usize {
+        self.places.iter().map(|(_, ranges)| ranges.len()).sum()
+    }
+}
+
+pub(crate) fn unsure_label(count: usize) -> String {
+    if count == 1 { "1 place is uncertain".to_string() } else { format!("{count} places are uncertain") }
+}
+
+pub(crate) fn by_buffer(locations: Vec<Location>) -> Places {
+    let mut places = Places::new();
+    for Location { buffer, range } in locations {
+        match places.iter_mut().find(|(other, _)| *other == buffer) {
+            Some((_, ranges)) => ranges.push(range),
+            None => places.push((buffer, vec![range])),
+        }
+    }
+    places
+}
+
+/// What a click on a declaration leads to.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// The name isn't at its declaration, so that comes first.
+    Declaration,
+    Only,
+    List,
+    Nothing,
+}
+
+const fn next(on_declaration: bool, certain: usize, unsure: usize) -> Next {
+    match (certain, unsure) {
+        _ if !on_declaration => Next::Declaration,
+        (0, 0) => Next::Nothing,
+        (1, 0) => Next::Only,
+        _ => Next::List,
+    }
+}
+
+fn contains(range: &Range<text::Anchor>, position: text::Anchor, buffer: &Buffer) -> bool {
+    let offset = position.to_offset(buffer);
+    range.start.to_offset(buffer) <= offset && offset <= range.end.to_offset(buffer)
+}
+
+impl Editor {
+    /// Goes to the usages of what is declared at `position`.
+    pub(crate) fn go_to_usages(
+        &self,
+        position: Anchor,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Navigated>> {
+        let Some((buffer, position)) = self.semantics_position(position, cx) else {
+            return Task::ready(Ok(Navigated::No));
+        };
+        let references = self.semantics_provider.as_ref().and_then(|it| it.references(&buffer, position, cx));
+        let (Some(references), Some(workspace)) = (references, self.workspace()) else {
+            return Task::ready(Ok(Navigated::No));
+        };
+        let workspace = workspace.downgrade();
+        cx.spawn_in(window, async move |editor, cx| {
+            // A name that can't be looked up is no reason to disturb: it was only clicked.
+            let Some(mut found) = references.await.log_err().flatten() else {
+                return Ok(Navigated::No);
+            };
+            let opened = editor.update_in(cx, |editor, window, cx| {
+                // Language servers list the declaration too.
+                let before = found.locations.len();
+                found.locations.retain(|it| it.buffer != buffer || !contains(&it.range, position, buffer.read(cx)));
+                let known = Project::is_java(&buffer, cx) || found.locations.len() < before;
+                match next(found.declaration.is_none(), found.locations.len(), found.unsure.len()) {
+                    Next::Declaration => found.declaration.map(|it| editor.open_location(it, false, window, cx)),
+                    Next::Only => found.locations.pop().map(|it| editor.open_location(it, false, window, cx)),
+                    Next::List => {
+                        if let Some(ReferencesPicker(open)) = cx.try_global::<ReferencesPicker>().copied() {
+                            let editor = cx.entity().downgrade();
+                            window.defer(cx, move |window, cx| open(found, editor, window, cx));
+                        }
+                        Some(Task::ready(Ok(Navigated::Yes)))
+                    }
+                    Next::Nothing => {
+                        if known {
+                            show_no_usages(&buffer, position, found.called_by_library, &workspace, cx);
+                        }
+                        None
+                    }
+                }
+            })?;
+            match opened {
+                Some(opened) => opened.await,
+                None => Ok(Navigated::No),
+            }
+        })
+    }
+
+    /// Lists the places that may belong to this tab.
+    pub(crate) fn open_unsure_places(&self, window: &Window, cx: &mut Context<Self>) {
+        let unsure = self.occurrences.as_ref().and_then(|occurrences| occurrences.unsure.clone());
+        let (Some(unsure), Some(workspace)) = (unsure, self.workspace()) else {
+            return;
+        };
+        let places = locations(&unsure.places, cx);
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let mode = MultibufferSelectionMode::First;
+                Self::open_locations_in_multibuffer(workspace, places, unsure.title, false, mode, window, cx);
+            });
+        });
+    }
+}
+
+/// Says that the name at `position` isn't used.
+pub(crate) fn show_no_usages(
+    buffer: &Entity<Buffer>,
+    position: text::Anchor,
+    called_by_library: bool,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut App,
+) {
+    let snapshot = buffer.read(cx).snapshot();
+    let (range, _) = snapshot.surrounding_word(position, None);
+    let name: String = snapshot.text_for_range(range).collect();
+    show_message(no_usages(&name, called_by_library), workspace, cx);
+}
+
+fn no_usages(name: &str, called_by_library: bool) -> String {
+    let more = if called_by_library { ". It overrides a method of a library, which may call it" } else { "" };
+    format!("{name} has no usages in the project{more}")
+}
+
+pub(crate) fn show_message(message: String, workspace: &WeakEntity<Workspace>, cx: &mut App) {
+    struct NoUsages;
+    let toast = Toast::new(NotificationId::unique::<NoUsages>(), message).autohide();
+    let workspace = workspace.clone();
+    cx.defer(move |cx| {
+        workspace.update(cx, |workspace, cx| workspace.show_toast(toast, cx)).log_err();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_next_after_a_click_on_a_name() {
+        assert_eq!(next(false, 3, 0), Next::Declaration);
+        assert_eq!(next(true, 1, 0), Next::Only);
+        assert_eq!(next(true, 2, 0), Next::List);
+        // One certain place isn't all there is, and an uncertain one isn't an answer.
+        assert_eq!([next(true, 1, 1), next(true, 0, 1)], [Next::List, Next::List]);
+        assert_eq!(next(true, 0, 0), Next::Nothing);
+    }
+
+    #[test]
+    fn test_no_usages() {
+        assert_eq!(no_usages("a", false), "a has no usages in the project");
+        assert!(no_usages("run", true).ends_with("a library, which may call it"));
+    }
+
+    #[test]
+    fn test_unsure_label() {
+        assert_eq!(unsure_label(1), "1 place is uncertain");
+        assert_eq!(unsure_label(3), "3 places are uncertain");
+    }
+}

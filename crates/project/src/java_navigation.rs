@@ -33,6 +33,7 @@ use crate::LocationLink;
 use crate::Project;
 use crate::ProjectPath;
 use crate::java_index::Library;
+use crate::java_index::is_declared_name;
 
 /// What a click on a name in Java source refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,8 +726,39 @@ fn resolve_type_name(header: &Header, source: &str, name: &str) -> Vec<String> {
 const MAX_LOOKUPS: usize = 24;
 
 impl Project {
-    /// Go to definition in a Java buffer, by name resolution instead of a language server.
+    /// Go to definition in a Java buffer, without a language server. Names that can't be resolved
+    /// for certain, and those of libraries, are looked up by their text.
     pub(crate) fn java_definitions(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &Context<Self>,
+    ) -> Task<Result<Option<Vec<LocationLink>>>> {
+        let snapshot = buffer.read(cx).snapshot();
+        let Some((_, range, _)) = name_at(&snapshot.text(), position.to_offset(&snapshot)) else {
+            return Task::ready(Ok(None));
+        };
+        let origin = Location {
+            buffer: buffer.clone(),
+            range: snapshot.anchor_after(range.start)..snapshot.anchor_before(range.end),
+        };
+        let named = snapshot.syntax_ancestor(range.clone());
+        let named = named.and_then(|node| node.named_descendant_for_byte_range(range.start, range.end));
+        if named.is_some_and(is_declared_name) {
+            return Task::ready(Ok(Some(vec![LocationLink { origin: Some(origin.clone()), target: origin }])));
+        }
+        let declarations = self.java_declarations(buffer, position, cx);
+        let buffer = buffer.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(found) = declarations.await {
+                let links = found.into_iter().map(|target| LocationLink { origin: Some(origin.clone()), target });
+                return Ok(Some(links.collect()));
+            }
+            this.update(cx, |project, cx| project.java_definitions_by_text(&buffer, position, cx))?.await
+        })
+    }
+
+    fn java_definitions_by_text(
         &self,
         buffer: &Entity<Buffer>,
         position: PointUtf16,

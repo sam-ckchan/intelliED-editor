@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use editor::Editor;
 use editor::GotoDefinitionKind;
 use editor::OpenResultsIn;
+use editor::ReferencesPicker;
 use editor::actions::FindAllReferences;
 use editor::actions::GoToDeclaration;
 use editor::actions::GoToDefinition;
@@ -42,6 +43,7 @@ use picker::PickerDelegate;
 use project::Location;
 use project::LocationLink;
 use project::ProjectPath;
+use project::References;
 use rustc_hash::FxHashMap;
 use text::Anchor;
 use text::Point;
@@ -74,6 +76,17 @@ use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 
 pub fn init(cx: &mut App) {
+    cx.set_global(ReferencesPicker(|references, editor, window, cx| {
+        let Some(workspace) = editor.upgrade().and_then(|editor| editor.read(cx).workspace()) else {
+            return;
+        };
+        let matches = build_location_matches(&references, cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                LspLocationsPicker::new(LspPickerKind::References, matches, editor, None, window, cx)
+            });
+        });
+    }));
     cx.observe_new(register).detach();
 }
 
@@ -151,7 +164,7 @@ async fn run_picker_query(
     editor: &WeakEntity<Editor>,
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncWindowContext,
-) -> Option<Vec<Location>> {
+) -> Option<References> {
     let query = editor.update(cx, |editor, cx| kind.run_query(editor, cx)).ok().flatten()?;
     match query.await {
         Ok(locations) => Some(locations),
@@ -218,16 +231,16 @@ impl LspPickerKind {
 
     /// Runs the query for this kind against the active editor, returning the raw
     /// locations to populate the picker.
-    fn run_query(self, editor: &mut Editor, cx: &mut Context<Editor>) -> Option<Task<anyhow::Result<Vec<Location>>>> {
-        match self {
-            LspPickerKind::References => editor.find_all_references_locations(cx),
-            LspPickerKind::Definition => editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx),
-            LspPickerKind::Declaration => editor.definition_locations_of_kind(GotoDefinitionKind::Declaration, cx),
-            LspPickerKind::Implementation => {
-                editor.definition_locations_of_kind(GotoDefinitionKind::Implementation, cx)
-            }
-            LspPickerKind::TypeDefinition => editor.definition_locations_of_kind(GotoDefinitionKind::Type, cx),
-        }
+    fn run_query(self, editor: &mut Editor, cx: &mut Context<Editor>) -> Option<Task<anyhow::Result<References>>> {
+        let kind = match self {
+            LspPickerKind::References => return editor.find_all_references_locations(cx),
+            LspPickerKind::Definition => GotoDefinitionKind::Symbol,
+            LspPickerKind::Declaration => GotoDefinitionKind::Declaration,
+            LspPickerKind::Implementation => GotoDefinitionKind::Implementation,
+            LspPickerKind::TypeDefinition => GotoDefinitionKind::Type,
+        };
+        let locations = editor.definition_locations_of_kind(kind, cx)?;
+        Some(cx.spawn(async move |_, _| Ok(References { locations: locations.await?, ..References::default() })))
     }
 }
 
@@ -309,7 +322,8 @@ impl LspLocationsPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         let delegate = LspLocationsDelegate::new(kind, matches, editor, origin);
-        let picker = cx.new(|cx| Picker::list(delegate, window, cx));
+        // Wide enough for most lines of code.
+        let picker = cx.new(|cx| Picker::list(delegate, window, cx).initial_width(rems(50.)));
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
         });
@@ -334,6 +348,8 @@ impl Render for LspLocationsPicker {
 }
 
 struct LocationMatch {
+    /// It may not belong to the results.
+    unsure: bool,
     path: ProjectPath,
     buffer: Entity<Buffer>,
     anchor_range: Range<Anchor>,
@@ -344,12 +360,13 @@ struct LocationMatch {
     line_number: u32,
 }
 
-/// A row in the grouped display list: a non-selectable file header, a match, or
-/// a separator between file groups. `selected_index` indexes into this list.
+/// A row in the grouped display list: a non-selectable file header, a match, a
+/// separator between file groups, or the title of the uncertain ones. `selected_index` indexes into this list.
 enum Entry {
     Header(ProjectPath),
     Match(usize),
     Separator,
+    Unsure,
 }
 
 struct LspLocationsDelegate {
@@ -405,12 +422,18 @@ impl LspLocationsDelegate {
     fn rebuild_entries(&mut self) {
         let mut entries = Vec::with_capacity(self.matches.len());
         let mut last_path: Option<&ProjectPath> = None;
+        let mut unsure = false;
         let mut max_line_number = 0;
         for &match_index in &self.matches {
             let location_match = &self.all_matches[match_index];
-            if last_path != Some(&location_match.path) {
+            let unsure_start = location_match.unsure && !unsure;
+            unsure = location_match.unsure;
+            if last_path != Some(&location_match.path) || unsure_start {
                 if last_path.is_some() {
                     entries.push(Entry::Separator);
+                }
+                if unsure_start {
+                    entries.push(Entry::Unsure);
                 }
                 entries.push(Entry::Header(location_match.path.clone()));
                 last_path = Some(&location_match.path);
@@ -430,7 +453,7 @@ impl LspLocationsDelegate {
     fn selected_location_match(&self) -> Option<&LocationMatch> {
         match self.entries.get(self.selected_index)? {
             Entry::Match(match_index) => self.all_matches.get(*match_index),
-            Entry::Header(_) | Entry::Separator => None,
+            Entry::Header(_) | Entry::Separator | Entry::Unsure => None,
         }
     }
 
@@ -462,12 +485,13 @@ impl LspLocationsDelegate {
     }
 }
 
-fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch> {
+fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatch> {
     use gpui::EntityId;
     let mut snapshots: FxHashMap<EntityId, language::BufferSnapshot> = FxHashMap::default();
-    let mut matches = Vec::with_capacity(locations.len());
+    let mut matches = Vec::with_capacity(references.locations.len() + references.unsure.len());
+    let certain = references.locations.iter().map(|location| (location, false));
 
-    for location in locations {
+    for (location, unsure) in certain.chain(references.unsure.iter().map(|location| (location, true))) {
         let snapshot =
             snapshots.entry(location.buffer.entity_id()).or_insert_with(|| location.buffer.read(cx).snapshot());
 
@@ -512,6 +536,7 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
         let match_range = clamped_start.min(clamped_end)..clamped_start.max(clamped_end);
 
         matches.push(LocationMatch {
+            unsure,
             path,
             buffer: location.buffer.clone(),
             anchor_range: location.range.clone(),
@@ -525,7 +550,7 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
 
     // Group by file and order by position so the grouped display list is stable,
     // then drop exact-duplicate ranges a server may report more than once.
-    matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.range.start.cmp(&b.range.start)));
+    matches.sort_by(|a, b| (a.unsure, &a.path, a.range.start).cmp(&(b.unsure, &b.path, b.range.start)));
     matches.dedup_by(|a, b| a.path == b.path && a.range == b.range);
     matches
 }
@@ -609,6 +634,12 @@ impl PickerDelegate for LspLocationsDelegate {
             Entry::Separator => {
                 Some(div().py(DynamicSpacing::Base04.rems()).child(Divider::horizontal()).into_any_element())
             }
+            Entry::Unsure => Some(
+                div()
+                    .px_2()
+                    .child(Label::new("Uncertain: the name may mean the same thing here").color(Color::Warning))
+                    .into_any_element(),
+            ),
             Entry::Header(path) => {
                 let file_name = path.path.file_name().map(|name| name.to_string()).unwrap_or_default();
                 let directory =

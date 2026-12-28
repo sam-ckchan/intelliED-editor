@@ -14,6 +14,8 @@ pub mod image_store;
 mod java_index;
 pub mod java_navigation;
 pub mod java_rename;
+pub mod java_search;
+pub mod java_usages;
 pub mod library;
 pub mod lsp_command;
 pub mod lsp_store;
@@ -714,6 +716,18 @@ pub struct MarkupContent {
 pub struct LocationLink {
     pub origin: Option<Location>,
     pub target: Location,
+}
+
+/// Where a symbol is used.
+#[derive(Debug, Default)]
+pub struct References {
+    pub locations: Vec<Location>,
+    /// Where it may be used, but that isn't certain.
+    pub unsure: Vec<Location>,
+    /// It overrides a library's method, which the library may call.
+    pub called_by_library: bool,
+    /// Its declaration, if that is known and isn't the place that was asked about.
+    pub declaration: Option<Location>,
 }
 
 #[derive(Debug)]
@@ -1794,7 +1808,7 @@ impl Project {
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
         let position = position.to_point_utf16(buffer.read(cx));
         // Java has no language server; its names are resolved from imports and source folders.
-        if buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Java") {
+        if Self::is_java(buffer, cx) {
             return self.java_definitions(buffer, position, cx);
         }
         self.lsp_store.update(cx, |lsp_store, cx| lsp_store.definitions(buffer, position, cx))
@@ -1835,9 +1849,15 @@ impl Project {
         buffer: &Entity<Buffer>,
         position: T,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Option<Vec<Location>>>> {
+    ) -> Task<Result<Option<References>>> {
         let position = position.to_point_utf16(buffer.read(cx));
-        self.lsp_store.update(cx, |lsp_store, cx| lsp_store.references(buffer, position, cx))
+        if Self::is_java(buffer, cx) {
+            return self.java_references(buffer, position, cx);
+        }
+        let references = self.lsp_store.update(cx, |lsp_store, cx| lsp_store.references(buffer, position, cx));
+        cx.background_spawn(async move {
+            Ok(references.await?.map(|locations| References { locations, ..References::default() }))
+        })
     }
 
     pub fn document_highlights<T: ToPointUtf16>(

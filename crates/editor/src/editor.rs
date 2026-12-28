@@ -61,6 +61,7 @@ mod input;
 mod markdown_actions;
 mod navigation;
 mod occurrences;
+mod references;
 mod rename_review;
 mod rewrap;
 mod selection;
@@ -573,6 +574,7 @@ use project::Project;
 use project::ProjectItem;
 use project::ProjectPath;
 use project::ProjectTransaction;
+use project::References;
 use project::WorktreeId;
 use project::git_store::GitStoreEvent;
 use project::lsp_store::BufferSemanticTokens;
@@ -586,6 +588,7 @@ use project::project_settings::GoToDiagnosticSeverityFilter;
 use project::rename::RenameId;
 use project::rename::RenameReport;
 use rand::seq::SliceRandom;
+pub use references::ReferencesPicker;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -8193,7 +8196,7 @@ pub trait SemanticsProvider {
         buffer: &Entity<Buffer>,
         position: text::Anchor,
         cx: &mut App,
-    ) -> Option<Task<Result<Option<Vec<Location>>>>>;
+    ) -> Option<Task<Result<Option<References>>>>;
 
     fn range_for_rename(
         &self,
@@ -8252,7 +8255,7 @@ impl SemanticsProvider for WeakEntity<Project> {
         buffer: &Entity<Buffer>,
         position: text::Anchor,
         cx: &mut App,
-    ) -> Option<Task<Result<Option<Vec<Location>>>>> {
+    ) -> Option<Task<Result<Option<References>>>> {
         self.update(cx, |project, cx| project.references(buffer, position, cx)).ok()
     }
 

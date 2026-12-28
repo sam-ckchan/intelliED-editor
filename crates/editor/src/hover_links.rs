@@ -6,11 +6,11 @@ use gpui::App;
 use gpui::AsyncWindowContext;
 use gpui::Context;
 use gpui::Entity;
-use gpui::Focusable;
 use gpui::HighlightStyle;
 use gpui::Modifiers;
 use gpui::Pixels;
 use gpui::Task;
+use gpui::TaskExt as _;
 use gpui::UnderlineStyle;
 use gpui::Window;
 use gpui::px;
@@ -37,7 +37,6 @@ use crate::Anchor;
 use crate::DisplayPoint;
 use crate::Editor;
 use crate::EditorSnapshot;
-use crate::FindAllReferences;
 use crate::GotoDefinitionKind;
 use crate::HighlightKey;
 use crate::Navigated;
@@ -279,19 +278,20 @@ impl Editor {
                         } else {
                             links.retain(|link| matches!(link, HoverLink::Url(_) | HoverLink::File(_)));
                         }
-                        editor.open_clicked_links(kind, links, origin, split, window, cx);
+                        editor.open_clicked_links(kind, position, links, origin, split, window, cx);
                     })
                     .ok();
             })
             .detach();
         } else {
-            self.open_clicked_links(kind, links, origin, split, window, cx);
+            self.open_clicked_links(kind, position, links, origin, split, window, cx);
         }
     }
 
     fn open_clicked_links(
         &mut self,
         kind: GotoDefinitionKind,
+        position: Anchor,
         links: Vec<HoverLink>,
         origin: Option<NavigationEntry>,
         split: bool,
@@ -303,16 +303,13 @@ impl Editor {
             if navigation.await.log_err().unwrap_or(Navigated::No) == Navigated::Yes {
                 return;
             }
-            let focus_handle = editor
-                .read_with(cx, |editor, cx| editor.lsp_data_enabled().then(|| editor.focus_handle(cx)))
-                .ok()
-                .flatten();
-            if let Some(focus_handle) = focus_handle {
-                cx.update(|window, cx| {
-                    focus_handle.dispatch_action(&FindAllReferences::default(), window, cx);
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    if editor.lsp_data_enabled() {
+                        editor.go_to_usages(position, window, cx).detach_and_log_err(cx);
+                    }
                 })
                 .ok();
-            }
         })
         .detach();
     }

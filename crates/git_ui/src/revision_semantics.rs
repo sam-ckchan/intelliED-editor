@@ -40,6 +40,7 @@ use project::LocationLink;
 use project::Project;
 use project::ProjectPath;
 use project::ProjectTransaction;
+use project::References;
 use project::Symbol;
 use project::git_store::Repository;
 use project::lsp_store::BufferSemanticTokens;
@@ -204,14 +205,14 @@ async fn references_at_live_line(
     revision: BufferSnapshot,
     point: Point,
     cx: &AsyncApp,
-) -> Result<Option<Vec<Location>>> {
+) -> Result<Option<References>> {
     let Some((live_buffer, live_anchor, _)) = live_position(live_buffer, &revision, point, cx).await? else {
         return Ok(None);
     };
     let Some(task) = cx.update(|cx| project.references(&live_buffer, live_anchor, cx)) else {
         return Ok(None);
     };
-    Ok(task.await?.filter(|locations| !locations.is_empty()))
+    Ok(task.await?.filter(|found| !found.locations.is_empty() || !found.unsure.is_empty()))
 }
 
 /// References of the one project symbol named like the word at `point`. With
@@ -223,7 +224,7 @@ async fn references_by_name(
     revision: BufferSnapshot,
     point: Point,
     cx: &mut AsyncApp,
-) -> Result<Option<Vec<Location>>> {
+) -> Result<Option<References>> {
     let links = definitions_by_name(project.clone(), live_path, revision_buffer, revision, point, cx).await?;
     let Some([link]) = links.as_deref() else {
         return Ok(None);
@@ -386,7 +387,7 @@ impl SemanticsProvider for RevisionSemanticsProvider {
         buffer: &Entity<Buffer>,
         position: Anchor,
         cx: &mut App,
-    ) -> Option<Task<Result<Option<Vec<Location>>>>> {
+    ) -> Option<Task<Result<Option<References>>>> {
         let revision = buffer.read(cx).snapshot();
         let point = position.to_point(&revision);
         let live_path = self.live_path(buffer, cx);

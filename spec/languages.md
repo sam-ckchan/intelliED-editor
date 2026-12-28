@@ -292,6 +292,18 @@
     `value`, keywords and invalid names, and names that would clash or change what another name refers to. The plan is
     checked by resolving all touched names again as if it were made.
   - Strings, other comments and files that aren't Java stay as they are.
+- Usages (`alt-f7`) open in the references tab (`editor.md`), from a declaration or a usage. Java needs no language
+  server for it (`project::java_usages`); it reads the source as the rename does and keeps nothing in memory.
+  - It covers methods, classes, fields, constructors, enum constants, record components, parameters, local variables
+    and type parameters. The declaration itself, imports and comments aren't usages.
+  - A method's usages include calls through the interface or superclass methods it overrides or implements, as in
+    IntelliJ, not calls to the methods that override it. A class's usages include `new`; a constructor's are its calls,
+    with `this(…)` and `super(…)`.
+  - Places that can't be resolved for certain are never mixed in: the tab has a yellow "3 places are uncertain" that
+    lists them in their own tab, and the list below shows them in a group of their own.
+  - No usages is said in a toast, which adds when the method overrides a library's, as the library may call it.
+- Go to definition (cmd-click, `cmd-b`) on the name of a declaration goes to its usages, in every language: one is
+  jumped to, several show in a list at the caret, none says so. A plain click only places the caret.
 - External library sources (e.g. dependency crates) open as library worktrees,
   see "External libraries" in `project-panel.md`. Each language recognizes its
   own library paths through a `LibraryProvider` registered by the `languages`
@@ -315,8 +327,9 @@
 - Structure comes from `outline.scm` (`document_symbols` off): types, fields
   (one row per declarator), enum constants, and methods / constructors shown
   with their whole parameter list, `handle(List<String> ids, int retries)`.
-- Go to definition (cmd-click, cmd-hover underline) resolves names without a
-  server (`project::java_navigation`), from the `package` / `import` lines:
+- Go to definition (cmd-click, cmd-hover underline) needs no server. The resolver of rename and usages answers first,
+  chained calls and overloads included, when it is certain and the target is in the project. Everything else is
+  looked up by name (`project::java_navigation`), from the `package` / `import` lines:
   explicit imports, nested types (`Outer.Inner`, an import of a nested type),
   types declared in the same file, the same package, then wildcard imports and
   `java.lang`. `Type.member` and static imports resolve the member (method,
@@ -337,7 +350,7 @@
   - A member not declared in its type is looked up in what the type extends
     or implements (`Enum` and `Record` included), resolved with that file's
     imports, nearest first (at most 24 types visited), and last in `Object`.
-    Chained calls (`a.b().c()`) are not resolved: they need type inference.
+    Chained calls (`a.b().c()`) are not resolved here.
   - A fully qualified name is looked up as `<package path>/<Class>.java` under
     every project `src/<set>/java` folder (found in the worktrees, the file
     checked on disk since deep folders outside a git repository are scanned

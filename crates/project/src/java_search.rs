@@ -1,0 +1,706 @@
+//! Reads the project's Java files for a search and tells what a name means at every place in them.
+//! Rename and find usages build on it.
+
+use std::ops::Range;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use anyhow::Context as _;
+use anyhow::Result;
+use anyhow::bail;
+use gpui::App;
+use gpui::AsyncApp;
+use gpui::Entity;
+use gpui::WeakEntity;
+use language::Buffer;
+use language::ToOffset as _;
+use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
+use text::Anchor;
+use tree_sitter::Node;
+
+use crate::Project;
+use crate::ProjectPath;
+use crate::java_index::FileId;
+use crate::java_index::Index;
+use crate::java_index::Library;
+use crate::java_index::MethodId;
+use crate::java_index::Res;
+use crate::java_index::Sources;
+use crate::java_index::Sure;
+use crate::java_index::TypeId;
+use crate::java_index::constructor_call;
+use crate::java_index::field;
+use crate::java_index::kids;
+use crate::java_index::node_at;
+use crate::java_index::read_source;
+use crate::java_navigation::library_sources;
+
+/// The resolver follows an expression's structure, which nests deeply in long call chains. The
+/// memory is only used when touched.
+const STACK_SIZE: usize = 256 << 20;
+const MAX_WORKERS: usize = 8;
+
+/// What a search reads.
+pub(crate) struct JavaQuery {
+    pub(crate) path: PathBuf,
+    pub(crate) offset: usize,
+    /// Every Java file of the project.
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) gradle_files: Vec<PathBuf>,
+    pub(crate) roots: Vec<PathBuf>,
+    /// Texts of open files with unsaved changes.
+    pub(crate) unsaved: HashMap<PathBuf, String>,
+    pub(crate) library: Library,
+}
+
+/// The name at the caret.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NameAtCaret {
+    pub(crate) name: String,
+    pub(crate) range: Range<usize>,
+}
+
+/// Places in the open buffers.
+pub type Places = Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>;
+
+/// A declaration by its file and the offset of its name.
+pub(crate) type Place = (String, usize);
+
+/// The project's files, and where the names that matter to a search are.
+pub(crate) struct Scan {
+    pub(crate) sources: Sources,
+    /// Files by the searched names that they contain.
+    pub(crate) with: HashMap<String, Vec<String>>,
+    /// Files that extend, implement or instantiate a type, by its simple name.
+    pub(crate) heirs: HashMap<String, Vec<String>>,
+}
+
+impl Scan {
+    pub(crate) fn with(&self, name: &str) -> &[String] {
+        self.with.get(name).map_or(&[], |files| &files[..])
+    }
+}
+
+/// The role of a name in the code, as far as its syntax tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Type,
+    /// The number of arguments, if it is a call.
+    Method(Option<usize>),
+    Variable,
+    /// A call of a constructor, with the number of arguments.
+    Constructor(Option<usize>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Meaning {
+    Places(Vec<Place>, Sure),
+    Library,
+    Unknown,
+    Other,
+}
+
+pub(crate) struct Occurrence {
+    /// Which of the searched names it is.
+    pub(crate) name: usize,
+    pub(crate) range: Range<usize>,
+    pub(crate) role: Role,
+    pub(crate) meaning: Meaning,
+    /// In an import or a constructor's declaration.
+    pub(crate) only_named: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolKind {
+    Type,
+    Method,
+    Constructor,
+    Field,
+    /// A record's component is a field and a method.
+    Component,
+    Local,
+    TypeParameter,
+}
+
+impl Project {
+    pub fn is_java(buffer: &Entity<Buffer>, cx: &App) -> bool {
+        buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Java")
+    }
+
+    /// `None` for a file outside the project's folders. The query is made on the thread that uses it, as
+    /// going through all files takes a while.
+    pub(crate) fn java_query(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        cx: &App,
+    ) -> Option<impl FnOnce() -> JavaQuery + Send + use<>> {
+        let path_of = |buffer: &Buffer| {
+            let path = ProjectPath::from_file(buffer.file()?.as_ref(), cx);
+            self.absolute_path(&path, cx)
+        };
+        let worktrees: Vec<_> = self.visible_worktrees(cx).map(|worktree| worktree.read(cx).snapshot()).collect();
+        let roots: Vec<PathBuf> = worktrees.iter().map(|worktree| worktree.abs_path().to_path_buf()).collect();
+        let path = path_of(buffer.read(cx)).filter(|path| roots.iter().any(|root| path.starts_with(root)))?;
+        let offset = position.to_offset(&buffer.read(cx).snapshot());
+        let open = self.buffer_store.read(cx).buffers().map(|buffer| buffer.read(cx));
+        let unsaved = open.filter(|open| open.is_dirty() || open.has_conflict());
+        let unsaved = unsaved.filter_map(|open| Some((path_of(open)?, open.text())));
+        let unsaved = unsaved.filter(|(path, _)| path.extension().is_some_and(|extension| extension == "java"));
+        let unsaved = unsaved.collect();
+        Some(move || {
+            let mut files = Vec::new();
+            let mut gradle_files = Vec::new();
+            for worktree in &worktrees {
+                for entry in worktree.files(false, 0) {
+                    let name = entry.path.file_name().unwrap_or_default();
+                    if name.ends_with(".java") {
+                        files.push(worktree.absolutize(&entry.path));
+                    } else if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
+                        gradle_files.push(worktree.absolutize(&entry.path));
+                    }
+                }
+            }
+            if !files.contains(&path) {
+                files.push(path.clone());
+            }
+            let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
+            let library = library_sources(parents, roots.clone());
+            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library }
+        })
+    }
+
+    /// Opens the files of `found` and marks the places in them. One of `names` has to be there still.
+    pub(crate) async fn open_java_places(
+        this: &WeakEntity<Self>,
+        found: Vec<(PathBuf, Vec<Range<usize>>)>,
+        names: &[&str],
+        cx: &mut AsyncApp,
+    ) -> Result<Places> {
+        let mut opened = Places::new();
+        for (path, ranges) in found {
+            let buffer = this.update(cx, |project, cx| project.open_local_buffer(&path, cx))?.await?;
+            let ranges = buffer.read_with(cx, |buffer, _| {
+                let anchored = ranges.into_iter().map(|range| {
+                    let end = range.end.min(buffer.len());
+                    let range = buffer.anchor_after(range.start.min(end))..buffer.anchor_before(end);
+                    names.iter().any(|name| has_text(buffer, &range, name)).then_some(range)
+                });
+                anchored.collect::<Option<Vec<_>>>()
+            });
+            let ranges = ranges.with_context(|| format!("{} was changed meanwhile. Try again", path.display()))?;
+            opened.push((buffer, ranges));
+        }
+        Ok(opened)
+    }
+}
+
+pub(crate) fn has_text(buffer: &Buffer, range: &Range<Anchor>, text: &str) -> bool {
+    buffer.text_for_range(range.clone()).collect::<String>() == text
+}
+
+pub(crate) fn with_deep_stack<T: Send>(run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, run)?;
+        thread.join().unwrap_or_else(|_| bail!("The search through the Java code failed. Nothing was changed"))
+    })
+}
+
+// ---- names
+
+const KEYWORDS: [&str; 54] = [
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "_",
+];
+pub(crate) fn check_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let starts = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
+    if !starts || !chars.all(is_name_char) {
+        bail!("{name:?} is not a valid Java name");
+    }
+    if KEYWORDS.contains(&name) {
+        bail!("{name} is a Java keyword");
+    }
+    Ok(())
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Where `word` is in `source` as a whole word.
+pub(crate) fn words<'s>(source: &'s str, word: &'s str) -> impl Iterator<Item = usize> + 's {
+    source.match_indices(word).map(|(at, _)| at).filter(move |at| {
+        !source[..*at].chars().next_back().is_some_and(is_name_char)
+            && !source[at + word.len()..].chars().next().is_some_and(is_name_char)
+    })
+}
+
+/// The names and keywords in `source`, with their offsets.
+fn all_words(source: &str) -> impl Iterator<Item = (usize, &str)> {
+    let words = source.split(|c| !is_name_char(c)).filter(|word| !word.is_empty());
+    words.map(|word| (word.as_ptr() as usize - source.as_ptr() as usize, word))
+}
+
+pub(crate) fn name_at_caret(query: &JavaQuery) -> Option<NameAtCaret> {
+    let source = read(query, &query.path)?;
+    let before = source.get(..query.offset).unwrap_or(&source);
+    let start = before.len() - before.chars().rev().take_while(|c| is_name_char(*c)).map(char::len_utf8).sum::<usize>();
+    let name: String = source[start..].chars().take_while(|c| is_name_char(*c)).collect();
+    check_name(&name).ok()?;
+    Some(NameAtCaret { range: start..start + name.len(), name })
+}
+
+pub(crate) fn short(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub(crate) fn directory(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+// ---- reading the project
+
+pub(crate) fn read(query: &JavaQuery, path: &Path) -> Option<String> {
+    query.unsaved.get(path).cloned().or_else(|| read_source(path))
+}
+
+/// The package that a source file is in.
+pub(crate) fn package_of(source: &str) -> &str {
+    for line in source.lines().map(str::trim_start) {
+        if let Some(name) = line.strip_prefix("package ") {
+            return name.split(';').next().unwrap_or_default().trim();
+        }
+        if line.starts_with("import ") || line.contains('{') {
+            break;
+        }
+    }
+    ""
+}
+
+/// The simple names after `extends`, `implements` and `new`: which types a file may inherit from.
+pub(crate) fn inherited_names(source: &str) -> HashSet<&str> {
+    let mut names = HashSet::default();
+    for keyword in ["extends", "implements"] {
+        for at in words(source, keyword) {
+            let list = &source[at + keyword.len()..];
+            let end = list.find(['{', ';', ')']).unwrap_or(list.len());
+            names.extend(list[..end].split(|c| !is_name_char(c)).filter(|name| !name.is_empty()));
+        }
+    }
+    for at in words(source, "new") {
+        let created = source[at + 3..].trim_start();
+        let end = created.find(|c| !is_name_char(c) && c != '.').unwrap_or(created.len());
+        names.extend(created[..end].rsplit('.').next());
+    }
+    names
+}
+
+/// The modules that each module's build file names, and theirs.
+pub(crate) fn dependencies(query: &JavaQuery) -> HashMap<String, HashSet<String>> {
+    let mut direct: HashMap<String, HashSet<String>> = HashMap::default();
+    for path in &query.gradle_files {
+        let Some(root) = query.roots.iter().find(|root| path.starts_with(root)) else {
+            continue;
+        };
+        let (Some(module), Some(build)) = (path.parent(), read(query, path)) else {
+            continue;
+        };
+        let named = build.split("project(").skip(1).filter_map(|call| call.split(['"', '\'']).nth(1));
+        let named = named.map(|name| root.join(name.trim_start_matches(':').replace(':', "/")));
+        let all = direct.entry(module.to_string_lossy().into_owned()).or_default();
+        all.extend(named.map(|path| path.to_string_lossy().into_owned()));
+    }
+    let mut all = direct.clone();
+    for modules in all.values_mut() {
+        let mut queue: Vec<_> = modules.iter().cloned().collect();
+        while let Some(module) = queue.pop() {
+            for next in direct.get(&module).into_iter().flatten() {
+                if modules.insert(next.clone()) {
+                    queue.push(next.clone());
+                }
+            }
+        }
+    }
+    all
+}
+
+pub(crate) fn scan(query: &JavaQuery, names: &HashSet<&str>) -> Scan {
+    let next = AtomicUsize::new(0);
+    let scan = Mutex::new(Scan {
+        sources: Sources {
+            project: HashMap::default(),
+            unsaved: query
+                .unsaved
+                .iter()
+                .map(|(path, text)| (path.to_string_lossy().into_owned(), text.clone()))
+                .collect(),
+            dependencies: dependencies(query),
+            library: query.library.clone(),
+        },
+        with: HashMap::default(),
+        heirs: HashMap::default(),
+    });
+    std::thread::scope(|scope| {
+        for _ in 0..MAX_WORKERS {
+            scope.spawn(|| {
+                while let Some(path) = query.files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(source) = read(query, path) else {
+                        continue;
+                    };
+                    let package = package_of(&source).replace('.', "/");
+                    let name = path.to_string_lossy().into_owned();
+                    let relative = format!("{package}{}{}", if package.is_empty() { "" } else { "/" }, short(&name));
+                    let present: HashSet<&str> =
+                        all_words(&source).filter_map(|(_, word)| names.get(word)).copied().collect();
+                    let inherited = inherited_names(&source);
+                    let mut scan = scan.lock().unwrap_or_else(|error| error.into_inner());
+                    scan.sources.project.entry(relative).or_default().push(name.clone());
+                    for present in present {
+                        scan.with.entry(present.to_string()).or_default().push(name.clone());
+                    }
+                    for inherited in inherited {
+                        scan.heirs.entry(inherited.to_string()).or_default().push(name.clone());
+                    }
+                }
+            });
+        }
+    });
+    let mut scan = scan.into_inner().unwrap_or_else(|error| error.into_inner());
+    scan.sources.project.values_mut().for_each(|paths| paths.sort());
+    scan
+}
+
+pub(crate) fn file_of(index: &Index, id: TypeId) -> String {
+    index.files[index.types[id].file].path.clone()
+}
+
+pub(crate) fn accessor(index: &Index, owner: TypeId, name: &str) -> Option<MethodId> {
+    let methods = &index.types[owner].methods;
+    let method = methods.iter().position(|method| method.name == name && !method.ctor && method.params.is_empty())?;
+    Some((owner, method))
+}
+
+/// `owner` and every project type below it.
+pub(crate) fn heirs(index: &mut Index, scan: &Scan, owner: TypeId) -> Vec<TypeId> {
+    let mut found = vec![owner];
+    let mut next = 0;
+    while let Some(id) = found.get(next).copied() {
+        next += 1;
+        let (name, own_file) = (index.types[id].name.clone(), file_of(index, id));
+        for path in scan.heirs.get(&name).into_iter().flatten().chain([&own_file]) {
+            let Some(file) = index.load(path, true) else {
+                continue;
+            };
+            for candidate in index.files[file].types.clone() {
+                if !found.contains(&candidate) && index.extends(candidate, id) {
+                    found.push(candidate);
+                }
+            }
+        }
+    }
+    found
+}
+
+// ---- what names mean
+
+pub(crate) fn role(node: Node) -> Role {
+    let Some(parent) = node.parent() else {
+        return Role::Variable;
+    };
+    let is = |name: &str| field(parent, name).is_some_and(|child| child.id() == node.id());
+    match parent.kind() {
+        "method_invocation" if is("name") => {
+            Role::Method(field(parent, "arguments").map(|arguments| kids(arguments).len()))
+        }
+        "method_reference" if kids(parent).first().is_none_or(|first| first.id() != node.id()) => Role::Method(None),
+        "element_value_pair" if is("key") => Role::Method(None),
+        _ if node.kind() == "type_identifier" => Role::Type,
+        _ => Role::Variable,
+    }
+}
+
+/// What `names` mean at every place in the code of `files`. With `constructors`, calls of them are
+/// found too, besides the class that they name.
+pub(crate) fn occurrences(
+    sources: &Sources,
+    files: &[String],
+    names: &[&str],
+    constructors: bool,
+) -> Vec<(String, Vec<Occurrence>)> {
+    let numbers: HashMap<&str, usize> = names.iter().enumerate().map(|(number, name)| (*name, number)).collect();
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    let work = || {
+        let mut index = Index::new(sources);
+        while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Some(file) = index.load(path, true) else {
+                continue;
+            };
+            let parsed = index.files[file].clone();
+            let mut all = Vec::new();
+            for (at, word) in all_words(&parsed.text) {
+                let Some(name) = numbers.get(word).copied() else {
+                    continue;
+                };
+                let node = node_at(&parsed, at);
+                let range = at..at + word.len();
+                if constructors && let Some((call, arguments)) = constructor_call(node) {
+                    let ambiguous = index.ambiguous.len();
+                    let found = index.constructor(file, call);
+                    let meaning = meaning(&index, file, ambiguous, found);
+                    let role = Role::Constructor(arguments);
+                    all.push(Occurrence { name, range: range.clone(), role, meaning, only_named: false });
+                }
+                if !matches!(node.kind(), "identifier" | "type_identifier") {
+                    continue;
+                }
+                let ambiguous = index.ambiguous.len();
+                let found = index.resolve(file, at);
+                let meaning = meaning(&index, file, ambiguous, found);
+                all.push(Occurrence { name, range, role: role(node), meaning, only_named: is_only_named(node) });
+            }
+            found.lock().unwrap_or_else(|error| error.into_inner()).push((path.clone(), all));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..MAX_WORKERS.min(files.len().div_ceil(8)) {
+            let spawned = std::thread::Builder::new().stack_size(STACK_SIZE).spawn_scoped(scope, work);
+            if spawned.is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    found.into_inner().unwrap_or_else(|error| error.into_inner())
+}
+
+/// `ambiguous`: how many ambiguous package paths there were before the name was resolved.
+fn meaning(index: &Index, file: FileId, ambiguous: usize, found: Res) -> Meaning {
+    match found {
+        Res::Sym(found, sure) => {
+            let places = found.iter().map(|(file, at)| (index.files[*file].path.clone(), *at));
+            let mut places: Vec<_> = places.collect();
+            places.sort();
+            places.dedup();
+            Meaning::Places(places, sure)
+        }
+        Res::Lib if index.ambiguous.len() > ambiguous || index.is_ambiguous(file) => Meaning::Unknown,
+        Res::Lib => Meaning::Library,
+        Res::Unknown => Meaning::Unknown,
+        Res::Other => Meaning::Other,
+    }
+}
+
+fn is_only_named(node: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(outer) = parent.filter(|parent| parent.kind() == "scoped_identifier") {
+        parent = outer.parent();
+    }
+    parent.is_some_and(|parent| match parent.kind() {
+        "import_declaration" => true,
+        "constructor_declaration" | "compact_constructor_declaration" => {
+            field(parent, "name").is_some_and(|name| name.id() == node.id())
+        }
+        _ => false,
+    })
+}
+
+pub(crate) enum Belongs {
+    Yes,
+    Maybe,
+    No,
+    /// One name for the searched declaration and for others.
+    Shared,
+}
+
+/// Whether a place means a symbol that is declared at `places`. `arities`: the numbers of
+/// parameters of its methods, with `true` for a variable number.
+pub(crate) fn belongs(
+    kind: SymbolKind,
+    places: &HashSet<Place>,
+    arities: &[(usize, bool)],
+    role: Role,
+    meaning: &Meaning,
+) -> Belongs {
+    let fits = |arguments: Option<usize>| {
+        arguments.is_none_or(|arguments| {
+            arities.iter().any(|(count, varargs)| arguments == *count || *varargs && arguments + 1 >= *count)
+        })
+    };
+    let could_be = match (kind, role) {
+        (SymbolKind::Local | SymbolKind::TypeParameter, _) => false,
+        (SymbolKind::Type, Role::Type) | (SymbolKind::Field | SymbolKind::Component, Role::Variable) => true,
+        // `Name.member`: a variable or a type.
+        (SymbolKind::Type, Role::Variable) => true,
+        (SymbolKind::Method | SymbolKind::Component, Role::Method(arguments)) => fits(arguments),
+        (SymbolKind::Constructor, Role::Constructor(arguments)) => fits(arguments),
+        _ => false,
+    };
+    match meaning {
+        Meaning::Places(found, sure) => {
+            let own = found.iter().filter(|place| places.contains(*place)).count();
+            match sure {
+                _ if own == 0 => Belongs::No,
+                Sure::All if own < found.len() => Belongs::Shared,
+                Sure::All | Sure::OneOf if own == found.len() => Belongs::Yes,
+                _ => Belongs::Maybe,
+            }
+        }
+        Meaning::Unknown if could_be => Belongs::Maybe,
+        _ => Belongs::No,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const LIBRARY: [(&str, &str); 10] = [
+        (
+            "java/lang/Object.java",
+            "package java.lang; public class Object { public String toString() { return null; } public boolean equals(Object o) { return true; } }",
+        ),
+        ("java/lang/String.java", "package java.lang; public final class String { public int length() { return 0; } }"),
+        ("java/lang/Integer.java", "package java.lang; public final class Integer { }"),
+        ("java/lang/Override.java", "package java.lang; public @interface Override { }"),
+        (
+            "java/lang/Enum.java",
+            "package java.lang; public abstract class Enum<E extends Enum<E>> { public final String name() { return null; } }",
+        ),
+        ("java/lang/Record.java", "package java.lang; public abstract class Record { }"),
+        ("java/lang/Runnable.java", "package java.lang; public interface Runnable { void run(); }"),
+        (
+            "java/util/List.java",
+            "package java.util; public interface List<E> { E get(int i); void forEach(java.util.function.Consumer<E> c); <R> List<R> map(java.util.function.Function<E, R> f); }",
+        ),
+        (
+            "java/util/function/Consumer.java",
+            "package java.util.function; public interface Consumer<T> { void accept(T t); }",
+        ),
+        (
+            "java/util/function/Function.java",
+            "package java.util.function; public interface Function<T, R> { R apply(T t); }",
+        ),
+    ];
+
+    /// Writes a project and asks about what `^` is in front of.
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    pub(crate) fn project(files: &[(&str, &str)]) -> Result<(tempfile::TempDir, JavaQuery)> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("project");
+        let library = directory.path().join("library");
+        for (path, source) in LIBRARY {
+            std::fs::create_dir_all(library.join(path).parent().unwrap())?;
+            std::fs::write(library.join(path), source)?;
+        }
+        let mut caret = None;
+        for (path, source) in files {
+            std::fs::create_dir_all(root.join(path).parent().unwrap())?;
+            if let Some(at) = source.find('^') {
+                caret = Some((root.join(path), at));
+            }
+            std::fs::write(root.join(path), source.replacen('^', "", 1))?;
+        }
+        let (path, offset) = caret.context("no caret")?;
+        let all = |extension: &str| {
+            files
+                .iter()
+                .map(|(path, _)| root.join(path))
+                .filter(|path| path.extension().unwrap() == extension)
+                .collect()
+        };
+        let query = JavaQuery {
+            path,
+            offset,
+            files: all("java"),
+            gradle_files: all("gradle"),
+            roots: vec![root],
+            unsaved: HashMap::default(),
+            library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
+        };
+        Ok((directory, query))
+    }
+
+    #[test]
+    fn test_words() {
+        assert_eq!(words("a ab a_b $a a.a", "a").collect::<Vec<_>>(), [0, 12, 14]);
+    }
+
+    #[test]
+    fn test_package_of() {
+        assert_eq!(package_of("// x\npackage a.b;\nimport c;"), "a.b");
+        assert_eq!(package_of("import c;\nclass A {}"), "");
+    }
+
+    #[test]
+    fn test_inherited_names() {
+        let names =
+            inherited_names("class A<T extends X> extends b.B<C> implements D, E { Object o = new f.F() {}; G g; }");
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["B", "C", "D", "E", "F", "X", "b", "extends", "implements"]);
+    }
+
+    #[test]
+    fn test_all_words() {
+        let words: Vec<_> = all_words("a.é(b_1, $c)").collect();
+        assert_eq!(words, [(0, "a"), (2, "é"), (5, "b_1"), (10, "$c")]);
+    }
+}

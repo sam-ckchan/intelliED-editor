@@ -69,8 +69,8 @@
   - Search: starts with no options set, searches as you type, wraps around,
     no smartcase, and the status bar search button is always shown. Search
     seeds its query from the word under the cursor.
-  - Navigation: go to definition falls back to find all references when it
-    finds nothing, and centers the target. Results open in a multibuffer
+  - Navigation: go to definition shows the usages when it finds nothing else
+    than the name itself, and centers the target. Results open in a multibuffer
     unless the action asks for the picker (`open_results_in`).
   - LSP: diagnostics down to hints; inline code actions; document colors as
     inlays only; document links on.

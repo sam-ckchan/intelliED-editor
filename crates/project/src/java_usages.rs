@@ -1,0 +1,637 @@
+//! Find usages for Java without a language server, on `java_index`. Usages that aren't certain are
+//! kept apart.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use gpui::AppContext as _;
+use gpui::Context;
+use gpui::Entity;
+use gpui::Task;
+use language::Buffer;
+use language::Location;
+use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
+use text::PointUtf16;
+use util::ResultExt as _;
+
+use crate::Project;
+use crate::References;
+use crate::java_index::FileId;
+use crate::java_index::Gap;
+use crate::java_index::Index;
+use crate::java_index::Kind;
+use crate::java_index::MethodId;
+use crate::java_index::Res;
+use crate::java_index::Sources;
+use crate::java_index::Sure;
+use crate::java_index::TypeId;
+use crate::java_index::constructor_call;
+use crate::java_index::field;
+use crate::java_index::node_at;
+use crate::java_search::Belongs;
+use crate::java_search::JavaQuery;
+use crate::java_search::Place;
+use crate::java_search::Role;
+use crate::java_search::Scan;
+use crate::java_search::SymbolKind;
+use crate::java_search::accessor;
+use crate::java_search::belongs;
+use crate::java_search::dependencies;
+use crate::java_search::heirs;
+use crate::java_search::name_at_caret;
+use crate::java_search::occurrences;
+use crate::java_search::scan;
+use crate::java_search::with_deep_stack;
+
+type Ranges = Vec<(PathBuf, Vec<Range<usize>>)>;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Found {
+    name: String,
+    declaration: Option<Place>,
+    usages: Ranges,
+    unsure: Ranges,
+    called_by_library: bool,
+}
+
+/// What usages are searched of.
+struct Target {
+    kind: SymbolKind,
+    /// The declaration. For a method also those that it overrides: calls of them may run it.
+    places: HashSet<Place>,
+    arities: Vec<(usize, bool)>,
+    names: Vec<String>,
+    /// The only file that can have usages.
+    file: Option<String>,
+    /// It overrides a library's method, so there may be more calls than are found.
+    called_by_library: bool,
+}
+
+impl Project {
+    /// What the name at `position` is declared as in the project, if that is certain.
+    pub(crate) fn java_declarations(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &Context<Self>,
+    ) -> Task<Option<Vec<Location>>> {
+        let position = buffer.read(cx).anchor_before(position);
+        let Some(query) = self.java_query(buffer, position, cx) else {
+            return Task::ready(None);
+        };
+        let found = cx.background_spawn(async move { with_deep_stack(|| Ok(declarations(&query()))) });
+        cx.spawn(async move |this, cx| {
+            let (name, places) = found.await.log_err()??;
+            let opened = Self::open_java_places(&this, places, &[&name], cx).await.log_err()?;
+            let all = opened.into_iter().flat_map(|(buffer, ranges)| {
+                ranges.into_iter().map(move |range| Location { buffer: buffer.clone(), range })
+            });
+            Some(all.collect())
+        })
+    }
+
+    /// The usages of the name at `position`. The declaration, imports and comments aren't usages.
+    pub(crate) fn java_references(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &Context<Self>,
+    ) -> Task<Result<Option<References>>> {
+        let position = buffer.read(cx).anchor_before(position);
+        let Some(query) = self.java_query(buffer, position, cx) else {
+            return Task::ready(Err(anyhow!("Usages are only found for names in files of the project")));
+        };
+        let found = cx.background_spawn(async move { with_deep_stack(|| find(&query())) });
+        cx.spawn(async move |this, cx| {
+            let Found { name, declaration, usages, unsure, called_by_library } = found.await?;
+            let names = [name.as_str(), "this", "super"];
+            let declaration = declaration.map(|(path, at)| (PathBuf::from(path), vec![at..at + name.len()]));
+            let mut opened: [Vec<Location>; 3] = Default::default();
+            for (places, opened) in [declaration.into_iter().collect(), usages, unsure].into_iter().zip(&mut opened) {
+                for (buffer, ranges) in Self::open_java_places(&this, places, &names, cx).await? {
+                    opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }));
+                }
+            }
+            let [declaration, locations, unsure] = opened;
+            let declaration = declaration.into_iter().next();
+            Ok(Some(References { locations, unsure, called_by_library, declaration }))
+        })
+    }
+}
+
+/// The declarations that the name at the caret certainly means, all of them in the project.
+fn declarations(query: &JavaQuery) -> Option<(String, Ranges)> {
+    let name = name_at_caret(query)?;
+    let text = |path: &PathBuf| path.to_string_lossy().into_owned();
+    let mut project: HashMap<String, Vec<String>> = HashMap::default();
+    for path in query.files.iter().map(text) {
+        if let Some(relative) = package_path(&path) {
+            project.entry(relative.to_string()).or_default().push(path.clone());
+        }
+    }
+    let sources = Sources {
+        project,
+        unsaved: query.unsaved.iter().map(|(path, source)| (text(path), source.clone())).collect(),
+        dependencies: dependencies(query),
+        library: query.library.clone(),
+    };
+    let mut index = Index::new(&sources);
+    let file = index.load(&text(&query.path), true)?;
+    let found = declarations_at(&mut index, file, name.range.start, &name.name).ok()?;
+    let places = found.into_iter().map(|(_, (file, at))| (index.files[file].path.clone(), at..at + name.name.len()));
+    let places = by_file(places.collect());
+    Some((name.name, places))
+}
+
+/// `a/b/C.java`, from the source folder that Gradle projects have: `src/<set>/java`.
+fn package_path(path: &str) -> Option<&str> {
+    let (_, set) = path.rsplit_once("/src/")?;
+    let (_, source) = set.split_once('/')?;
+    source.strip_prefix("java/")
+}
+
+/// Reads files, so not for the main thread.
+fn find(query: &JavaQuery) -> Result<Found> {
+    let start = name_at_caret(query).context("There is no name to find usages of at the caret")?;
+    let name = start.name;
+    let scan = scan(query, &HashSet::from_iter([name.as_str()]));
+    let mut index = Index::new(&scan.sources);
+    let path = query.path.to_string_lossy().into_owned();
+    let file = index.load(&path, true).context("This file can't be read")?;
+    let mut heirs_of = HashMap::default();
+    let declared = declarations_at(&mut index, file, start.range.start, &name)?;
+    let mut targets = Vec::new();
+    for symbol in &declared {
+        targets.push(target(&mut index, &scan, &mut heirs_of, &name, *symbol));
+    }
+    let on_declaration = declared.iter().any(|(_, symbol)| *symbol == (file, start.range.start));
+    let declaration = (!on_declaration).then(|| {
+        let (_, (file, at)) = declared[0];
+        (index.files[file].path.clone(), at)
+    });
+    drop(index);
+    let mut usages = Vec::new();
+    let mut unsure = Vec::new();
+    for found in search(&scan.sources, &scan.with, &targets) {
+        usages.extend(found.usages);
+        unsure.extend(found.unsure);
+    }
+    unsure.retain(|place| !usages.contains(place));
+    let called_by_library = targets.iter().any(|target| target.called_by_library);
+    Ok(Found { name, declaration, usages: by_file(usages), unsure: by_file(unsure), called_by_library })
+}
+
+fn by_file(mut places: Vec<(String, Range<usize>)>) -> Ranges {
+    places.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
+    places.dedup();
+    let mut files: Ranges = Vec::new();
+    for (path, range) in places {
+        match files.last_mut().filter(|(last, _)| last.as_os_str() == path.as_str()) {
+            Some((_, ranges)) => ranges.push(range),
+            None => files.push((path.into(), vec![range])),
+        }
+    }
+    files
+}
+
+type Declared = (Option<SymbolKind>, (FileId, usize));
+
+/// What the name at `at` declares or means. `new Name()` means the constructor if there is one.
+fn declarations_at(index: &mut Index, file: FileId, at: usize, name: &str) -> Result<Vec<Declared>> {
+    let parsed = index.files[file].clone();
+    let node = node_at(&parsed, at);
+    if is_constructor_name(node) {
+        return Ok(vec![(Some(SymbolKind::Constructor), (file, at))]);
+    }
+    let created = constructor_call(node).filter(|(call, _)| call.kind() != "enum_constant");
+    if let Some((call, _)) = created
+        && let Res::Sym(found, Sure::All | Sure::OneOf) = index.constructor(file, call)
+    {
+        return Ok(found.into_iter().map(|symbol| (Some(SymbolKind::Constructor), symbol)).collect());
+    }
+    match index.resolve(file, at) {
+        Res::Sym(found, sure) if sure != Sure::No && !found.is_empty() => {
+            Ok(found.into_iter().map(|symbol| (None, symbol)).collect())
+        }
+        Res::Sym(..) | Res::Unknown => bail!("It isn't certain what {name} means here. Try it at its declaration"),
+        Res::Lib => bail!("{name} is declared in a library. Usages are only found for names of the project"),
+        Res::Other => bail!("Usages are found for classes, methods, fields, variables and type parameters"),
+    }
+}
+
+fn is_constructor_name(node: tree_sitter::Node) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "constructor_declaration" && field(parent, "name").is_some_and(|name| name.id() == node.id())
+    })
+}
+
+type Heirs = HashMap<TypeId, Vec<TypeId>>;
+
+fn target(index: &mut Index, scan: &Scan, heirs_of: &mut Heirs, name: &str, (kind, (file, at)): Declared) -> Target {
+    let path = index.files[file].path.clone();
+    let types = index.files[file].types.clone();
+    let mut target = Target {
+        kind: SymbolKind::Local,
+        places: HashSet::from_iter([(path.clone(), at)]),
+        arities: Vec::new(),
+        names: vec![name.to_string()],
+        file: None,
+        called_by_library: false,
+    };
+    let method = types.iter().find_map(|id| {
+        let method = index.types[*id].methods.iter().position(|method| method.at == at)?;
+        Some((*id, method))
+    });
+    if kind == Some(SymbolKind::Constructor)
+        && let Some((owner, constructor)) = method
+    {
+        let ty = index.types[owner].clone();
+        let constructor = &ty.methods[constructor];
+        target.kind = SymbolKind::Constructor;
+        target.arities.push((constructor.params.len(), constructor.varargs));
+        target.names.extend(["this".to_string(), "super".to_string()]);
+        target.names.extend(ty.fields.iter().filter(|field| field.constant).map(|field| field.name.clone()));
+        return target;
+    }
+    if types.iter().any(|id| index.types[*id].at == at && index.types[*id].kind != Kind::Anonymous) {
+        target.kind = SymbolKind::Type;
+        return target;
+    }
+    let component = types.iter().find_map(|id| index.types[*id].fields.iter().find(|field| field.at == at));
+    let component = component.map(|field| field.component);
+    // A component's accessor may be written out.
+    let method = if component == Some(true) {
+        types
+            .iter()
+            .find(|id| index.types[**id].fields.iter().any(|field| field.at == at))
+            .and_then(|id| accessor(index, *id, name))
+    } else {
+        method
+    };
+    if let Some(method) = method {
+        let (runs, called_by_library) = runs_through(index, scan, heirs_of, name, method);
+        target.kind = SymbolKind::Method;
+        target.called_by_library = called_by_library;
+        for (owner, method) in runs {
+            let ty = index.types[owner].clone();
+            let path = index.files[ty.file].path.clone();
+            let method = &ty.methods[method];
+            target.places.insert((path.clone(), method.at));
+            target.arities.push((method.params.len(), method.varargs));
+            let component = ty.fields.iter().find(|field| field.component && field.name == name);
+            if let Some(component) = component.filter(|_| method.params.is_empty()) {
+                target.kind = SymbolKind::Component;
+                target.places.insert((path, component.at));
+            }
+        }
+        return target;
+    }
+    if component.is_some() {
+        target.kind = SymbolKind::Field;
+        return target;
+    }
+    target.file = Some(path);
+    let parsed = index.files[file].clone();
+    if node_at(&parsed, at).parent().is_some_and(|parent| parent.kind() == "type_parameter") {
+        target.kind = SymbolKind::TypeParameter;
+    }
+    target
+}
+
+/// `id` and the methods that it overrides or implements, also where only a subclass brings it
+/// together with an interface. `true` if some of them are, or may be, a library's.
+fn runs_through(
+    index: &mut Index,
+    scan: &Scan,
+    heirs_of: &mut Heirs,
+    name: &str,
+    id: MethodId,
+) -> (Vec<MethodId>, bool) {
+    let mut runs = vec![id];
+    let mut called_by_library = false;
+    let owner = index.types[id.0].clone();
+    let method = &owner.methods[id.1];
+    if method.is_static || method.is_private {
+        return (runs, false);
+    }
+    let heirs = if matches!(owner.kind, Kind::Class | Kind::Enum) {
+        heirs_of.entry(id.0).or_insert_with(|| heirs(index, scan, id.0)).clone()
+    } else {
+        vec![id.0]
+    };
+    for heir in &heirs {
+        let mut inherited = Vec::new();
+        let gap = index.find_methods(*heir, name, &mut HashSet::default(), &mut inherited);
+        if *heir == id.0 {
+            called_by_library |= gap != Gap::None && is_marked_override(index, id);
+        } else if !inherited.contains(&id) || inherited.iter().any(|other| other.0 != id.0 && heirs.contains(&other.0))
+        {
+            // It is overridden there, or inherited by nothing.
+            continue;
+        }
+        for other in inherited {
+            let declared = &index.types[other.0].methods[other.1];
+            if runs.contains(&other) || declared.is_static || declared.is_private {
+                continue;
+            }
+            match index.same_signature(*heir, id, other) {
+                Some(true) if index.files[index.types[other.0].file].project => runs.push(other),
+                Some(false) => {}
+                _ => called_by_library = true,
+            }
+        }
+    }
+    (runs, called_by_library)
+}
+
+fn is_marked_override(index: &Index, (owner, method): MethodId) -> bool {
+    let ty = &index.types[owner];
+    let parsed = &index.files[ty.file];
+    let declaration = node_at(parsed, ty.methods[method].at).parent();
+    declaration.is_some_and(|declaration| annotations(parsed, declaration).any(|name| name == "Override"))
+}
+
+/// The simple names of a declaration's annotations.
+fn annotations<'t>(
+    file: &'t crate::java_index::File,
+    declaration: tree_sitter::Node<'t>,
+) -> impl Iterator<Item = &'t str> {
+    let modifiers = crate::java_index::child(declaration, "modifiers");
+    let all = modifiers.map(crate::java_index::kids).unwrap_or_default().into_iter();
+    let all = all.filter(|node| matches!(node.kind(), "annotation" | "marker_annotation"));
+    all.filter_map(|node| field(node, "name"))
+        .map(|name| crate::java_index::text(file, name))
+        .map(|name| name.rsplit('.').next().unwrap_or(name))
+}
+
+#[derive(Default)]
+struct Places {
+    usages: Vec<(String, Range<usize>)>,
+    unsure: Vec<(String, Range<usize>)>,
+}
+
+/// The usages of each target. `with`: the files that contain a name.
+fn search(sources: &Sources, with: &HashMap<String, Vec<String>>, targets: &[Target]) -> Vec<Places> {
+    let mut names: Vec<&str> = targets.iter().flat_map(|target| target.names.iter().map(String::as_str)).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut files: Vec<String> = Vec::new();
+    for target in targets {
+        match &target.file {
+            Some(file) => files.push(file.clone()),
+            None => files.extend(with.get(&target.names[0]).into_iter().flatten().cloned()),
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    let mut named: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    for (number, target) in targets.iter().enumerate() {
+        for name in &target.names {
+            if let Ok(name) = names.binary_search(&name.as_str()) {
+                named[name].push(number);
+            }
+        }
+    }
+    let constructors = targets.iter().any(|target| target.kind == SymbolKind::Constructor);
+    let mut found: Vec<Places> = targets.iter().map(|_| Places::default()).collect();
+    for (path, occurrences) in occurrences(sources, &files, &names, constructors) {
+        for occurrence in occurrences.into_iter().filter(|occurrence| !occurrence.only_named) {
+            let place = (path.clone(), occurrence.range.start);
+            for number in &named[occurrence.name] {
+                let target = &targets[*number];
+                if target.places.contains(&place) && !matches!(occurrence.role, Role::Constructor(_))
+                    || target.file.as_ref().is_some_and(|file| *file != path)
+                {
+                    continue;
+                }
+                let place = || (path.clone(), occurrence.range.clone());
+                match belongs(target.kind, &target.places, &target.arities, occurrence.role, &occurrence.meaning) {
+                    Belongs::Yes => found[*number].usages.push(place()),
+                    Belongs::Maybe | Belongs::Shared => found[*number].unsure.push(place()),
+                    Belongs::No => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::java_search::short;
+    use crate::java_search::tests::project;
+
+    struct Lines {
+        /// `File.java:line`, once for every usage.
+        usages: Vec<String>,
+        unsure: Vec<String>,
+        declaration: Option<String>,
+    }
+
+    /// Finds the usages of what `^` is in front of.
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn usages(files: &[(&str, &str)]) -> Result<Lines> {
+        let (_directory, query) = project(files)?;
+        let line = |path: &str, at: usize| {
+            let source = std::fs::read_to_string(path).unwrap();
+            format!("{}:{}", short(path), source[..at].matches('\n').count() + 1)
+        };
+        let lines = |found: Ranges| {
+            let all = found.iter().flat_map(|(path, ranges)| ranges.iter().map(move |range| (path, range.start)));
+            all.map(|(path, at)| line(&path.to_string_lossy(), at)).collect()
+        };
+        let found = find(&query)?;
+        Ok(Lines {
+            usages: lines(found.usages),
+            unsure: lines(found.unsure),
+            declaration: found.declaration.map(|(path, at)| line(&path, at)),
+        })
+    }
+
+    /// The lines of the usages in one file, `A.java`.
+    fn lines_in(source: &str) -> Vec<usize> {
+        let found = usages(&[("src/main/java/A.java", source)]).unwrap();
+        assert!(found.unsure.is_empty());
+        found.usages.iter().map(|line| line.split(':').nth(1).unwrap().parse().unwrap()).collect()
+    }
+
+    fn error(files: &[(&str, &str)]) -> String {
+        usages(files).map(|_| ()).unwrap_err().to_string()
+    }
+
+    const SHAPES: [(&str, &str); 3] = [
+        (
+            "src/main/java/Shape.java",
+            "interface Shape {\n  int area();\n  default int twice() { return area() * 2; }\n}",
+        ),
+        (
+            "src/main/java/Circle.java",
+            "class Circle implements Shape {\n  public int area() { return 1; }\n  int area(int scale) { return area() * scale; }\n}",
+        ),
+        ("src/main/java/Square.java", "class Square implements Shape {\n  public int area() { return 2; }\n}"),
+    ];
+
+    fn shapes(caret_in: &str, name: &str, user: &str) -> Lines {
+        let mut files: Vec<(&str, String)> = SHAPES.iter().map(|(path, source)| (*path, source.to_string())).collect();
+        files.push(("src/main/java/User.java", user.to_string()));
+        for (path, source) in &mut files {
+            if path.ends_with(caret_in) {
+                let at = source.find(name).unwrap();
+                source.insert(at, '^');
+            }
+        }
+        usages(&files.iter().map(|(path, source)| (*path, source.as_str())).collect::<Vec<_>>()).unwrap()
+    }
+
+    const USER: &str = "class User {\n  int a(Shape s) { return s.area(); }\n  int b(Circle c) { return c.area(); }\n  int c(Square q) { return q.area(); }\n  int d(Circle c) { return c.area(3); }\n}";
+
+    #[test]
+    fn test_method_usages_include_calls_through_what_it_implements() {
+        let circle = shapes("Circle.java", "area()", USER);
+        assert_eq!(circle.usages, ["Circle.java:3", "Shape.java:3", "User.java:2", "User.java:3"]);
+        assert_eq!((circle.unsure.len(), circle.declaration), (0, None));
+        // A call of an implementation can't run what it implements.
+        assert_eq!(shapes("Shape.java", "area()", USER).usages, ["Shape.java:3", "User.java:2"]);
+        assert_eq!(shapes("Circle.java", "area(int", USER).usages, ["User.java:5"]);
+    }
+
+    #[test]
+    fn test_usages_from_a_usage_name_the_declaration() {
+        let found = shapes("User.java", "area(3)", USER);
+        assert_eq!((found.usages, found.declaration), (vec!["User.java:5".into()], Some("Circle.java:3".into())));
+    }
+
+    #[test]
+    fn test_method_that_a_subclass_brings_to_an_interface() {
+        let found = usages(&[
+            ("src/main/java/Base.java", "class Base {\n  public void ^run() {}\n}"),
+            ("src/main/java/Job.java", "interface Job {\n  void run();\n}"),
+            ("src/main/java/Both.java", "class Both extends Base implements Job {\n}"),
+            ("src/main/java/Own.java", "class Own extends Base implements Job {\n  public void run() {}\n}"),
+            ("src/main/java/User.java", "class User {\n  void a(Job j) { j.run(); }\n  void b(Own o) { o.run(); }\n}"),
+        ]);
+        assert_eq!(found.unwrap().usages, ["User.java:2"]);
+    }
+
+    #[test]
+    fn test_uncertain_usages_are_apart() {
+        let user =
+            "class User {\n  int a(Unknown u) { return u.area(); }\n  int b(Unknown u) { return u.area(1, 2); }\n}";
+        let found = shapes("Circle.java", "area()", user);
+        assert_eq!(found.usages, ["Circle.java:3", "Shape.java:3"]);
+        assert_eq!(found.unsure, ["User.java:2"]);
+    }
+
+    #[test]
+    fn test_field_and_variable_usages() {
+        let field = "class A {\n  int ^a;\n  int b(int a) { return a + this.a; }\n  int c() { return a; }\n}";
+        assert_eq!(lines_in(field), [3, 4]);
+        let local = "class A {\n  int a;\n  int b(int ^a) {\n    return a + this.a;\n  }\n}";
+        assert_eq!(lines_in(local), [4]);
+        let type_parameter = "class A<^T> {\n  T a;\n  <T> T b(T t) { return t; }\n  T c() { return a; }\n}";
+        assert_eq!(lines_in(type_parameter), [2, 4]);
+        assert_eq!(lines_in("enum A {\n  ^X, Y;\n  A a = X;\n  A b = A.Y;\n}"), [3]);
+    }
+
+    #[test]
+    fn test_record_component_usages_are_those_of_the_accessor_too() {
+        let source = "record A(int ^x) {\n  int a() { return x; }\n  int b(A o) { return o.x(); }\n}";
+        assert_eq!(lines_in(source), [2, 3]);
+        assert_eq!(
+            lines_in("record A(int x) {\n  public int ^x() { return x; }\n  int b(A o) { return o.x(); }\n}"),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn test_type_usages_without_imports_and_constructors() {
+        let files = |caret: &str| {
+            let circle =
+                "package a;\npublic class Circle {\n  public Circle(int r) {}\n  public Circle() { this(1); }\n}";
+            let user = "package b;\nimport a.Circle;\nclass User extends Circle {\n  User() { super(2); }\n  Circle a = new Circle();\n  Circle b = new Circle(3);\n}";
+            let sources = [("src/main/java/a/Circle.java", circle), ("src/main/java/b/User.java", user)];
+            let sources = sources.map(|(path, source)| (path, source.replacen(caret, &format!("^{caret}"), 1)));
+            let sources: Vec<_> = sources.iter().map(|(path, source)| (*path, source.as_str())).collect();
+            usages(&sources).unwrap()
+        };
+        let class = files("Circle {");
+        assert_eq!(class.usages, ["User.java:3", "User.java:5", "User.java:5", "User.java:6", "User.java:6"]);
+        assert_eq!(files("Circle(int").usages, ["Circle.java:4", "User.java:4", "User.java:6"]);
+        assert_eq!(files("Circle() {").usages, ["User.java:5"]);
+        let created = files("Circle(3)");
+        assert_eq!((created.usages.len(), created.declaration.as_deref()), (3, Some("Circle.java:3")));
+    }
+
+    #[test]
+    fn test_constructor_usages_by_constants_and_references() {
+        assert_eq!(lines_in("enum A {\n  X(1),\n  Y;\n  ^A(int a) {}\n  A() {}\n}"), [2]);
+        let source = "class A {\n  ^A(String s) {}\n  java.util.function.Function<String, A> f = A::new;\n  Object o = new A(\"\") {};\n}";
+        assert_eq!(lines_in(source), [3, 4]);
+        // `new A(1)` may run the constructor that isn't written out.
+        let found =
+            usages(&[("src/main/java/A.java", "record A(int x) {\n  ^A(String s) { this(1); }\n  A a = new A(1);\n}")]);
+        let found = found.unwrap();
+        assert_eq!((found.usages.len(), found.unsure.len()), (0, 2));
+    }
+
+    #[test]
+    fn test_methods_that_a_library_may_call() {
+        let called = |source: &str| {
+            let (_directory, query) = project(&[("src/main/java/A.java", source)]).unwrap();
+            find(&query).unwrap().called_by_library
+        };
+        assert!(called("class A { public String ^toString() { return null; } }"));
+        assert!(called("class A implements Runnable { public void ^run() {} }"));
+        assert!(called("class A extends lib.Unknown { @Override void ^start() {} }"));
+        assert!(!called("class A extends lib.Unknown { void ^start() {} }"));
+        assert!(!called("class A implements Runnable { public void run() {} void ^run(int a) {} }"));
+        assert!(!called("class A { static void ^toString(int a) {} }"));
+    }
+
+    #[test]
+    fn test_declarations_without_reading_the_whole_project() {
+        let declared = |caret: &str, from: &str| {
+            let user = USER.replacen(
+                "}\n}",
+                "}\n  int area;\n  Circle one() { return new Circle(); }\n  int e() { return one().area(); }\n}",
+                1,
+            );
+            let mut files: Vec<_> = SHAPES.iter().map(|(path, source)| (*path, source.to_string())).collect();
+            files.push((
+                "src/main/java/User.java",
+                user.replacen(from, &from.replacen(caret, &format!("^{caret}"), 1), 1),
+            ));
+            let files: Vec<_> = files.iter().map(|(path, source)| (*path, source.as_str())).collect();
+            let (_directory, query) = project(&files).unwrap();
+            let (_, places) = declarations(&query)?;
+            Some(places.iter().map(|(path, _)| short(&path.to_string_lossy()).to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(declared("area", "one().area").unwrap(), ["Circle.java"]);
+        assert_eq!(declared("Circle", "new Circle").unwrap(), ["Circle.java"]);
+        assert_eq!(declared("return", "return"), None);
+    }
+
+    #[test]
+    fn test_package_path() {
+        assert_eq!(package_path("/p/one/src/main/java/a/b/C.java"), Some("a/b/C.java"));
+        assert_eq!(package_path("/src/p/src/test/java/C.java"), Some("C.java"));
+        assert_eq!(package_path("/p/one/C.java"), None);
+    }
+
+    #[test]
+    fn test_says_why_there_are_none() {
+        let one = |source: &str| error(&[("src/main/java/A.java", source)]);
+        assert!(one("class A { ^ }").starts_with("There is no name"));
+        assert!(one("class A { ^String s; }").contains("declared in a library"));
+        assert!(
+            one("class A { Object o = a.^b; }").contains("certain")
+                || one("class A { Object o = a.^b; }").contains("library")
+        );
+    }
+}
