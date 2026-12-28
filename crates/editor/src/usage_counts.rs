@@ -102,6 +102,10 @@ impl Editor {
         else {
             return;
         };
+        // An older version of a file isn't what the project uses.
+        if project::File::from_dyn(buffer.read(cx).file()).is_none() {
+            return;
+        }
         let is_rust = Project::is_rust(&buffer, cx);
         if !is_rust && !Project::is_java(&buffer, cx) {
             return;

@@ -153,8 +153,11 @@ impl Editor {
     }
 }
 
+/// Not for a file's older versions, which language servers don't know: their symbols come from the
+/// syntax tree.
 fn lsp_symbols_enabled(buffer: &Buffer, cx: &App) -> bool {
-    LanguageSettings::for_buffer(buffer, cx).document_symbols.lsp_enabled()
+    project::File::from_dyn(buffer.file()).is_some()
+        && LanguageSettings::for_buffer(buffer, cx).document_symbols.lsp_enabled()
 }
 
 /// Finds where the symbol name appears in the buffer and returns combined

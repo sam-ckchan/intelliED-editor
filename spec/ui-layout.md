@@ -422,7 +422,10 @@ first and dropped: it read like the old fork rather than OpenIDEA.
 - In multi-buffer views (search results, diffs) the outline panel always shows
   excerpts, symbols and search matches under each file. The upstream
   `ToggleSymbols` action, its filter-bar button and the
-  `outline_panel.multi_buffer_hide_symbols` setting are removed.
+  `outline_panel.multi_buffer_hide_symbols` setting are removed. A full file diff lists only the symbols, as a file.
+- A diff's symbols are those of its newer side, as only that side's caret is followed. Versions of a file that aren't
+  the one on disk (commits, staged) take their symbols from the syntax tree, since language servers don't know them,
+  and show no usage counts.
 - There is a single UI density. The upstream `unstable.ui_density` setting
   (compact/comfortable) is removed, and `DynamicSpacing` is a plain enum whose
   `BaseXX` variant is XX px at a 16px rem; `px()` scales it with the UI font

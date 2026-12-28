@@ -1995,7 +1995,7 @@ impl OutlinePanel {
     fn excerpt_label(&self, range: &ExcerptRange<language::Anchor>, cx: &App) -> Option<String> {
         let buffer_snapshot = self.buffer_snapshot_for_id(range.context.start.buffer_id, cx)?;
         let excerpt_range = range.context.to_point(&buffer_snapshot);
-        Some(format!("Lines {}- {}", excerpt_range.start.row + 1, excerpt_range.end.row + 1,))
+        Some(format!("Lines {}–{}", excerpt_range.start.row + 1, excerpt_range.end.row + 1,))
     }
 
     fn render_outline(
@@ -3033,12 +3033,19 @@ impl OutlinePanel {
         }
     }
 
+    /// Whether the active tab shows one file, complete: a file, or a full file diff.
     fn is_singleton_active(&self, cx: &App) -> bool {
-        self.active_editor().is_some_and(|active_editor| active_editor.read(cx).buffer().read(cx).is_singleton())
+        self.active_editor().is_some_and(|active_editor| {
+            let buffer = active_editor.read(cx).buffer().read(cx);
+            buffer.is_singleton() || {
+                let snapshot = buffer.snapshot(cx);
+                !snapshot.show_headers() && snapshot.excerpts().count() == 1
+            }
+        })
     }
 
     fn multi_buffer_active(&self, cx: &App) -> bool {
-        self.active_editor().is_some_and(|active_editor| !active_editor.read(cx).buffer().read(cx).is_singleton())
+        self.active_editor().is_some() && !self.is_singleton_active(cx)
     }
 
     fn invalidate_outlines(&mut self, ids: &[BufferId]) {
