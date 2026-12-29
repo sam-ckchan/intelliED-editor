@@ -295,6 +295,23 @@
     `value`, keywords and invalid names, and names that would clash or change what another name refers to. The plan is
     checked by resolving all touched names again as if it were made.
   - Strings, other comments and files that aren't Java stay as they are.
+- Java inline (`project::java_inline`): Show Code Actions (`alt-enter`) and the right-click menu replace a local variable,
+  a private field or a constant (`static final`) that has a value at its declaration with that value and remove the
+  declaration. From a use, Show Code Actions also offers to replace only that one. It has no shortcut of its own.
+  - The menu is made by a look at the file alone, so it is there at once. Everything else is checked when it is chosen;
+    a refusal says why in a toast and changes nothing. There is no "inline anyway".
+  - What the code does has to stay the same (`project::java_effects`). A value that may do something, or gives another
+    result each time, is only inlined where it is used exactly once and nothing that matters runs before that place: not
+    in a loop, lambda, branch or `try`. A value that reads what other code may change isn't moved past code that may
+    change it. Constants, variables that aren't written again, methods of `String`, numbers and `java.time` can go anywhere.
+  - Calls of the project's own methods always count as doing something; their code isn't looked at.
+  - A constant that another file uses is refused, and the file is named: its declaration couldn't go. Only one use of it
+    can still be replaced.
+  - Parentheses and a cast to the declared type are only added where they matter. Casts that the compiler would warn
+    about (needless or unchecked ones) are refused instead, as builds with `-Xlint:all -Werror` would fail.
+  - The plan is checked as a rename's is: the names around every changed place are resolved again and have to mean the
+    same.
+  - It is one undo step. Imports that aren't used any more stay.
 - Usages (`alt-f7`) open in the references tab (`editor.md`), from a declaration or a usage. Java needs no language
   server for it (`project::java_usages`); it reads the source as the rename does and keeps nothing in memory.
   - It covers methods, classes, fields, constructors, enum constants, record components, parameters, local variables

@@ -339,8 +339,11 @@ fn all_words(source: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 pub(crate) fn name_at_caret(query: &JavaQuery) -> Option<NameAtCaret> {
-    let source = read(query, &query.path)?;
-    let before = source.get(..query.offset).unwrap_or(&source);
+    name_at(&read(query, &query.path)?, query.offset)
+}
+
+pub(crate) fn name_at(source: &str, offset: usize) -> Option<NameAtCaret> {
+    let before = source.get(..offset).unwrap_or(source);
     let start = before.len() - before.chars().rev().take_while(|c| is_name_char(*c)).map(char::len_utf8).sum::<usize>();
     let name: String = source[start..].chars().take_while(|c| is_name_char(*c)).collect();
     check_name(&name).ok()?;

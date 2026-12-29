@@ -631,6 +631,7 @@ impl EditorElement {
         register_action(editor, window, Editor::show_completions);
         register_action(editor, window, Editor::show_word_completions);
         register_action(editor, window, Editor::toggle_code_actions);
+        register_action(editor, window, Editor::inline_variable);
         register_action(editor, window, Editor::toggle_soft_wrap);
         register_action(editor, window, Editor::toggle_indent_guides);
 

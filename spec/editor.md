@@ -84,6 +84,7 @@
     value.
   - The references tab keeps the files whole, so it isn't grouped: writes have the background of a write there, and
     "5 writes" in the toolbar lists them in a tab of their own.
+  - Show Code Actions says "No code actions here" in a toast when there are none.
   - LSP: diagnostics down to hints; inline code actions; document colors as
     inlays only; document links on.
   - Completions: kind letter always shown, details left-aligned, no scrollbar.

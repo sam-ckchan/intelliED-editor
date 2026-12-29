@@ -736,6 +736,8 @@ actions!(
         Redo,
         /// Redoes the last selection change.
         RedoSelection,
+        /// Replaces the variable or constant at cursor with its value and removes the declaration.
+        InlineVariable,
         /// Renames the symbol at cursor.
         Rename,
         /// Leaves the file's usages out of a reviewed rename, or takes them in again.

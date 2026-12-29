@@ -85,9 +85,9 @@ pub(crate) struct Method {
     pub(crate) at: usize,
     pub(crate) params: Vec<(Option<Span>, usize)>,
     pub(crate) varargs: bool,
-    ret: Option<Span>,
+    pub(crate) ret: Option<Span>,
     dims: usize,
-    vars: Vec<usize>,
+    pub(crate) vars: Vec<usize>,
     pub(crate) is_static: bool,
     pub(crate) has_body: bool,
     pub(crate) is_private: bool,
@@ -206,6 +206,17 @@ enum Visible<'s> {
     None,
 }
 
+impl File {
+    pub(crate) fn has_error(&self) -> bool {
+        self.tree.root_node().has_error()
+    }
+
+    /// The smallest node from `start` to `end`.
+    pub(crate) fn node_between(&self, start: usize, end: usize) -> Node<'_> {
+        node(self, Span(start, end))
+    }
+}
+
 /// The module's directory: what is above `src`.
 pub(crate) fn module_of(path: &str) -> &str {
     path.rfind("/src/").map_or("", |end| &path[..end])
@@ -272,7 +283,7 @@ fn dims(n: Node) -> usize {
         d.children(&mut c).filter(|k| k.kind() == "[").count()
     })
 }
-fn is_type_node(k: &str) -> bool {
+pub(crate) fn is_type_node(k: &str) -> bool {
     matches!(
         k,
         "type_identifier"
@@ -2092,6 +2103,41 @@ impl<'a> Index<'a> {
             _ => Ty::Unknown,
         }
     }
+    pub(crate) fn declared_ty(&mut self, file: FileId, ty: Node) -> Ty {
+        self.ty_of_node(file, ty)
+    }
+
+    /// Whether the type parameters of `id` are those of its superclass or interface `of`, in this order.
+    pub(crate) fn has_same_parameters(&mut self, id: TypeId, of: TypeId) -> bool {
+        let own = self.this_ty(id);
+        let Ty::Class(_, parameters) = &own else { return false };
+        !parameters.is_empty() && self.as_super(&own, of).0.as_ref() == Some(parameters)
+    }
+
+    /// The same text for the same type in another index, where files may have changed.
+    pub(crate) fn type_label(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Class(id, arguments) => {
+                let ty = &self.types[*id];
+                let name = if ty.name.is_empty() { "class" } else { &ty.name };
+                let arguments: Vec<_> = arguments.iter().map(|ty| self.type_label(ty)).collect();
+                format!("{}:{name}<{}>", self.files[ty.file].path, arguments.join(","))
+            }
+            Ty::Var(file, at) => {
+                let at = self.type_var_name(*file, *at);
+                let file = &self.files[*file];
+                format!("{}:{}", file.path, text(file, node_at(file, at)))
+            }
+            Ty::Array(of) => format!("{}[]", self.type_label(of)),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The primitive type that a class of `java.lang` boxes.
+    pub(crate) fn lang_primitive(&self, id: TypeId) -> Option<&'static str> {
+        let ty = &self.types[id];
+        if self.files[ty.file].package == "java.lang" { unboxed(&ty.name) } else { None }
+    }
     fn promote(&self, a: Ty, b: Ty) -> Ty {
         let prim = |s: &Self, t: &Ty| match t {
             Ty::Prim(p) => Some(*p),
@@ -2473,7 +2519,7 @@ impl<'a> Index<'a> {
     }
 
     /// The type that the place of expression `n` wants.
-    fn target(&mut self, fid: FileId, n: Node) -> Ty {
+    pub(crate) fn target(&mut self, fid: FileId, n: Node) -> Ty {
         if self.busy.len() > 200 || !self.busy.insert((2, fid, n.id())) {
             self.guard_hits.set(self.guard_hits.get() + 1);
             return Ty::Unknown;
@@ -2999,7 +3045,7 @@ impl<'a> Index<'a> {
         }
     }
 }
-fn has_unknown(t: &Ty) -> bool {
+pub(crate) fn has_unknown(t: &Ty) -> bool {
     match t {
         Ty::Unknown => true,
         Ty::Class(_, a) => a.iter().any(has_unknown),

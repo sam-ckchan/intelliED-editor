@@ -60,6 +60,7 @@ mod cursor_motion;
 mod diagnostics;
 mod diff_sides;
 mod input;
+mod java_inline;
 mod markdown_actions;
 mod navigation;
 mod occurrences;
@@ -2108,7 +2109,11 @@ impl Editor {
 
         let mut code_action_providers = Vec::new();
         if let Some(project) = project.clone() {
-            code_action_providers.push(Rc::new(project) as Rc<_>);
+            code_action_providers.push(Rc::new(project.clone()) as Rc<_>);
+            if mode.is_full() {
+                let editor = cx.entity().downgrade();
+                code_action_providers.push(Rc::new(java_inline::JavaInlineActions { editor, project }) as Rc<_>);
+            }
         }
         let spell_check = spell_check::SpellCheckState::for_mode(&mode);
         if let Some(spell_check) = &spell_check {

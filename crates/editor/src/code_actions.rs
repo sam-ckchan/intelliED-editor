@@ -53,6 +53,7 @@ use super::future;
 use crate::actions::CodeActionSource;
 use crate::actions::ToggleCodeActions;
 use crate::hover_popover;
+use crate::references::show_message;
 
 impl Editor {
     /// Toggles an action selection menu for the latest selection.
@@ -158,6 +159,9 @@ impl Editor {
 
                 // Don't show the menu if there are no actions available
                 if actions.is_empty() {
+                    if let Some(workspace) = editor.workspace().filter(|_| deployed_from.is_none()) {
+                        show_message("No code actions here".into(), &workspace.downgrade(), cx);
+                    }
                     cx.notify();
                     return Task::ready(Ok(()));
                 }
