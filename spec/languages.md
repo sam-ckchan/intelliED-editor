@@ -311,7 +311,23 @@
     about (needless or unchecked ones) are refused instead, as builds with `-Xlint:all -Werror` would fail.
   - The plan is checked as a rename's is: the names around every changed place are resolved again and have to mean the
     same.
-  - It is one undo step. Imports that aren't used any more stay.
+  - It is one undo step, together with the imports that only the inline has made unused. Others stay.
+- Java imports (`project::java_imports`, `project::java_classes`), without a language server:
+  - Import class: for a name that nothing in the file, its package, `java.lang` or a superclass explains, Show Code
+    Actions lists the classes that fit, up to 12. The right-click menu has Import Class, which imports the only one or
+    opens that list. The most imported one in the project comes first.
+  - Candidates are public classes of the project's modules that the module depends on, of the repositories next to it, of
+    the JDK's exported packages and of the libraries in Gradle's cache. Gradle's record of the last build
+    (`.gradle/**/executionHistory.bin`) tells what the module and source set were compiled with; without it, every
+    library that the project uses counts. Nested classes are found in the project and next to it; those of the JDK and
+    of libraries only if the module imports them elsewhere.
+  - The new import goes where the file's order has it: others, `javax` with `java`, static ones, an empty line between
+    these and each sorted by character. Existing imports are never moved.
+  - Remove unused imports: in Show Code Actions, in the right-click menu on an import, and with `ctrl-alt-o` (optimise
+    imports), which only removes and doesn't sort. In a file with a syntax error it refuses.
+  - An import goes only if its name is nowhere in the code but after a dot. So wildcard imports always stay, a static one
+    stays if its name is anywhere, and any import stays that a Javadoc reference (`{@link …}`, `@see`, `@throws` and the
+    like) names. Names in other comments and strings don't count.
 - Usages (`alt-f7`) open in the references tab (`editor.md`), from a declaration or a usage. Java needs no language
   server for it (`project::java_usages`); it reads the source as the rename does and keeps nothing in memory.
   - It covers methods, classes, fields, constructors, enum constants, record components, parameters, local variables

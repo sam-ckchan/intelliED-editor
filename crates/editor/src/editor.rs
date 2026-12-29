@@ -60,7 +60,7 @@ mod cursor_motion;
 mod diagnostics;
 mod diff_sides;
 mod input;
-mod java_inline;
+mod java_actions;
 mod markdown_actions;
 mod navigation;
 mod occurrences;
@@ -2112,7 +2112,7 @@ impl Editor {
             code_action_providers.push(Rc::new(project.clone()) as Rc<_>);
             if mode.is_full() {
                 let editor = cx.entity().downgrade();
-                code_action_providers.push(Rc::new(java_inline::JavaInlineActions { editor, project }) as Rc<_>);
+                code_action_providers.push(Rc::new(java_actions::JavaActions { editor, project }) as Rc<_>);
             }
         }
         let spell_check = spell_check::SpellCheckState::for_mode(&mode);
@@ -6260,6 +6260,12 @@ impl Editor {
     ) -> Option<Task<Result<()>>> {
         if self.read_only(cx) {
             return None;
+        }
+        if let Some(buffer) = self.buffer.read(cx).as_singleton()
+            && Project::is_java(&buffer, cx)
+        {
+            self.remove_unused_java_imports(buffer, cx);
+            return Some(Task::ready(Ok(())));
         }
         let project = self.project.clone()?;
         Some(self.perform_code_action_kind(project, CodeActionKind::SOURCE_ORGANIZE_IMPORTS, window, cx))

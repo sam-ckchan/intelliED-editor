@@ -367,7 +367,7 @@ pub(crate) fn directory(path: &str) -> &str {
 
 /// The files in a folder that the project hasn't looked into yet: a deep one, outside of git.
 #[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
-fn files_below(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn files_below(folder: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {

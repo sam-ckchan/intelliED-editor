@@ -618,6 +618,55 @@ fn archived_files(archive: &Path) -> HashSet<String> {
     files.map(|(_, relative)| relative.to_string()).collect()
 }
 
+static JDK_FILES: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Lists the JDK's files, for `is_in_java_lang`.
+pub(crate) fn look_into_jdk() {
+    if let Some((archive, _)) = jdk() {
+        JDK_FILES.get_or_init(|| archived_files(archive));
+    }
+}
+
+/// Whether `java.lang` has the class, or `None` before `look_into_jdk`.
+pub(crate) fn is_in_java_lang(name: &str) -> Option<bool> {
+    JDK_FILES.get().map(|files| files.contains(&format!("java/lang/{name}.java")))
+}
+
+/// The Java files of the JDK with the class `name` that are in packages for everyone.
+pub(crate) fn jdk_classes_named(name: &str) -> Vec<String> {
+    static EXPORTED: OnceLock<HashSet<String>> = OnceLock::new();
+    let Some((archive, _)) = jdk() else { return Vec::new() };
+    let file = format!("/{name}.java");
+    let files = JDK_FILES.get_or_init(|| archived_files(archive)).iter().filter(|path| path.ends_with(&file));
+    let exported = EXPORTED.get_or_init(|| exported_packages(archive));
+    let mut found: Vec<_> = files.filter(|path| exported.contains(&path[..path.len() - file.len()])).cloned().collect();
+    found.sort();
+    found
+}
+
+/// The packages that the modules in the JDK's `archive` export to all others, `java/util`.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn exported_packages(archive: &Path) -> HashSet<String> {
+    let mut unzip = std::process::Command::new("/usr/bin/unzip");
+    let output = unzip.arg("-p").arg(archive).arg("*/module-info.java").output();
+    let modules = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    let exports = modules.lines().filter_map(|line| line.trim().strip_prefix("exports ")?.strip_suffix(';'));
+    exports.filter(|package| !package.contains(' ')).map(|package| package.replace('.', "/")).collect()
+}
+
+/// The source folders of the repositories next to `roots`, with the folder of the repository and of the module.
+pub(crate) fn sibling_modules(roots: &[PathBuf]) -> Vec<(PathBuf, String, String)> {
+    let parents: Vec<_> = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
+    let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let modules = sibling_source_roots(&parents, roots).into_iter().filter_map(|source_root| {
+        let module = source_root.ancestors().nth(3)?.to_path_buf();
+        let parent = module.parent()?;
+        let repository = if parents.iter().any(|it| it == parent) { &module } else { parent };
+        Some((source_root, name(repository), name(&module)))
+    });
+    modules.collect()
+}
+
 /// The first of `types` that the JDK declares, with nested type names.
 fn jdk_target(types: &[String]) -> Option<(Target, Vec<String>)> {
     let types: Vec<_> = types.iter().filter(|fqcn| is_platform_package(fqcn)).collect();

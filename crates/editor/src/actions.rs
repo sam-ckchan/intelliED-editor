@@ -736,6 +736,10 @@ actions!(
         Redo,
         /// Redoes the last selection change.
         RedoSelection,
+        /// Imports the unknown Java class at cursor, or lists those that it may be.
+        ImportClass,
+        /// Removes the imports of a Java file that nothing uses.
+        RemoveUnusedImports,
         /// Replaces the variable or constant at cursor with its value and removes the declaration.
         InlineVariable,
         /// Renames the symbol at cursor.

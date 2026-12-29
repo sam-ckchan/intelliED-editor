@@ -120,6 +120,65 @@ impl MavenSources {
         file
     }
 
+    fn versions(&self) -> &ProjectVersions {
+        self.project.get_or_init(|| ProjectVersions {
+            pinned: pinned_versions(&self.roots, &self.gradle_files),
+            used: used_versions(&self.roots),
+        })
+    }
+
+    /// What a source set (`main`) of a module, by its folder below the project's, was last compiled with.
+    pub(crate) fn class_path(&self, module: &str, set: &str) -> Option<ClassPath> {
+        static LAST: Mutex<Option<Recorded<Vec<ClassPath>>>> = Mutex::new(None);
+        let recorded = from_record(&self.roots, &LAST, recorded_class_paths);
+        let output = format!("/{module}");
+        let mut found: Option<ClassPath> = None;
+        for class_path in recorded.iter() {
+            let is_module = class_path.output.trim_end_matches("/build").ends_with(&output);
+            let is_set = class_path.set.eq_ignore_ascii_case(if set == "main" { "" } else { set });
+            if (is_module || class_path.output.ends_with(&output)) && is_set {
+                let found = found.get_or_insert_default();
+                found.jars.extend(class_path.jars.iter().cloned());
+                found.folders.extend(class_path.folders.iter().cloned());
+            }
+        }
+        found
+    }
+
+    /// The public classes with this name in the libraries of `class_path`, or in all that the project uses: the full
+    /// name, and whether it is an annotation.
+    pub(crate) fn classes_named(&self, name: &str, class_path: Option<&ClassPath>) -> Vec<(String, bool)> {
+        let used = class_path.map(|class_path| class_path.jars.iter().cloned().collect::<Vec<_>>());
+        let used = used.unwrap_or_else(|| {
+            let project = self.versions();
+            let artifacts: BTreeSet<_> = project.pinned.keys().chain(project.used.keys()).collect();
+            let chosen = artifacts.into_iter().filter_map(|artifact| {
+                let cached = names(&self.cache.join(artifact));
+                let choice = choose(artifact, &cached, project.used.get(artifact), project.pinned.get(artifact))?;
+                Some((artifact.clone(), choice.version))
+            });
+            chosen.collect()
+        });
+        let class = format!("/{name}.class");
+        let mut found = Vec::new();
+        for (artifact, version) in used {
+            for jar in jars(&self.cache.join(artifact).join(version)).classes {
+                let directory = directory(&jar).unwrap_or_default();
+                let entries = entries(&directory).filter(|entry| entry.ends_with(&class) && !entry.contains('-'));
+                for entry in entries {
+                    let flags = class_file(&jar, entry).and_then(|bytes| class_flags(&bytes)).unwrap_or_default();
+                    if flags & PUBLIC != 0 {
+                        let class = entry.trim_end_matches(".class").replace('/', ".");
+                        found.push((class, flags & ANNOTATION != 0));
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
     /// `gson 2.14.0`, for every library that a source was asked from in vain.
     pub(crate) fn missing(&self) -> Vec<String> {
         self.missing.lock().map(|missing| missing.iter().cloned().collect()).unwrap_or_default()
@@ -130,10 +189,7 @@ impl MavenSources {
         let (package, _) = class.rsplit_once('/')?;
         let index = self.index.get_or_init(|| index(&self.cache));
         let artifacts = index.packages.get(package)?;
-        let project = self.project.get_or_init(|| ProjectVersions {
-            pinned: pinned_versions(&self.roots, &self.gradle_files),
-            used: used_versions(&self.roots),
-        });
+        let project = self.versions();
         let class = format!("{class}.class");
         let mut having = Vec::new();
         for artifact in artifacts {
@@ -320,60 +376,139 @@ fn catalog_library(catalog: &str, line: &str) -> Option<(String, String)> {
     Some((artifact, version))
 }
 
-/// The versions on the class paths of the project's last builds, which Gradle records in the project's folder.
-#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+/// The versions on the class paths of the project's last builds.
 fn used_versions(roots: &[PathBuf]) -> Arc<Versions> {
-    static LAST: Mutex<Option<(PathBuf, SystemTime, Arc<Versions>)>> = Mutex::new(None);
+    static LAST: Mutex<Option<Recorded<Versions>>> = Mutex::new(None);
+    from_record(roots, &LAST, recorded_versions)
+}
+
+/// What was read from a record of Gradle, which it changed last at that time.
+type Recorded<T> = (PathBuf, SystemTime, Arc<T>);
+
+/// Reads the record of the last builds that Gradle keeps in the project's folder, unless `last` is of the same.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn from_record<T: Default>(roots: &[PathBuf], last: &Mutex<Option<Recorded<T>>>, read: fn(File) -> T) -> Arc<T> {
     // The folder that is open may be a module of the project.
     let records = roots.iter().flat_map(|root| root.ancestors()).flat_map(|folder| files_in(&folder.join(".gradle")));
     let records = records.map(|gradle| gradle.join("executionHistory/executionHistory.bin"));
     let records = records.filter_map(|record| Some((record.metadata().ok()?.modified().ok()?, record)));
-    let (Some((modified, record)), Ok(mut last)) = (records.max(), LAST.lock()) else {
+    let (Some((modified, record)), Ok(mut last)) = (records.max(), last.lock()) else {
         return Arc::default();
     };
-    if let Some((path, time, versions)) = &*last
+    if let Some((path, time, found)) = &*last
         && (path, time) == (&record, &modified)
     {
-        return versions.clone();
+        return found.clone();
     }
-    let versions = Arc::new(File::open(&record).map(recorded_versions).unwrap_or_default());
-    *last = Some((record, modified, versions.clone()));
-    versions
+    let found = Arc::new(File::open(&record).map(read).unwrap_or_default());
+    *last = Some((record, modified, found.clone()));
+    found
 }
 
-/// The versions in the paths `…/files-2.1/<group>/<artifact>/<version>/…` of a binary file, which can be large and is
-/// read bit by bit.
-fn recorded_versions(file: impl std::io::Read) -> Versions {
-    const LONGEST: usize = 512;
-    const FOLDER: &str = "/files-2.1/";
-    let mut class_paths = ClassPaths::default();
-    let Ok(folder) = AhoCorasick::new([FOLDER]) else { return Versions::new() };
+const JARS: &str = "/files-2.1/";
+/// The longest path that is looked at.
+const LONGEST: usize = 512;
+
+/// Calls `found` with the number of the text and its place, for every one of `texts` in a binary file, which can be
+/// large and is read bit by bit. The bytes are those up to the place and those from it on.
+fn find_in(file: impl std::io::Read, texts: &[&str], mut found: impl FnMut(usize, usize, &[u8], &[u8])) {
+    let Ok(searcher) = AhoCorasick::new(texts) else { return };
     let mut file = BufReader::new(file);
     let (mut bytes, mut start, mut searched) = (Vec::new(), 0, 0);
     loop {
         let read = file.by_ref().take(1 << 20).read_to_end(&mut bytes).unwrap_or(0);
         // A path at the end may go on in the next part.
-        let complete = if read == 0 { bytes.len() } else { bytes.len().saturating_sub(LONGEST) };
-        for found in folder.find_iter(&bytes[searched..]).map(|found| searched + found.start()) {
-            if found >= complete {
+        let complete = if read == 0 { bytes.len() } else { bytes.len().saturating_sub(LONGEST).max(searched) };
+        for text in searcher.find_iter(&bytes[searched..]) {
+            let at = searched + text.start();
+            if at >= complete {
                 break;
             }
-            let path = &bytes[found + FOLDER.len()..bytes.len().min(found + LONGEST)];
-            let mut parts = path.split(|byte| *byte == b'/').map(std::str::from_utf8);
-            if let (Some(Ok(group)), Some(Ok(artifact)), Some(Ok(version)), Some(_)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            {
-                class_paths.add(start + found, format!("{group}/{artifact}"), version);
-            }
+            let (before, after) = (&bytes[at.saturating_sub(LONGEST)..at], &bytes[at..bytes.len().min(at + LONGEST)]);
+            found(text.pattern().as_usize(), start + at, before, after);
         }
         if read == 0 {
-            return class_paths.versions();
+            return;
         }
-        let kept = complete.saturating_sub(FOLDER.len());
-        searched = complete - kept;
-        start += kept;
-        bytes.drain(..kept);
+        let dropped = complete.saturating_sub(LONGEST);
+        searched = complete - dropped;
+        start += dropped;
+        bytes.drain(..dropped);
     }
+}
+
+/// The artifact and version in `/files-2.1/<group>/<artifact>/<version>/…`.
+fn jar_at(path: &[u8]) -> Option<(String, String)> {
+    let mut parts = path.get(JARS.len()..)?.split(|byte| *byte == b'/').map(std::str::from_utf8);
+    let (Some(Ok(group)), Some(Ok(artifact)), Some(Ok(version)), Some(_)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some((format!("{group}/{artifact}"), version.to_string()))
+}
+
+fn recorded_versions(file: impl std::io::Read) -> Versions {
+    let mut class_paths = ClassPaths::default();
+    find_in(file, &[JARS], |_, at, _, path| {
+        if let Some((artifact, version)) = jar_at(path) {
+            class_paths.add(at, artifact, &version);
+        }
+    });
+    class_paths.versions()
+}
+
+/// What the Java code of a module was last compiled with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassPath {
+    /// The module's build folder, and the name of the compiled source set: `Test`, or empty for the main one.
+    output: String,
+    set: String,
+    /// `group/artifact` and version.
+    pub(crate) jars: BTreeSet<(String, String)>,
+    /// Where other modules are compiled to: `…/classes/java/main`, or `…/libs/` for their jars.
+    folders: BTreeSet<String>,
+}
+
+impl ClassPath {
+    /// Whether it has the module `module` of the repository in the folder `repository`, compiled or as a library.
+    pub(crate) fn has_module(&self, repository: &str, module: &str) -> bool {
+        let (repository, module) = (format!("/{repository}/"), format!("/{module}/"));
+        self.folders.iter().any(|folder| folder.contains(&repository) && folder.contains(&module))
+            || self.jars.iter().any(|(artifact, _)| format!("/{artifact}/").ends_with(&module))
+    }
+}
+
+/// Gradle's record of a compilation starts with the class of the task. The class path follows, then what it made.
+fn recorded_class_paths(file: impl std::io::Read) -> Vec<ClassPath> {
+    const TEXTS: [&str; 5] = ["api.tasks.compile.JavaCompile", JARS, "/classes/java/", "/tmp/compile", "/libs/"];
+    let mut all: Vec<ClassPath> = Vec::new();
+    let mut current: Option<ClassPath> = None;
+    let start_of_path = |before: &[u8]| {
+        let is_in_path = |byte: &u8| byte.is_ascii_graphic() || *byte == b' ' || *byte >= 0x80;
+        let start = before.iter().rposition(|byte| !is_in_path(byte)).map_or(0, |at| at + 1);
+        String::from_utf8_lossy(&before[start..]).into_owned()
+    };
+    find_in(file, &TEXTS, |text, _, before, after| match (text, &mut current) {
+        (0, _) => current = Some(ClassPath::default()),
+        (1, Some(class_path)) => class_path.jars.extend(jar_at(after)),
+        (2, Some(class_path)) if after[TEXTS[2].len()..].starts_with(b"main") && after.get(18) != Some(&b'/') => {
+            class_path.folders.insert(format!("{}{}main", start_of_path(before), TEXTS[2]));
+        }
+        (4, Some(class_path)) => {
+            class_path.folders.insert(format!("{}{}", start_of_path(before), TEXTS[4]));
+        }
+        (3, Some(class_path)) => {
+            let rest = &after[TEXTS[3].len()..];
+            let set = rest.windows(5).position(|part| part == b"Java/").map(|end| &rest[..end]);
+            let Some(set) = set.filter(|set| set.iter().all(u8::is_ascii_alphanumeric)) else { return };
+            class_path.set = String::from_utf8_lossy(set).into_owned();
+            class_path.output = start_of_path(before);
+            all.extend(current.take());
+        }
+        _ => {}
+    });
+    all
 }
 
 /// Tells the class paths in Gradle's record apart: the jars of one are close to each other.
@@ -542,6 +677,41 @@ fn entries(directory: &[u8]) -> impl Iterator<Item = &str> {
 
 fn number(bytes: &[u8], at: usize, length: usize) -> Option<usize> {
     Some(bytes.get(at..at + length)?.iter().rev().fold(0, |number, byte| number << 8 | usize::from(*byte)))
+}
+
+const PUBLIC: usize = 0x0001;
+const ANNOTATION: usize = 0x2000;
+
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn class_file(archive: &Path, entry: &str) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("/usr/bin/unzip").arg("-p").arg(archive).arg(entry).output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// The access flags of a class file, which follow its constants.
+fn class_flags(class: &[u8]) -> Option<usize> {
+    let number = |at: usize, length: usize| {
+        Some(class.get(at..at + length)?.iter().fold(0, |number, byte| number << 8 | usize::from(*byte)))
+    };
+    if number(0, 4)? != 0xCAFE_BABE {
+        return None;
+    }
+    let count = number(8, 2)?;
+    let (mut constant, mut at) = (1, 10);
+    while constant < count {
+        let tag = number(at, 1)?;
+        at += 1 + match tag {
+            1 => 2 + number(at + 1, 2)?,
+            7 | 8 | 16 | 19 | 20 => 2,
+            15 => 3,
+            3 | 4 | 9..=12 | 17 | 18 => 4,
+            5 | 6 => 8,
+            _ => return None,
+        };
+        // These two count twice.
+        constant += if matches!(tag, 5 | 6) { 2 } else { 1 };
+    }
+    number(at, 2)
 }
 
 /// The file of `relative` in `folder`, taken out of `archive` the first time.
@@ -806,6 +976,45 @@ jsoup = "org.jsoup:jsoup:1.20.1"
         let out = dir.path().join("out");
         assert_eq!(take_out(&sources, &out, "org/a/A.java"), Some(out.join("org/a/A.java")));
         assert_eq!(take_out(&sources, &out, "org/a/B.java"), None);
+    }
+
+    #[test]
+    fn test_recorded_class_paths() {
+        let jar = "\u{1}/Users/x/.gradle/caches/modules-2/files-2.1/org.a/tool/1.2/hash/tool-1.2.jar\u{2}";
+        let folder = "\u{5}/x/lib-project/build/api/classes/java/main";
+        let record = [
+            "\u{3}/x/files-2.1/org.b/other/3/h/o.jar\u{3}",
+            "org.gradle.api.tasks.compile.JavaCompile_Decorated\u{4}",
+            &format!("{folder}/a/A.class{jar}{folder}\u{0}\u{9}/x/lib-project/build/base/libs/base-1.jar"),
+            &"-".repeat(2 << 20),
+            "\u{7}/x/p/build/backend/shop/tmp/compileTestJava/previous-compilation-data.bin",
+        ]
+        .concat();
+        let found = recorded_class_paths(record.as_bytes());
+        let expected = ClassPath {
+            output: found[0].output.clone(),
+            set: "Test".to_string(),
+            jars: [("org.a/tool".to_string(), "1.2".to_string())].into(),
+            folders: ["/x/lib-project/build/api/classes/java/main", "/x/lib-project/build/base/libs/"]
+                .map(str::to_string)
+                .into(),
+        };
+        assert_eq!(found, [expected]);
+        assert!(found[0].output.ends_with("/x/p/build/backend/shop"));
+        assert!(found[0].has_module("lib-project", "api") && found[0].has_module("lib-project", "base"));
+        assert!(found[0].has_module("any", "tool"));
+        assert!(!found[0].has_module("lib-project", "lib") && !found[0].has_module("x", "shop"));
+    }
+
+    #[test]
+    fn test_class_flags() {
+        let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69];
+        // A text, a class and a long number, which counts twice.
+        class.extend([0, 5, 1, 0, 1, b'A', 7, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 9]);
+        class.extend([0x20, 0x01]);
+        assert_eq!(class_flags(&class), Some(PUBLIC | ANNOTATION));
+        assert_eq!(class_flags(&class[..12]), None);
+        assert_eq!(class_flags(b"no class"), None);
     }
 
     #[test]

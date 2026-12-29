@@ -64,7 +64,7 @@ pub(crate) struct Type {
     pub(crate) at: usize,
     pub(crate) outer: Option<TypeId>,
     pub(crate) kind: Kind,
-    params: Vec<usize>,
+    pub(crate) params: Vec<usize>,
     pub(crate) supers: Vec<Span>,
     pub(crate) fields: Vec<Field>,
     pub(crate) methods: Vec<Method>,

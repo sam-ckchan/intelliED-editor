@@ -37,7 +37,9 @@ use crate::ToggleCodeActions;
 use crate::ToggleMinimap;
 use crate::actions::Format;
 use crate::actions::FormatSelections;
+use crate::actions::ImportClass;
 use crate::actions::InlineVariable;
+use crate::actions::RemoveUnusedImports;
 use crate::selections_collection::SelectionsCollection;
 
 #[derive(Debug)]
@@ -220,7 +222,7 @@ pub fn deploy_context_menu(
 
         let format_selections = window.is_action_available(&FormatSelections, cx);
         let can_edit = !editor.read_only(cx);
-        let inline_label = editor.inline_menu_label(cx).filter(|_| can_edit);
+        let java = editor.java_menu(cx);
 
         let can_preview = window.is_action_available(&OpenPreview, cx);
         let minimap_label = editor
@@ -237,7 +239,11 @@ pub fn deploy_context_menu(
                 .action("Find All References", Box::new(FindAllReferences::default()))
                 .separator()
                 .action_disabled_when(!can_edit, "Rename Symbol", Box::new(Rename))
-                .when_some(inline_label, |menu, label| menu.action(label, Box::new(InlineVariable)))
+                .when_some(java.import, |menu, label| menu.action(label, Box::new(ImportClass)))
+                .when_some(java.inline, |menu, label| menu.action(label, Box::new(InlineVariable)))
+                .when(java.has_unused_imports, |menu| {
+                    menu.action("Remove Unused Imports", Box::new(RemoveUnusedImports))
+                })
                 .action_disabled_when(!can_edit, "Format Buffer", Box::new(Format))
                 .when(format_selections, |cx| {
                     cx.action_disabled_when(!can_edit, "Format Selections", Box::new(FormatSelections))

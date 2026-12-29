@@ -14,15 +14,17 @@ use gpui::Context;
 use gpui::Entity;
 use gpui::Task;
 use language::Buffer;
-use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use text::Anchor;
 use tree_sitter::Node;
 
 use crate::Project;
-use crate::ProjectPath;
 use crate::UsageKind;
 use crate::java_effects::EffectsReader;
+use crate::java_imports::Edits;
+use crate::java_imports::apply;
+use crate::java_imports::remove_left_over;
+use crate::java_imports::with_index;
 use crate::java_index::File;
 use crate::java_index::FileId;
 use crate::java_index::Index;
@@ -63,29 +65,21 @@ pub struct JavaInline {
     pub has_other_uses: bool,
 }
 
-type Edits = Vec<(Range<usize>, String)>;
-
 impl Project {
     /// What can be asked to be inlined at `position`, by a look at the file alone.
     pub fn java_inline_at(&self, buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Task<Option<JavaInline>> {
         let looked_at = self.inline_source(buffer, position, cx);
-        cx.background_spawn(async move { looked_at.and_then(|(source, offset)| inline_at(source, offset)) })
+        cx.background_spawn(async move { looked_at.and_then(|(source, offset)| inline_at(&source, offset)) })
     }
 
     /// The same at once, for a menu that is about to open.
     pub fn java_inline_now(&self, buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Option<JavaInline> {
-        self.inline_source(buffer, position, cx).and_then(|(source, offset)| inline_at(source, offset))
+        self.inline_source(buffer, position, cx).and_then(|(source, offset)| inline_at(&source, offset))
     }
 
     fn inline_source(&self, buffer: &Entity<Buffer>, position: Anchor, cx: &App) -> Option<(String, usize)> {
         use language::ToOffset as _;
-        if !Self::is_java(buffer, cx) {
-            return None;
-        }
-        let buffer = buffer.read(cx);
-        let path = self.absolute_path(&ProjectPath::from_file(buffer.file()?.as_ref(), cx), cx)?;
-        self.visible_worktrees(cx).find(|worktree| path.starts_with(worktree.read(cx).abs_path()))?;
-        Some((buffer.text(), position.to_offset(&buffer.snapshot())))
+        Some((self.java_source(buffer, cx)?, position.to_offset(&buffer.read(cx).snapshot())))
     }
 
     /// Replaces the variable or constant at `position` with its value: only there, or everywhere
@@ -104,35 +98,16 @@ impl Project {
         let planned = cx.background_spawn(async move { plan(&query(), only_here) });
         cx.spawn(async move |_, cx| {
             let edits = planned.await?;
-            buffer.update(cx, |buffer, cx| {
-                if buffer.version() != version {
-                    bail!("The file was changed meanwhile. Try again");
-                }
-                buffer.finalize_last_transaction();
-                buffer.start_transaction();
-                buffer.edit(edits, None, cx);
-                buffer.end_transaction(cx);
-                buffer.finalize_last_transaction();
-                Ok(())
-            })
+            buffer.update(cx, |buffer, cx| apply(buffer, &version, edits, cx))
         })
     }
 }
 
 /// Reads no other file, so names that may come from one are taken for those of this file.
-fn inline_at(source: String, offset: usize) -> Option<JavaInline> {
-    const PATH: &str = "/A.java";
-    let start = name_at(&source, offset)?;
-    let places: Vec<_> = words(&source, &start.name).collect();
-    let sources = Sources {
-        project: HashMap::default(),
-        unsaved: HashMap::from_iter([(PATH.to_string(), source)]),
-        dependencies: HashMap::default(),
-        library: std::sync::Arc::new(|_| None),
-    };
-    let found = with_deep_stack(|| {
-        let mut index = Index::new(&sources);
-        let file = index.load(PATH, true).context("It has a text")?;
+fn inline_at(source: &str, offset: usize) -> Option<JavaInline> {
+    let start = name_at(source, offset)?;
+    let places: Vec<_> = words(source, &start.name).collect();
+    with_index(source, |index, file| {
         let parsed = index.files[file].clone();
         let mut meaning = |at: usize| {
             let node = node_at(&parsed, at);
@@ -152,15 +127,13 @@ fn inline_at(source: String, offset: usize) -> Option<JavaInline> {
                 _ => None,
             }
         };
-        let Some(at) = meaning(start.range.start) else { return Ok(None) };
-        let Some(declared) = Declared::at(&parsed, at).filter(|declared| declared.is_inlined(&parsed)) else {
-            return Ok(None);
-        };
+        let at = meaning(start.range.start)?;
+        let declared = Declared::at(&parsed, at).filter(|declared| declared.is_inlined(&parsed))?;
         let has_other_uses = start.range.start != at
             && places.iter().any(|place| *place != at && *place != start.range.start && meaning(*place) == Some(at));
-        Ok(Some(JavaInline { name: start.name.clone(), kind: declared.kind(&parsed), has_other_uses }))
-    });
-    found.ok().flatten()
+        Some(JavaInline { name: start.name.clone(), kind: declared.kind(&parsed), has_other_uses })
+    })
+    .ok()?
 }
 
 /// A variable that is declared with a value.
@@ -314,11 +287,16 @@ fn plan_inner(query: &JavaQuery, scan: &Scan, start: &NameAtCaret, only_here: bo
     let copies = inline.copies(&uses, false)?;
     let edits = inline.edits(&copies);
     let first = inline.check_result(&scan.sources, &uses, &copies, &edits);
-    let Err(error) = first else { return Ok(edits) };
-    let Ok(copies) = inline.copies(&uses, true) else { return Err(error) };
-    let edits = inline.edits(&copies);
-    inline.check_result(&scan.sources, &uses, &copies, &edits)?;
-    Ok(edits)
+    let edits = match first {
+        Ok(()) => edits,
+        Err(error) => {
+            let Ok(copies) = inline.copies(&uses, true) else { return Err(error) };
+            let edits = inline.edits(&copies);
+            inline.check_result(&scan.sources, &uses, &copies, &edits)?;
+            edits
+        }
+    };
+    Ok([remove_left_over(&parsed, &edits)?, edits].concat())
 }
 
 /// A place where the variable is used.
@@ -1291,6 +1269,21 @@ mod tests {
     }
 
     #[test]
+    fn test_imports_that_nothing_uses_any_more() -> Result<()> {
+        let source = "import java.util.List;\nimport java.util.function.Function;\n\nclass A { List<String> l; int m(List<String> l) { List<String> ^a = l; return a.hashCode(); } }";
+        let changed = changed(&[("src/main/java/A.java", source)], false)?;
+        // `Function` wasn't used before either.
+        assert!(changed.starts_with("import java.util.List;\nimport java.util.function.Function;\n\n"), "{changed}");
+        let source =
+            "import java.util.List;\n\nclass A { int m(B b) { List<String> ^a = b.l(); return a.hashCode(); } }";
+        let other = "import java.util.List;\nclass B { List<String> l() { return null; } }";
+        let changed =
+            super::tests::changed(&[("src/main/java/A.java", source), ("src/main/java/B.java", other)], false)?;
+        assert!(changed.starts_with("class A"), "{changed}");
+        Ok(())
+    }
+
+    #[test]
     fn test_one_of_several_variables() -> Result<()> {
         assert_eq!(body("int ^a = 1, b = a, c;\nuse(b);")?, "int b = 1, c; use(b);");
         assert_eq!(body("int a = 1, ^b = a;\nuse(b);")?, "int a = 1; use(a);");
@@ -1309,7 +1302,7 @@ mod tests {
 
     fn at_caret(source: &str) -> Option<JavaInline> {
         let at = source.find('^').unwrap();
-        inline_at(source.replacen('^', "", 1), at)
+        inline_at(&source.replacen('^', "", 1), at)
     }
 
     #[test]
