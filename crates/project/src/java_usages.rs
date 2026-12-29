@@ -1,6 +1,7 @@
 //! Find usages for Java without a language server, on `java_index`. Usages that aren't certain are
 //! kept apart.
 
+use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -67,6 +68,38 @@ struct Found {
     called_by_library: bool,
 }
 
+/// A name whose declaration isn't known, or isn't in the project.
+#[derive(Debug)]
+pub struct Undeclared {
+    name: String,
+    in_library: bool,
+}
+
+impl Undeclared {
+    /// Why a click on the name goes nowhere.
+    pub fn why_no_definition(&self) -> String {
+        let name = &self.name;
+        if self.in_library {
+            format!("The source of {name} wasn't found in the project, the JDK or a library's clone")
+        } else {
+            format!("It isn't certain what {name} means here. The source of a library may be missing")
+        }
+    }
+}
+
+impl fmt::Display for Undeclared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.name;
+        if self.in_library {
+            write!(f, "{name} is declared in a library. Only names of the project can be looked up")
+        } else {
+            write!(f, "It isn't certain what {name} means here. Try it at its declaration")
+        }
+    }
+}
+
+impl std::error::Error for Undeclared {}
+
 /// What usages are searched of.
 pub(crate) struct Target {
     kind: SymbolKind,
@@ -81,7 +114,7 @@ pub(crate) struct Target {
 }
 
 impl Project {
-    /// What the name at `position` is declared as in the project, if that is certain.
+    /// What the name at `position` is declared as, if that is certain.
     pub(crate) fn java_declarations(
         &self,
         buffer: &Entity<Buffer>,
@@ -89,12 +122,18 @@ impl Project {
         cx: &Context<Self>,
     ) -> Task<Option<Vec<Location>>> {
         let position = buffer.read(cx).anchor_before(position);
-        let Some(query) = self.java_query(buffer, position, cx) else {
+        let Some(query) = self.java_query(buffer, position, true, cx) else {
             return Task::ready(None);
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| Ok(declarations(&query()))) });
         cx.spawn(async move |this, cx| {
             let (name, places) = found.await.log_err()??;
+            this.update(cx, |project, cx| {
+                for (path, _) in &places {
+                    project.register_java_library(path, cx);
+                }
+            })
+            .ok()?;
             let opened = Self::open_java_places(&this, places, &[&name], cx).await.log_err()?;
             let all = opened.into_iter().flat_map(|(buffer, ranges)| {
                 ranges.into_iter().map(move |range| Location { buffer: buffer.clone(), range })
@@ -111,7 +150,7 @@ impl Project {
         cx: &Context<Self>,
     ) -> Task<Result<Option<References>>> {
         let position = buffer.read(cx).anchor_before(position);
-        let Some(query) = self.java_query(buffer, position, cx) else {
+        let Some(query) = self.java_query(buffer, position, false, cx) else {
             return Task::ready(Err(anyhow!("Usages are only found for names in files of the project")));
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| find(&query())) });
@@ -143,7 +182,7 @@ impl Project {
     }
 }
 
-/// The declarations that the name at the caret certainly means, all of them in the project.
+/// The declarations that the name at the caret certainly means.
 fn declarations(query: &JavaQuery) -> Option<(String, Ranges)> {
     let name = name_at_caret(query)?;
     let text = |path: &PathBuf| path.to_string_lossy().into_owned();
@@ -161,6 +200,7 @@ fn declarations(query: &JavaQuery) -> Option<(String, Ranges)> {
     };
     let mut index = Index::new(&sources);
     let file = index.load(&text(&query.path), true)?;
+    index.into_libraries = true;
     let found = declarations_at(&mut index, file, name.range.start, &name.name).ok()?;
     let places = found.into_iter().map(|(_, (file, at))| (index.files[file].path.clone(), at..at + name.name.len()));
     let places = by_file(places.collect());
@@ -251,8 +291,8 @@ pub(crate) fn declarations_at(index: &mut Index, file: FileId, at: usize, name: 
         Res::Sym(found, sure) if sure != Sure::No && !found.is_empty() => {
             Ok(found.into_iter().map(|symbol| (None, symbol)).collect())
         }
-        Res::Sym(..) | Res::Unknown => bail!("It isn't certain what {name} means here. Try it at its declaration"),
-        Res::Lib => bail!("{name} is declared in a library. Only names of the project can be looked up"),
+        Res::Sym(..) | Res::Unknown => bail!(Undeclared { name: name.to_string(), in_library: false }),
+        Res::Lib => bail!(Undeclared { name: name.to_string(), in_library: true }),
         Res::Other => bail!("Only classes, methods, fields, variables and type parameters can be looked up"),
     }
 }
@@ -719,5 +759,99 @@ mod tests {
             one("class A { Object o = a.^b; }").contains("certain")
                 || one("class A { Object o = a.^b; }").contains("library")
         );
+    }
+
+    /// What the name after `^` is declared as: `Day.java: plus(int days)`.
+    fn declared(source: &str) -> Vec<String> {
+        let other = "package a; import java.time.Day; public class Other { public static final Day START = null; public Day day; public Other next() { return this; } }";
+        let files = [("src/main/java/a/Other.java", other), ("src/main/java/a/A.java", source)];
+        declared_in(&files)
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn declared_in(files: &[(&str, &str)]) -> Vec<String> {
+        let (_directory, query) = project(files).unwrap();
+        let Some((_, found)) = declarations(&query) else { return Vec::new() };
+        let places = found.iter().flat_map(|(path, ranges)| ranges.iter().map(move |range| (path, range.start)));
+        let shown = places.map(|(path, at)| {
+            let source = std::fs::read_to_string(path).unwrap();
+            let end = source[at..].find([')', ';', '{']).unwrap();
+            let file = path.file_name().unwrap().to_string_lossy();
+            format!("{file}: {}", &source[at..at + end])
+        });
+        shown.collect()
+    }
+
+    #[test]
+    fn test_declarations_in_libraries() {
+        let body = |code: &str| {
+            declared(&format!(
+                "package a; import java.time.Day; import java.util.List; import static a.Other.START;\n\
+                 class A extends B {{\n  static final Day FIRST = Day.parse(\"\");\n  Day lower;\n  Day day(int i) {{ return null; }}\n  \
+                 void m(Day given, Other other, List<Day> days) {{\n    {code}\n  }}\n}}\nclass B {{ Day inherited; }}"
+            ))
+        };
+        for code in [
+            "FIRST.^plus(1);",
+            "m(FIRST, null, null, FIRST.^plus(1));",
+            "Other.START.^plus(1);",
+            "START.^plus(1);",
+            "lower.^plus(1);",
+            "this.lower.^plus(1);",
+            "inherited.^plus(1);",
+            "Day local = given; local.^plus(1);",
+            "given.^plus(1);",
+            "var first = Day.parse(\"\"); first.^plus(1);",
+        ] {
+            assert_eq!(body(code), ["Day.java: plus(int days"], "{code}");
+        }
+        assert_eq!(body("Day.^parse(\"\");"), ["Day.java: parse(String s"]);
+        assert_eq!(body("^Day.parse(\"\");"), ["Day.java: Day implements Moment "]);
+        // Inherited by the library's class.
+        assert_eq!(body("FIRST.^text();"), ["Day.java: text("]);
+    }
+
+    #[test]
+    fn test_declarations_behind_calls() {
+        let body = |code: &str| {
+            declared(&format!(
+                "package a; import java.time.Day; import java.util.List; import org.none.Gone;\n\
+                 class A {{\n  static final Day FIRST = null;\n  Day day(int i) {{ return null; }}\n  \
+                 void m(Other other, List<Other> others, Gone gone) {{\n    {code}\n  }}\n}}"
+            ))
+        };
+        for code in [
+            "FIRST.plus(1).^at(0);",
+            "FIRST\n      .plus(1) // next\n      .plus(2)\n      .^at(0);",
+            "day(3).^at(0);",
+            "this.day(3).plus(1).^at(0);",
+            "Day.parse(\"\").plus(1).^at(0);",
+            "new Other().day.^at(0);",
+            "new Other().next().day.plus(1).^at(0);",
+            "other.next().next().day.^at(0);",
+            "others.get(0).day.^at(0);",
+            "others.map(o -> o.next().day).get(0).^at(0);",
+            "others.map(Other::next).get(0).day.^at(0);",
+            "others.forEach(o -> o.next().day.^at(0));",
+            "var day = other.next().day.plus(1); day.^at(0);",
+        ] {
+            assert_eq!(body(code), ["Day.java: at(int hour"], "{code}");
+        }
+        assert_eq!(body("FIRST.plus(1).^at(\"\");"), ["Day.java: at(String hour"]);
+        assert_eq!(body("other.next().^next();"), ["Other.java: next("]);
+        // Either overload is possible.
+        assert_eq!(body("FIRST.plus(1).^at(gone.b());").len(), 2);
+        // Never a guess behind something unknown.
+        assert!(body("gone.b().^at(0);").is_empty());
+        assert!(body("gone.b().^day(0);").is_empty());
+    }
+
+    #[test]
+    fn test_why_no_definition() {
+        let undeclared = |in_library| Undeclared { name: "at".into(), in_library };
+        assert!(undeclared(true).why_no_definition().starts_with("The source of at wasn't found"));
+        assert!(undeclared(false).why_no_definition().starts_with("It isn't certain what at means"));
+        assert!(undeclared(true).to_string().contains("declared in a library"));
+        assert!(undeclared(false).to_string().contains("It isn't certain"));
     }
 }

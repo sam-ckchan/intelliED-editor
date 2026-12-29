@@ -103,7 +103,7 @@ impl Project {
         position: Anchor,
         cx: &App,
     ) -> Task<Result<Range<Anchor>>> {
-        let Some(query) = self.java_query(buffer, position, cx) else {
+        let Some(query) = self.java_query(buffer, position, false, cx) else {
             return Task::ready(Err(anyhow!("Only files of the project can be renamed in")));
         };
         let snapshot = buffer.read(cx).snapshot();
@@ -121,7 +121,7 @@ impl Project {
         new_name: String,
         cx: &Context<Self>,
     ) -> Task<Result<JavaRenameReview>> {
-        let Some(query) = self.java_query(buffer, position, cx) else {
+        let Some(query) = self.java_query(buffer, position, false, cx) else {
             return Task::ready(Err(anyhow!("Only files of the project can be renamed in")));
         };
         let planned = cx.background_spawn(async move { plan(&query(), &new_name) });

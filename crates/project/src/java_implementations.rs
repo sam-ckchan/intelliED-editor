@@ -91,7 +91,7 @@ impl Project {
         direction: Direction,
         cx: &Context<Self>,
     ) -> Task<Result<References>> {
-        let Some(query) = self.java_query(buffer, position, cx) else {
+        let Some(query) = self.java_query(buffer, position, false, cx) else {
             return Task::ready(Err(anyhow!("Implementations are only found for names in files of the project")));
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| find(&query(), direction)) });

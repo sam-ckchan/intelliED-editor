@@ -116,7 +116,7 @@ impl Project {
             scanned.await;
             let (query, snapshot) = this.read_with(cx, |project, cx| {
                 let snapshot = buffer.read(cx).snapshot();
-                (project.java_query(&buffer, Anchor::min_for_buffer(snapshot.buffer_id()), cx), snapshot)
+                (project.java_query(&buffer, Anchor::min_for_buffer(snapshot.buffer_id()), false, cx), snapshot)
             })?;
             let Some(query) = query else {
                 return Ok(DeclarationMarks::default());

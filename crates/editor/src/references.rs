@@ -15,6 +15,7 @@ use project::References;
 use project::Usage;
 use project::UsageKind;
 use project::java_search::Places;
+use project::java_usages::Undeclared;
 use text::ToOffset as _;
 use ui::prelude::*;
 use util::ResultExt as _;
@@ -129,8 +130,16 @@ impl Editor {
         };
         let workspace = workspace.downgrade();
         cx.spawn_in(window, async move |editor, cx| {
-            // A name that can't be looked up is no reason to disturb: it was only clicked.
-            let Some(mut found) = references.await.log_err().flatten() else {
+            let references = references.await;
+            if let Err(error) = &references
+                && let Some(undeclared) = error.downcast_ref::<Undeclared>()
+            {
+                let message = undeclared.why_no_definition();
+                cx.update(|_, cx| show_message(message, &workspace, cx))?;
+                return Ok(Navigated::No);
+            }
+            // Anything else that can't be looked up is no reason to disturb: it was only clicked.
+            let Some(mut found) = references.log_err().flatten() else {
                 return Ok(Navigated::No);
             };
             let opened = editor.update_in(cx, |editor, window, cx| {

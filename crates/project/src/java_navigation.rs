@@ -203,6 +203,12 @@ pub(crate) fn name_at(source: &str, offset: usize) -> Option<(Vec<String>, Range
     Some((segments, start..end, on_import))
 }
 
+/// Whether something other than names is before the dot of `segments`, whose last one starts at `at`: `a.b().c`.
+fn is_member_of_expression(source: &str, segments: &[String], at: usize) -> bool {
+    let qualifiers = segments.iter().rev().skip(1).map(|name| name.len() + 1);
+    source[..at - qualifiers.sum::<usize>()].trim_end().ends_with('.')
+}
+
 /// Type names declared in `source` (`class Foo`, `enum Bar`, …), in source order.
 fn declared_types(source: &str) -> Vec<&str> {
     let mut types = Vec::new();
@@ -280,8 +286,12 @@ pub(crate) fn reference(
             return Some(Reference::Type(vec![segments.join(".")]));
         }
     }
-    // `Type.member`: a static call, a constant, an enum constant or a nested type.
-    if qualifier.last().is_some_and(|segment| starts_upper(segment)) {
+    // `Type.member`: a static call, a constant, an enum constant or a nested type. In `START.plusDays()` a
+    // variable is meant, whatever its case.
+    let is_variable = |name: &str| declared_type_of(source, name, name_range.start).is_some();
+    if qualifier.last().is_some_and(|segment| starts_upper(segment))
+        && !matches!(qualifier, [name] if is_variable(name))
+    {
         return Some(Reference::Member { types: qualifier_types()?, member: clicked.clone() });
     }
     // A statically imported member.
@@ -758,6 +768,18 @@ impl Project {
         })
     }
 
+    /// A file of a repository next to the project belongs to a library named after the repository.
+    pub(crate) fn register_java_library(&self, file: &Path, cx: &Context<Self>) {
+        let roots: Vec<PathBuf> =
+            self.visible_worktrees(cx).map(|worktree| worktree.read(cx).abs_path().to_path_buf()).collect();
+        if !file.starts_with(jdk_sources_dir())
+            && let Some(repo) = sibling_repository(&roots, file)
+        {
+            let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
+            register_library(&repo, file, &catalogs, cx);
+        }
+    }
+
     fn java_definitions_by_text(
         &self,
         buffer: &Entity<Buffer>,
@@ -775,6 +797,10 @@ impl Project {
         let Some(reference) = reference(&header, &source, &segments, on_import, range.clone()) else {
             return Task::ready(Ok(None));
         };
+        // A member of what a call or another expression returns: its name alone could mean anything.
+        if is_member_of_expression(&source, &segments, range.start) {
+            return Task::ready(Ok(None));
+        }
         let arguments = list_length(&source[range.end..], false);
         let origin = Location {
             buffer: buffer.clone(),
@@ -967,15 +993,30 @@ async fn sibling_targets(
         .await;
     let mut targets = Vec::new();
     for (repo, file, nested) in found {
-        if let Ok(mut known) = LIBRARY_ROOTS.lock()
-            && !known.contains(&repo)
-        {
-            known.push(repo.clone());
-        }
-        this.update(cx, |_, cx| check_version(&repo, &file, catalogs, cx)).ok();
+        this.update(cx, |_, cx| register_library(&repo, &file, catalogs, cx)).ok();
         targets.push((Target::External(file), nested));
     }
     targets
+}
+
+fn register_library(repo: &Path, file: &Path, catalogs: &[PathBuf], cx: &Context<Project>) {
+    if let Ok(mut known) = LIBRARY_ROOTS.lock()
+        && !known.iter().any(|root| root == repo)
+    {
+        known.push(repo.to_path_buf());
+    }
+    check_version(repo, file, catalogs, cx);
+}
+
+/// The folder next to one of `roots` that has `file`, if that isn't one of them itself.
+fn sibling_repository(roots: &[PathBuf], file: &Path) -> Option<PathBuf> {
+    if roots.iter().any(|root| file.starts_with(root)) {
+        return None;
+    }
+    roots.iter().filter_map(|root| root.parent()).find_map(|parent| {
+        let repo = file.strip_prefix(parent).ok()?.components().next()?;
+        Some(parent.join(repo))
+    })
 }
 
 enum Target {
@@ -1244,6 +1285,43 @@ mod tests {
         );
         // Chains need type inference.
         assert_eq!(at(&["a", "b", "c"], "insert"), None);
+    }
+
+    #[test]
+    fn test_reference_through_a_constant() {
+        let source = "package app;\nimport java.time.Day;\nclass Order {\n    static final Day START = Day.parse(\"\");\n    \
+                      Day next = START.plus(1);\n}\n";
+        let at = |names: &[&str], text: &str| {
+            let start = source.find(text).unwrap();
+            let name = start..start + names.last().unwrap().len();
+            reference(&parse_header(source), source, &segments(names), false, name)
+        };
+        let day = |member: &str| Some(Reference::Member { types: vec!["java.time.Day".into()], member: member.into() });
+        assert_eq!(at(&["START", "plus"], "plus"), day("plus"));
+        assert_eq!(at(&["Day", "parse"], "parse"), day("parse"));
+    }
+
+    #[test]
+    fn test_is_member_of_expression() {
+        let is_member = |source: &str| {
+            let (names, range, _) = name_at(source, source.len()).unwrap();
+            is_member_of_expression(source, &names, range.start)
+        };
+        for source in ["a.b().c", "a.b()\n  .c", "a.b().c.d", "a[0].b", "(a).b", "a\n  .b"] {
+            assert!(is_member(source), "{source}");
+        }
+        for source in ["a", "a.b", "a.b.c", "f(a.b", "x = this.a"] {
+            assert!(!is_member(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_sibling_repository() {
+        let roots = [PathBuf::from("/work/shop"), PathBuf::from("/work/api")];
+        let sibling = |file: &str| sibling_repository(&roots, Path::new(file));
+        assert_eq!(sibling("/work/core/src/main/java/A.java"), Some("/work/core".into()));
+        assert_eq!(sibling("/work/api/src/main/java/A.java"), None);
+        assert_eq!(sibling("/home/A.java"), None);
     }
 
     #[test]

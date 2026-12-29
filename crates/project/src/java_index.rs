@@ -226,6 +226,8 @@ pub(crate) struct Index<'a> {
     busy: HashSet<(u8, FileId, usize)>,
     guard_hits: Cell<usize>,
     parser: tree_sitter::Parser,
+    /// Names may mean declarations in libraries, not only `Res::Lib`.
+    pub(crate) into_libraries: bool,
 }
 
 pub(crate) fn text<'t>(f: &'t File, n: Node) -> &'t str {
@@ -404,6 +406,7 @@ impl<'a> Index<'a> {
             busy: HashSet::default(),
             guard_hits: Cell::new(0),
             parser,
+            into_libraries: false,
         }
     }
 
@@ -2662,13 +2665,16 @@ impl<'a> Index<'a> {
 
     // ---- what a name in the code means
 
+    fn is_reachable(&self, file: FileId) -> bool {
+        self.files[file].project || self.into_libraries
+    }
     fn field_sym(&self, (t, i): (TypeId, usize)) -> Res {
         let ty = &self.types[t];
-        if self.files[ty.file].project { Res::Sym(vec![(ty.file, ty.fields[i].at)], Sure::All) } else { Res::Lib }
+        if self.is_reachable(ty.file) { Res::Sym(vec![(ty.file, ty.fields[i].at)], Sure::All) } else { Res::Lib }
     }
     fn type_sym(&self, t: TypeId) -> Res {
         let ty = &self.types[t];
-        if self.files[ty.file].project { Res::Sym(vec![(ty.file, ty.at)], Sure::All) } else { Res::Lib }
+        if self.is_reachable(ty.file) { Res::Sym(vec![(ty.file, ty.at)], Sure::All) } else { Res::Lib }
     }
     fn call_res(&self, c: &Call) -> Res {
         if c.found.is_empty() {
@@ -2679,7 +2685,7 @@ impl<'a> Index<'a> {
         for (t, i) in &c.found {
             let ty = &self.types[*t];
             let m = &ty.methods[*i];
-            if self.files[ty.file].project && !m.values { syms.push((ty.file, m.at)) } else { libs = true }
+            if self.is_reachable(ty.file) && !m.values { syms.push((ty.file, m.at)) } else { libs = true }
         }
         if syms.is_empty() {
             return Res::Lib;
@@ -2758,7 +2764,7 @@ impl<'a> Index<'a> {
             return if recv == Ty::Unknown { Res::Unknown } else { Res::Lib };
         };
         let ty = self.types[*c].clone();
-        if !self.files[ty.file].project {
+        if !self.is_reachable(ty.file) {
             return Res::Lib;
         }
         let ctors: Vec<_> = ty.methods.iter().enumerate().filter(|(_, m)| m.ctor).map(|(i, _)| (*c, i)).collect();
@@ -2841,19 +2847,19 @@ impl<'a> Index<'a> {
                 let Some(t) = self.by_fqn(fid, &class) else { return Res::Lib };
                 let mut syms = vec![];
                 if let Ok((t, i)) = self.find_field(t, name)
-                    && self.files[self.types[t].file].project
+                    && self.is_reachable(self.types[t].file)
                 {
                     syms.push((self.types[t].file, self.types[t].fields[i].at))
                 }
                 let mut found = vec![];
                 self.find_methods(t, name, &mut HashSet::default(), &mut found);
                 for (t, i) in found {
-                    if self.files[self.types[t].file].project {
+                    if self.is_reachable(self.types[t].file) {
                         syms.push((self.types[t].file, self.types[t].methods[i].at))
                     }
                 }
                 if let Some(m) = self.member_type(t, name)
-                    && self.files[self.types[m].file].project
+                    && self.is_reachable(self.types[m].file)
                 {
                     syms.push((self.types[m].file, self.types[m].at))
                 }
@@ -2941,7 +2947,7 @@ impl<'a> Index<'a> {
                 return match field(a, "name").map(|x| self.ty_of_node(fid, x)) {
                     Some(Ty::Class(t, _)) => {
                         let ty = self.types[t].clone();
-                        if !self.files[ty.file].project {
+                        if !self.is_reachable(ty.file) {
                             return Res::Lib;
                         }
                         ty.methods

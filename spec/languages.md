@@ -376,9 +376,16 @@
 - Structure comes from `outline.scm` (`document_symbols` off): types, fields
   (one row per declarator), enum constants, and methods / constructors shown
   with their whole parameter list, `handle(List<String> ids, int retries)`.
-- Go to definition (cmd-click, cmd-hover underline) needs no server. The resolver of rename and usages answers first,
-  chained calls and overloads included, when it is certain and the target is in the project. Everything else is
-  looked up by name (`project::java_navigation`), from the `package` / `import` lines:
+- Go to definition (cmd-click, cmd-hover underline) needs no server. The resolver of rename and usages answers first
+  when it is certain, for names in the project, in a repository next to it and in the JDK, and from any of these files.
+  It knows the type of every step of a chain (`START.plusDays(1).withHour(0)`, `list.get(0).name()`), with generics,
+  lambdas, `var` and inherited members, and tells overloads apart by the types of the arguments; if several still fit
+  they open as a list.
+  - A member of what a call returns is never guessed: if a step's type isn't known, nothing opens.
+  - A click on a name that leads nowhere says so in a toast: its source wasn't found, or it isn't certain what it
+    means. Members of a library without source are the usual reason.
+- Other names that the resolver isn't certain about are looked up by their text (`project::java_navigation`), from the
+  `package` / `import` lines:
   explicit imports, nested types (`Outer.Inner`, an import of a nested type),
   types declared in the same file, the same package, then wildcard imports and
   `java.lang`. `Type.member` and static imports resolve the member (method,
@@ -392,14 +399,14 @@
   - `variable.member` goes through the variable's declared type: the nearest
     field, parameter, local, for-each, catch or pattern declaration of that
     name before the click (else the first after it, a field declared below),
-    generics and arrays dropped; `var x = new Foo()` takes `Foo`.
+    generics and arrays dropped; `var x = new Foo()` takes `Foo`. A declared variable comes before a type of that
+    name, so `START.plusDays()` works for a constant.
   - A bare name or `this.name` is looked up in the file's outline (any type in
     the file); a bare name that isn't a call and has a declaration in the file
     jumps to that local, parameter or field.
   - A member not declared in its type is looked up in what the type extends
     or implements (`Enum` and `Record` included), resolved with that file's
     imports, nearest first (at most 24 types visited), and last in `Object`.
-    Chained calls (`a.b().c()`) are not resolved here.
   - A fully qualified name is looked up as `<package path>/<Class>.java` under
     every project `src/<set>/java` folder (found in the worktrees, the file
     checked on disk since deep folders outside a git repository are scanned

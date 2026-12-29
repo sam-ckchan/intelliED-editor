@@ -166,6 +166,7 @@ impl Project {
         &self,
         buffer: &Entity<Buffer>,
         position: Anchor,
+        in_libraries: bool,
         cx: &App,
     ) -> Option<impl FnOnce() -> JavaQuery + Send + use<>> {
         let path_of = |buffer: &Buffer| {
@@ -174,7 +175,8 @@ impl Project {
         };
         let worktrees: Vec<_> = self.visible_worktrees(cx).map(|worktree| worktree.read(cx).snapshot()).collect();
         let roots: Vec<PathBuf> = worktrees.iter().map(|worktree| worktree.abs_path().to_path_buf()).collect();
-        let path = path_of(buffer.read(cx)).filter(|path| roots.iter().any(|root| path.starts_with(root)))?;
+        let is_searched = |path: &PathBuf| in_libraries || roots.iter().any(|root| path.starts_with(root));
+        let path = path_of(buffer.read(cx)).filter(is_searched)?;
         let offset = position.to_offset(&buffer.read(cx).snapshot());
         let open = self.buffer_store.read(cx).buffers();
         let unsaved = open.filter(|open| open == buffer || open.read(cx).is_dirty() || open.read(cx).has_conflict());
@@ -680,7 +682,7 @@ pub(crate) fn belongs(
 pub(crate) mod tests {
     use super::*;
 
-    const LIBRARY: [(&str, &str); 10] = [
+    const LIBRARY: [(&str, &str); 11] = [
         (
             "java/lang/Object.java",
             "package java.lang; public class Object { public String toString() { return null; } public boolean equals(Object o) { return true; } }",
@@ -694,6 +696,10 @@ pub(crate) mod tests {
         ),
         ("java/lang/Record.java", "package java.lang; public abstract class Record { }"),
         ("java/lang/Runnable.java", "package java.lang; public interface Runnable { void run(); }"),
+        (
+            "java/time/Day.java",
+            "package java.time; public class Day implements Moment { public static Day parse(String s) { return null; } public Day plus(int days) { return this; } public Day at(int hour) { return this; } public Day at(String hour) { return this; } } interface Moment { default String text() { return null; } }",
+        ),
         (
             "java/util/List.java",
             "package java.util; public interface List<E> { E get(int i); void forEach(java.util.function.Consumer<E> c); <R> List<R> map(java.util.function.Function<E, R> f); }",
