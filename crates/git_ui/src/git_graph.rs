@@ -173,6 +173,7 @@ use crate::commit_context_menu::GoToParentCommit;
 use crate::commit_context_menu::NewBranch;
 use crate::commit_context_menu::NewTag;
 pub use crate::commit_context_menu::OpenCommitView;
+use crate::commit_context_menu::PushUpToHere;
 use crate::commit_context_menu::ResetCurrentBranchToHere;
 use crate::commit_context_menu::RevertCommit;
 use crate::commit_context_menu::UndoCommit;
@@ -190,6 +191,9 @@ use crate::commit_view::open_file_in_project;
 use crate::create_tag_at_commit;
 use crate::file_grouping::FileGrouping;
 use crate::git_panel::GitPanel;
+use crate::push_up_to::parse_unpushed;
+use crate::push_up_to::push_up_to_here;
+use crate::push_up_to::unpushed_args;
 use crate::ref_labels::MainLine;
 use crate::ref_labels::RefContext;
 use crate::ref_labels::RefKind;
@@ -1443,6 +1447,9 @@ pub struct GitGraph {
     /// Commits a reload added above the previous newest one, shown as a pill.
     new_commit_count: usize,
     refreshing: Option<Task<()>>,
+    /// The commits of the current branch that aren't on its remote branch.
+    unpushed: FxHashSet<Oid>,
+    finding_unpushed: Task<()>,
     /// Groups collapsed in the branches tree, by `BranchTreeRow::Group::key`.
     branch_tree_collapsed: FxHashSet<SharedString>,
     branch_search_editor: Entity<Editor>,
@@ -1804,13 +1811,35 @@ impl GitGraph {
             previous_newest_sha: None,
             new_commit_count: 0,
             refreshing: None,
+            unpushed: FxHashSet::default(),
+            finding_unpushed: Task::ready(()),
             branch_tree_collapsed: FxHashSet::default(),
             branch_search_editor,
             branch_tree_scroll_handle: UniformListScrollHandle::new(),
         };
 
         this.fetch_initial_graph_data(cx);
+        this.find_unpushed(cx);
         this
+    }
+
+    fn find_unpushed(&mut self, cx: &Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        self.finding_unpushed = cx.spawn(async move |this, cx| {
+            let found = repository.update(cx, |repository, _| {
+                let upstream = repository.branch.as_ref().and_then(|branch| branch.upstream.as_ref());
+                let upstream = upstream.filter(|upstream| upstream.tracking.status().is_some());
+                let args = unpushed_args(upstream.map(|upstream| upstream.ref_name.as_ref()));
+                repository.send_job(None, move |state, _| async move {
+                    state.backend.run_command(args, Vec::new(), state.environment).await
+                })
+            });
+            // Fails in a repository without commits.
+            let found = found.await.ok().and_then(Result::ok).unwrap_or_default();
+            this.update(cx, |this, _| this.unpushed = parse_unpushed(&found).collect()).ok();
+        });
     }
 
     fn on_repository_event(&mut self, repository: Entity<Repository>, event: &RepositoryEvent, cx: &mut Context<Self>) {
@@ -1878,6 +1907,7 @@ impl GitGraph {
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
+                self.find_unpushed(cx);
                 if repository.read(cx).scan_id > 1 {
                     self.branch_filter =
                         kept_branch_filter(self.branch_filter.take(), &repository.read(cx).branch_list);
@@ -2827,6 +2857,7 @@ impl GitGraph {
                 has_parent: target.parent_count > 0,
                 has_parent_in_log: commit.data.links().next().is_some(),
                 has_child: self.child_index(index).is_some(),
+                is_unpushed: self.unpushed.contains(&target.sha),
                 rebase_in_progress: repository.read(cx).merge.rebase_in_progress,
                 branches: {
                     let repo = repository.read(cx);
@@ -3993,6 +4024,11 @@ impl Render for GitGraph {
             .on_action(cx.listener(|this, _: &DropCommit, window, cx| {
                 this.with_selected_commit(window, cx, commit_actions::drop_commit)
             }))
+            .on_action(
+                cx.listener(|this, _: &PushUpToHere, window, cx| {
+                    this.with_selected_commit(window, cx, push_up_to_here)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
                 this.with_selected_commit_in_workspace(window, cx, commit_actions::new_branch)
             }))

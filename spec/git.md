@@ -503,6 +503,22 @@ the selected commit, so the shortcuts also work in the log:
   (a plain rebase would flatten those); asks first when the commit is already
   on a remote branch. IntelliJ's Edit Commit Message is left out: amending is
   in the Commit window.
+- Push All up to Here…: pushes the commit and the older unpushed ones of the
+  current branch (`push <remote> <sha>:refs/heads/<remote branch>`, never
+  forced); newer commits stay local. Only for commits of the current branch
+  that its remote branch doesn't have.
+  - A window always asks first: Push "branch" to "remote/branch" with the
+    upstream's real name, the commits, and how many newer ones stay on this
+    Mac. Enter pushes, `escape` cancels.
+  - Without an upstream it creates "remote/branch" and sets it as the upstream.
+    The remote is the one the normal push uses: the push remote, else the only
+    one, else a picker asks.
+  - What the window showed is read again on Push. If the branch, its upstream or
+    the remote branch changed since, nothing is pushed and a message says so.
+  - Refused with the reason when the remote branch has commits the branch
+    doesn't (as of the last fetch; git's own rejection otherwise, with the
+    toast of the normal push), and on the other side of a merge than the remote
+    branch.
 - New Branch… (`cmd-alt-n`: created at the commit and checked out), New
   Tag….
 - Every branch pointing at the commit (local or remote; not tags,
@@ -531,8 +547,7 @@ the selected commit, so the shortcuts also work in the log:
 - While a rebase is stopped, the entries that move HEAD or rewrite history
   are disabled.
 - Left out: Show Repository at Revision, Fixup / Squash Into, Interactive
-  Rebase from Here, Push All up to Here, and Open on GitHub (no hosting
-  providers); in the branch submenu, In All Repositories, Compare with
+  Rebase from Here, and Open on GitHub (no hosting providers); in the branch submenu, In All Repositories, Compare with
   'current' and deleting remote branches.
 
 ## Commit range

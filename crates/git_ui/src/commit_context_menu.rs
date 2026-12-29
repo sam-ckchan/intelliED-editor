@@ -44,6 +44,8 @@ actions!(
         UndoCommit,
         /// Removes the selected commit from the current branch.
         DropCommit,
+        /// Pushes the selected commit and the unpushed ones before it, after asking.
+        PushUpToHere,
         /// Creates a branch at the selected commit and checks it out.
         NewBranch,
         /// Creates a tag at the selected commit.
@@ -68,6 +70,8 @@ pub(crate) struct CommitContextMenuData {
     /// The log can show a commit below it: it may leave out the parents.
     pub(crate) has_parent_in_log: bool,
     pub(crate) has_child: bool,
+    /// It is on the current branch but not on its remote branch.
+    pub(crate) is_unpushed: bool,
     /// Commits can't be picked, reset to or rewritten while a rebase is stopped.
     pub(crate) rebase_in_progress: bool,
     /// The branches pointing at the commit, each with its own submenu.
@@ -121,6 +125,11 @@ pub(crate) fn commit_context_menu(
             )
             .separator()
             .action_disabled_when(busy, "Drop Commit", DropCommit.boxed_clone())
+            .action_disabled_when(
+                busy || !commit.is_unpushed || commit.current_branch.is_none(),
+                "Push All up to Here…",
+                PushUpToHere.boxed_clone(),
+            )
             .separator()
             .map(|mut menu| {
                 for branch in &commit.branches {

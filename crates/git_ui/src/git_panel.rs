@@ -205,6 +205,7 @@ use workspace::notifications::NotifyTaskExt;
 
 use crate::changelists::Changelists;
 use crate::clone;
+use crate::commit_actions::run_git;
 use crate::commit_tooltip;
 use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
@@ -228,6 +229,8 @@ use crate::picker_prompt;
 use crate::project_diff::DeployBranchDiff;
 use crate::project_diff::Diff;
 use crate::project_diff::ProjectDiff;
+use crate::push_up_to::PushPlan;
+use crate::push_up_to::show_refusal;
 use crate::remote_output::RemoteAction;
 use crate::remote_output::SuccessMessage;
 use crate::remote_output::{self};
@@ -3603,6 +3606,54 @@ impl GitPanel {
             })?;
 
             anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Pushes exactly what `plan` says, or nothing if that isn't true any more.
+    pub(crate) fn push_up_to(
+        &mut self,
+        plan: PushPlan,
+        repo: Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.start_remote_operation(RemoteOperationKind::Push, cx) {
+            show_refusal(&anyhow::anyhow!("Another pull or push is still running"), window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
+                this.clear_remote_operation(cx);
+            });
+            if let Err(error) = plan.check_unchanged(&repo, cx).await {
+                cx.update(|window, cx| show_refusal(&error, window, cx))?;
+                return anyhow::Ok(());
+            }
+            let pushed = async {
+                let output = repo.update(cx, |repo, cx| {
+                    repo.push(plan.sha.clone().into(), plan.remote_ref().into(), plan.remote.clone().into(), None, cx)
+                });
+                let output = output.await??;
+                if plan.sets_upstream {
+                    for args in plan.set_upstream_args() {
+                        let set = run_git(&repo, None, args, Vec::new(), cx).await;
+                        set.context("The commits are pushed, but the upstream couldn't be set")?;
+                    }
+                }
+                anyhow::Ok(output)
+            };
+            let pushed = pushed.await;
+            this.update(cx, |this, cx| match pushed {
+                Ok(output) => {
+                    let remote = Remote { name: plan.remote.into() };
+                    this.show_remote_output(RemoteAction::Push(plan.branch.into(), remote), output, cx)
+                }
+                Err(e) => {
+                    log::error!("Error while pushing {:?}", e);
+                    this.show_error_toast("push", e, cx)
+                }
+            })
         })
         .detach_and_log_err(cx);
     }
