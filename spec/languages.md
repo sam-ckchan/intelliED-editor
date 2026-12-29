@@ -110,7 +110,10 @@
     `crates/language/src/fallback_syntaxes`, loaded as a small separate set
     that is looked up first (rebuilding the bundled set is too slow). TOML is
     patched for TOML 1.1 inline tables: spanning lines, comments and a
-    trailing comma, as tombi formats them.
+    trailing comma, as tombi formats them. SQL is replaced by one syntax for
+    PostgreSQL, MySQL and ClickHouse, as the bundled one leaves AND, AS, ON,
+    EXPLAIN and most dialect words plain. It matches words, not grammar: names
+    after a dot and type words used as column names (`date`) stay plain.
   - Tokenization is lazy (only up to the rows being shown) and incremental:
     an edit re-tokenizes from the nearest checkpoint until the parser state
     converges with the state recorded before the edit.

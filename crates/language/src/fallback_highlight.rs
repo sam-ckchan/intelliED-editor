@@ -49,9 +49,11 @@ static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(syntax::extra_newlines);
 /// one takes hundreds of milliseconds, while loading it takes a few.
 static PATCHED_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
     let mut builder = SyntaxSetBuilder::new();
-    let toml = SyntaxDefinition::load_from_str(include_str!("fallback_syntaxes/TOML.sublime-syntax"), true, None)
-        .expect("patched TOML syntax is valid");
-    builder.add(toml);
+    for syntax in
+        [include_str!("fallback_syntaxes/TOML.sublime-syntax"), include_str!("fallback_syntaxes/SQL.sublime-syntax")]
+    {
+        builder.add(SyntaxDefinition::load_from_str(syntax, true, None).expect("patched syntaxes are valid"));
+    }
     builder.build()
 });
 
@@ -601,6 +603,79 @@ mod tests {
         assert!(runs.contains(&("# c".into(), "comment".into())), "{runs:?}");
         assert!(runs.contains(&("}".into(), "punctuation".into())), "{runs:?}");
         assert!(runs.contains(&("k".into(), "tag".into())), "{runs:?}");
+    }
+
+    #[test]
+    fn test_highlights_sql_dialects() {
+        let theme = theme();
+        set_theme(&theme);
+        let runs = |source: &str| {
+            let buffer = TextBuffer::new(BufferId::new(1).unwrap(), source);
+            let highlighter = FallbackHighlighter::for_buffer(None, Some("q.sql"), buffer.snapshot()).unwrap();
+            highlighted(&highlighter, buffer.snapshot(), &theme)
+                .into_iter()
+                .filter(|(_, capture)| capture != "punctuation" && capture != "operator")
+                .collect::<Vec<_>>()
+        };
+        let has = |runs: &[(String, String)], text: &str, capture: &str| {
+            assert!(runs.contains(&(text.into(), capture.into())), "{text}: {runs:?}");
+        };
+        let plain = |runs: &[(String, String)], text: &str| {
+            assert!(runs.iter().all(|(run, _)| run != text), "{text}: {runs:?}");
+        };
+
+        let sql = runs("explain SELECT date, t.order FROM t WHERE a::date = $1 AND b #>> '{x}' IS NOT NULL -- it's");
+        for keyword in ["explain", "SELECT", "FROM", "AND", "IS", "NOT", "date"] {
+            has(&sql, keyword, "keyword");
+        }
+        has(&sql, "$1", "constant");
+        has(&sql, "'{x}'", "string");
+        has(&sql, "-- it's", "comment");
+        assert_eq!(sql.iter().filter(|(text, _)| text == "date").count(), 1, "the column stays plain: {sql:?}");
+        plain(&sql, "order");
+
+        // The closing dollar quote ends the string left open in the body.
+        let body = runs("DO $a$ BEGIN don't $a$; SELECT now()");
+        has(&body, "BEGIN", "keyword");
+        has(&body, "SELECT", "keyword");
+        has(&body, "now", "function");
+
+        let mysql = runs("SELECT `select`, IF(a, \"x\", 'it\\'s') # c\nFROM t");
+        has(&mysql, "IF", "function");
+        has(&mysql, "# c", "comment");
+        has(&mysql, "FROM", "keyword");
+        plain(&mysql, "select");
+
+        let clickhouse =
+            runs("SELECT string, {id:UInt32} FROM t PREWHERE x SETTINGS a = 1; CREATE TABLE t (a Nullable(String))");
+        for keyword in ["PREWHERE", "SETTINGS", "Nullable", "String"] {
+            has(&clickhouse, keyword, "keyword");
+        }
+        has(&clickhouse, "{id:UInt32}", "constant");
+        plain(&clickhouse, "string");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_long_query() {
+        set_theme(&theme());
+        LazyLock::force(&SYNTAX_SET);
+        let start = Instant::now();
+        LazyLock::force(&PATCHED_SYNTAX_SET);
+        eprintln!("load patched syntaxes: {:?}", start.elapsed());
+        let source = "SELECT a.id, count(*) AS n FROM orders AS a LEFT JOIN b ON a.id = b.id\nWHERE a.day >= '2026-01-01' AND b.kind IN (1, 2) -- c\n";
+        let mut buffer = TextBuffer::new(BufferId::new(1).unwrap(), source.repeat(1_000));
+        let highlighter = FallbackHighlighter::for_buffer(None, Some("q.sql"), buffer.snapshot()).unwrap();
+        let start = Instant::now();
+        highlighter.highlight_runs(buffer.snapshot(), 0..buffer.len());
+        eprintln!("highlight 2,000 lines: {:?}", start.elapsed());
+        let middle = buffer.len() / 2;
+        let start = Instant::now();
+        for _ in 0..100 {
+            buffer.edit([(middle..middle, "x")]);
+            highlighter.highlight_runs(buffer.snapshot(), middle..middle + 3_000);
+        }
+        eprintln!("one keystroke: {:?}", start.elapsed() / 100);
     }
 
     #[test]

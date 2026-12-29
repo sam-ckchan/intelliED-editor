@@ -1,0 +1,134 @@
+%YAML 1.2
+---
+# Replaces the bundled SQL syntax, which leaves AND, AS, ON, NOT, EXPLAIN and most dialect words
+# uncoloured. One syntax for PostgreSQL, MySQL and ClickHouse; it matches words, not grammar.
+name: SQL
+file_extensions: [sql, ddl, dml]
+scope: source.sql
+variables:
+  keywords: |-
+    (?x:
+      add|all|alter|analyze|and|anti|any|array|as|asc|asof|attach|auto_increment|before|begin|between|by|
+      call|cascade|case|change|check|cluster|collate|column|columns|commit|concurrently|conflict|
+      constraint|copy|create|cross|current|cycle|database|databases|deallocate|declare|default|deferrable|
+      deferred|delete|desc|describe|detach|dictionary|distinct|do|drop|duplicate|each|else|elseif|elsif|
+      end|engine|escape|except|exception|exclude|excluded|execute|exists|explain|extension|fetch|filter|
+      final|following|for|force|foreign|format|from|full|function|generated|global|grant|group|grouping|
+      having|if|ignore|ilike|immediate|in|index|inner|insert|instead|interpolate|intersect|into|invoker|is|
+      isnull|join|kill|lateral|left|like|limit|listen|local|lock|loop|match|materialized|merge|minus|
+      modify|natural|no|not|nothing|notify|notnull|nowait|nulls|of|offset|on|only|optimize|or|order|outer|
+      over|overlaps|partition|perform|preceding|prepare|prewhere|primary|procedure|projection|qualify|raise|range|
+      recursive|references|refresh|regexp|rename|replace|restrict|return|returning|returns|revoke|right|
+      rlike|rollback|rollup|row|rows|sample|savepoint|schema|security|select|semi|sequence|set|settings|
+      share|show|similar|skip|some|start|step|straight_join|table|tablesample|temporary|then|ties|to|
+      totals|trigger|truncate|ttl|unbounded|union|unique|unlock|unlogged|unsigned|update|use|using|vacuum|
+      values|view|when|where|while|window|with|within|without
+    )
+  types: |-
+    (?x:
+      bigint|bigserial|binary|bit|blob|bool|boolean|bytea|char|character|cidr|citext|decimal|double|enum|
+      float|float4|float8|hstore|inet|int|int2|int4|int8|integer|jsonb|longblob|longtext|macaddr|
+      mediumblob|mediumint|mediumtext|money|nchar|numeric|nvarchar|precision|real|regclass|serial|smallint|
+      smallserial|timestamptz|timetz|tinyblob|tinyint|tinytext|tsquery|tsvector|varbinary|varchar|varying|
+      xml
+    )
+  # Also common column names, so only coloured where a type is expected.
+  ambiguous_types: (?:date|time|timestamp|datetime|text|json|uuid|interval|year|point)
+  # Case-sensitive, unlike the rest.
+  clickhouse_types: |-
+    (?x:
+      Array|AggregateFunction|SimpleAggregateFunction|Bool|Date|Date32|DateTime|DateTime64|Decimal|
+      Decimal32|Decimal64|Decimal128|Decimal256|Dynamic|Enum8|Enum16|FixedString|Float32|Float64|Int8|
+      Int16|Int32|Int64|Int128|Int256|IPv4|IPv6|JSON|LowCardinality|Map|Nested|Nullable|String|Tuple|UInt8|
+      UInt16|UInt32|UInt64|UInt128|UInt256|UUID|Variant
+    )
+contexts:
+  main:
+    - include: comments
+    - include: strings
+    # PostgreSQL's dollar quotes hold function bodies; the closing quote ends anything left open inside.
+    - match: \$([A-Za-z_]\w*)?\$
+      scope: punctuation.definition.string.sql
+      push: dollar_quoted
+      with_prototype:
+        - match: (?=\$\1\$)
+          pop: true
+    - match: \$\d+|@@?\w+|\{\w+:[^{}'\n]+\}
+      scope: constant.other.placeholder.sql
+    - match: \b(?:0[xX]\h+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b
+      scope: constant.numeric.sql
+    - match: (?i)(::)\s*({{types}}|{{ambiguous_types}})\b
+      captures:
+        2: storage.type.sql
+    # A name after a dot is never a keyword: `t.order`.
+    - match: \.\s*([A-Za-z_]\w*)(?=\()
+      captures:
+        1: support.function.sql
+    - match: \.\s*[A-Za-z_]\w*
+    - match: \b{{clickhouse_types}}\b
+      scope: storage.type.sql
+    - match: (?i)\b(?:true|false|null)\b
+      scope: constant.language.sql
+    - match: (?i)\b(?:primary|foreign|duplicate|unique)\s+key\b|\bnulls\s+(?:first|last)\b
+      scope: keyword.other.sql
+    # A column's type in a definition: `created date NOT NULL`.
+    - match: (?i)\b(?=\w+\s+{{ambiguous_types}}\b)(?!{{keywords}}\b)[a-z_]\w*\s+({{ambiguous_types}})\b(?=\s*(?:,|\)|$|not\b|null\b|default\b|primary\b))
+      captures:
+        1: storage.type.sql
+    - match: (?i)\b{{ambiguous_types}}\b(?=\s*['\d]|\()
+      scope: storage.type.sql
+    - match: (?i)\b(?:if|left|right|replace|truncate|insert|format)(?=\()
+      scope: support.function.sql
+    - match: (?i)\b{{keywords}}\b
+      scope: keyword.other.sql
+    - match: (?i)\b{{types}}\b
+      scope: storage.type.sql
+    - match: \b[A-Za-z_]\w*(?=\()
+      scope: support.function.sql
+    - match: \b\w+\b
+  dollar_quoted:
+    - match: \$([A-Za-z_]\w*)?\$
+      scope: punctuation.definition.string.sql
+      pop: true
+    - include: main
+  comments:
+    - match: --
+      scope: comment.line.sql
+      push: line_comment
+    # MySQL and ClickHouse, but not PostgreSQL's `#>`, `#>>` and `#-`.
+    - match: \#(?![>-])
+      scope: comment.line.sql
+      push: line_comment
+    - match: /\*
+      push: block_comment
+  line_comment:
+    - meta_scope: comment.line.sql
+    - match: $
+      pop: true
+  block_comment:
+    - meta_scope: comment.block.sql
+    - match: \*/
+      pop: true
+  strings:
+    - match: "'"
+      push: single_quoted
+    - match: '"'
+      push: double_quoted
+    - match: '`'
+      push: back_quoted
+  single_quoted:
+    - meta_scope: string.quoted.single.sql
+    - match: "''|\\\\."
+      scope: constant.character.escape.sql
+    - match: "'"
+      pop: true
+  double_quoted:
+    - meta_scope: string.quoted.double.sql
+    - match: '""|\\.'
+      scope: constant.character.escape.sql
+    - match: '"'
+      pop: true
+  # A quoted name is a name, so it stays plain.
+  back_quoted:
+    - match: '`'
+      pop: true
