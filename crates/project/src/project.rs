@@ -14,6 +14,7 @@ pub mod image_store;
 mod java_classes;
 pub mod java_counts;
 mod java_effects;
+pub mod java_extract;
 pub mod java_implementations;
 pub mod java_imports;
 mod java_index;

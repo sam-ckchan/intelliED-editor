@@ -239,6 +239,8 @@ pub(crate) struct Index<'a> {
     parser: tree_sitter::Parser,
     /// Names may mean declarations in libraries, not only `Res::Lib`.
     pub(crate) into_libraries: bool,
+    /// How many `? extends A` were taken for an `A` so far.
+    pub(crate) wildcards: usize,
 }
 
 pub(crate) fn text<'t>(f: &'t File, n: Node) -> &'t str {
@@ -418,6 +420,7 @@ impl<'a> Index<'a> {
             guard_hits: Cell::new(0),
             parser,
             into_libraries: false,
+            wildcards: 0,
         }
     }
 
@@ -807,7 +810,7 @@ impl<'a> Index<'a> {
         TypeName::None
     }
 
-    fn lang(&mut self, name: &str) -> Ty {
+    pub(crate) fn lang(&mut self, name: &str) -> Ty {
         match self.by_fqn(0, &format!("java.lang.{name}")) {
             Some(t) => Ty::Class(t, vec![]),
             None => Ty::Lib,
@@ -844,10 +847,13 @@ impl<'a> Index<'a> {
                     b => b,
                 }
             }
-            "wildcard" => match kids(n).into_iter().rfind(|k| is_type_node(k.kind())) {
-                Some(k) => self.ty_of_node(fid, k),
-                None => self.lang("Object"),
-            },
+            "wildcard" => {
+                self.wildcards += 1;
+                match kids(n).into_iter().rfind(|k| is_type_node(k.kind())) {
+                    Some(k) => self.ty_of_node(fid, k),
+                    None => self.lang("Object"),
+                }
+            }
             "array_type" => {
                 let e = field(n, "element").map(|e| self.ty_of_node(fid, e)).unwrap_or(Ty::Unknown);
                 (0..dims(n).max(1)).fold(e, |t, _| Ty::Array(Box::new(t)))

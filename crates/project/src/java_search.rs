@@ -710,7 +710,7 @@ pub(crate) mod tests {
         ),
         (
             "java/util/List.java",
-            "package java.util; public interface List<E> { E get(int i); void forEach(java.util.function.Consumer<E> c); <R> List<R> map(java.util.function.Function<E, R> f); }",
+            "package java.util; public interface List<E> { E get(int i); static <T> List<T> of(T... all) { return null; } void forEach(java.util.function.Consumer<E> c); <R> List<R> map(java.util.function.Function<E, R> f); }",
         ),
         (
             "java/util/function/Consumer.java",

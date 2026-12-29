@@ -23,6 +23,7 @@ use crate::UsageKind;
 use crate::java_effects::EffectsReader;
 use crate::java_imports::Edits;
 use crate::java_imports::apply;
+use crate::java_imports::is_after_dot;
 use crate::java_imports::remove_left_over;
 use crate::java_imports::with_index;
 use crate::java_index::File;
@@ -336,31 +337,6 @@ impl<'t> Inline<'_, '_, 't> {
         if value.chars().count() > 50 { format!("{}…", value.chars().take(49).collect::<String>()) } else { value }
     }
 
-    /// The names in the value, with whether each stands alone: not `b` in `a.b`.
-    fn names(&self, node: Node<'t>) -> Vec<(Node<'t>, bool)> {
-        let mut found = Vec::new();
-        let mut stack = vec![node];
-        while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "identifier" | "type_identifier") {
-                let is_part = node.parent().is_some_and(|parent| match parent.kind() {
-                    "field_access" => field(parent, "field").is_some_and(|it| it.id() == node.id()),
-                    "method_invocation" => {
-                        field(parent, "object").is_some()
-                            && field(parent, "name").is_some_and(|it| it.id() == node.id())
-                    }
-                    "method_reference" | "scoped_type_identifier" | "scoped_identifier" => {
-                        kids(parent).first().is_some_and(|first| first.id() != node.id())
-                    }
-                    _ => false,
-                });
-                found.push((node, !is_part));
-            }
-            stack.extend(kids(node));
-        }
-        found.sort_by_key(|(node, _)| node.start_byte());
-        found
-    }
-
     fn usage(&mut self, at: usize) -> Result<Use<'t>> {
         let node = node_at(self.parsed, at);
         let Some(access) = node.parent().filter(|parent| {
@@ -393,7 +369,7 @@ impl<'t> Inline<'_, '_, 't> {
             }
             stack.extend(kids(node));
         }
-        let names = self.names(self.declared.value);
+        let names = names_in(self.declared.value);
         names.into_iter().filter(|(_, alone)| *alone).any(|(name, _)| {
             let Res::Sym(found, _) = self.index.resolve(self.file, name.start_byte()) else {
                 return name.kind() == "identifier" && !EffectsReader::new(self.index, self.file).is_type(name);
@@ -472,7 +448,7 @@ impl<'t> Inline<'_, '_, 't> {
 
     /// Lambdas and inner classes only see variables that are never written again.
     fn check_captured(&mut self) -> Result<()> {
-        for (name, _) in self.names(self.declared.value) {
+        for (name, _) in names_in(self.declared.value) {
             let Res::Sym(found, _) = self.index.resolve(self.file, name.start_byte()) else { continue };
             for (file, at) in found {
                 let is_local = file == self.file
@@ -501,7 +477,7 @@ impl<'t> Inline<'_, '_, 't> {
         };
         let mut unclear = None;
         let mut new_names = Vec::new();
-        for (name, alone) in self.names(value) {
+        for (name, alone) in names_in(value) {
             match self.index.resolve(self.file, name.start_byte()) {
                 Res::Sym(found, _) if found == [(self.file, name.start_byte())] => new_names.push(name),
                 Res::Lib | Res::Unknown if alone && name.kind() == "identifier" => unclear = Some(name),
@@ -772,8 +748,8 @@ impl<'t> Inline<'_, '_, 't> {
         }
 
         let value = peeled(self.declared.value);
-        let value_names = self.names(value);
-        let type_names = self.names(self.declared.ty);
+        let value_names = names_in(value);
+        let type_names = names_in(self.declared.ty);
         for (usage, copy) in uses.iter().zip(copies) {
             let line = self.line(usage.whole);
             let start = moved(copy.range.start);
@@ -819,7 +795,7 @@ impl<'t> Inline<'_, '_, 't> {
             if !seen.insert(member.id()) {
                 continue;
             }
-            for (name, _) in self.names(member) {
+            for (name, _) in names_in(member) {
                 let at = name.start_byte();
                 if edits.iter().any(|(range, _)| range.contains(&at)) {
                     continue;
@@ -861,8 +837,22 @@ impl<'t> Inline<'_, '_, 't> {
     }
 }
 
+/// The names in the code, with whether each stands alone: not `b` in `a.b`.
+pub(crate) fn names_in(node: Node<'_>) -> Vec<(Node<'_>, bool)> {
+    let mut found = Vec::new();
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "identifier" | "type_identifier") {
+            found.push((node, !is_after_dot(node)));
+        }
+        stack.extend(kids(node));
+    }
+    found.sort_by_key(|(node, _)| node.start_byte());
+    found
+}
+
 /// What a name means, with the places in its own file `moved`.
-fn meaning(
+pub(crate) fn meaning(
     index: &mut Index,
     file: FileId,
     at: usize,
@@ -900,7 +890,7 @@ fn is_only_read(usage: Node) -> bool {
 }
 
 /// A call whose result has a type that the place where it is used may decide.
-fn is_generic_call(index: &mut Index, file: FileId, value: Node) -> bool {
+pub(crate) fn is_generic_call(index: &mut Index, file: FileId, value: Node) -> bool {
     let parsed = index.files[file].clone();
     let Some(name) = field(value, "name").filter(|_| value.kind() == "method_invocation") else {
         return matches!(value.kind(), "ternary_expression" | "switch_expression")
@@ -918,11 +908,11 @@ fn is_generic_call(index: &mut Index, file: FileId, value: Node) -> bool {
     })
 }
 
-fn is_function(value: Node) -> bool {
+pub(crate) fn is_function(value: Node) -> bool {
     matches!(value.kind(), "lambda_expression" | "method_reference")
 }
 
-fn peeled(mut node: Node) -> Node {
+pub(crate) fn peeled(mut node: Node) -> Node {
     while node.kind() == "parenthesized_expression"
         && let [inner] = kids(node)[..]
         && node.named_child_count() == 1
@@ -933,13 +923,13 @@ fn peeled(mut node: Node) -> Node {
 }
 
 /// The `<>` of `new ArrayList<>()`.
-fn diamond(value: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn diamond(value: Node<'_>) -> Option<Node<'_>> {
     let created = field(value, "type").filter(|_| value.kind() == "object_creation_expression")?;
     let arguments = child(created, "type_arguments").filter(|_| created.kind() == "generic_type")?;
     kids(arguments).is_empty().then_some(arguments)
 }
 
-fn body_around(node: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn body_around(node: Node<'_>) -> Option<Node<'_>> {
     let mut parent = node.parent();
     while let Some(node) = parent {
         if matches!(node.kind(), "class_body" | "interface_body" | "enum_body" | "annotation_type_body") {
@@ -951,7 +941,7 @@ fn body_around(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The outermost method, field or initializer around a place that is still in a class.
-fn member_around(node: Node<'_>) -> Node<'_> {
+pub(crate) fn member_around(node: Node<'_>) -> Node<'_> {
     let (mut child, mut member) = (node, node);
     while let Some(parent) = child.parent() {
         if matches!(parent.kind(), "class_body" | "interface_body" | "enum_body" | "enum_body_declarations")

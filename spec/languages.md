@@ -328,6 +328,25 @@
   - An import goes only if its name is nowhere in the code but after a dot. So wildcard imports always stay, a static one
     stays if its name is anywhere, and any import stays that a Javadoc reference (`{@link …}`, `@see`, `@throws` and the
     like) names. Names in other comments and strings don't count.
+- Java extract (`project::java_extract`), without a language server: a selected expression becomes a variable or a
+  constant, from Show Code Actions (`alt-enter`) and, only when it fits, the right-click menu. No shortcuts.
+  - The selection must be exactly one expression with a value; spaces around it and the `;` behind it don't matter.
+    Assignments, `null`, `this`, names of classes and calls without a result are refused.
+  - Variable: declared before the statement. A branch, loop or `case ->` without braces gets them, with a `yield` where
+    the case has a value. It is refused where the expression would run at another time, a different number of times, before
+    code that comes first now, or outside of its `try`: in the right side of `&&`, a branch of `?:`, the condition of a
+    loop, a lambda. Values that nothing can change may leave those.
+  - The type is written out, with its import; `var` is for `new X()`, as in the project, and for types with wildcards.
+    Where the type isn't certain or comes from the place, it is refused.
+  - Constant: `private static final`, after the constants at the top of the class, below those that it uses. Only for
+    literals, other constants and objects of the JDK that never change, made of those. Not for something that can be
+    changed (arrays, own objects), and not in interfaces or the arguments of enum constants.
+  - Equal expressions are a second entry (`… for All Equal Expressions`), never done unasked. For a variable: those after
+    it in the same block, if nothing can change the value. For a constant: those in the same class.
+  - The result is resolved again like that of an inline before anything is changed.
+  - The new name is then selected at all its places (`editor::java_naming`) and what is typed there belongs to the same
+    undo step. Enter ends that and asks for another name if it isn't valid or taken; Escape or selecting something else
+    ends it as it is.
 - Usages (`alt-f7`) open in the references tab (`editor.md`), from a declaration or a usage. Java needs no language
   server for it (`project::java_usages`); it reads the source as the rename does and keeps nothing in memory.
   - It covers methods, classes, fields, constructors, enum constants, record components, parameters, local variables

@@ -402,9 +402,7 @@ impl<'i, 's> EffectsReader<'i, 's> {
         let is_static = has_mod(&file, declaration, "static") || declaration.kind() == "constant_declaration";
         let mut child = place;
         while let Some(parent) = child.parent() {
-            let is = |name: &str| field(parent, name).is_some_and(|part| part.id() == child.id());
-            let earlier: Vec<_> =
-                parts(parent).into_iter().filter(|part| part.end_byte() <= child.start_byte()).collect();
+            let earlier = parts_before(parent, child);
             if parent.id() == declaration.id() {
                 way.before = way.before.and(self.all(&earlier));
                 return way;
@@ -425,114 +423,134 @@ impl<'i, 's> EffectsReader<'i, 's> {
                 way.sometimes |= way.before.leaves;
                 return way;
             }
-            match parent.kind() {
-                "lambda_expression"
-                | "class_body"
-                | "enum_body"
-                | "interface_body"
-                | "enum_body_declarations"
-                | "annotation_type_body" => {
-                    way.again = true;
-                    way.captured = true;
-                }
-                "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => {
-                    way.again = true;
-                }
-                "if_statement" | "ternary_expression" => {
-                    if !is("condition") {
-                        let condition = field(parent, "condition").map(|it| self.effects(it));
-                        way.before = way.before.and(condition.unwrap_or_default());
-                        way.sometimes = true;
-                    }
-                }
-                "binary_expression" => {
-                    way.before = way.before.and(self.all(&earlier));
-                    let operator = field(parent, "operator").map(|operator| operator.kind());
-                    way.sometimes |= is("right") && matches!(operator, Some("&&" | "||"));
-                }
-                "while_statement" | "do_statement" => {
-                    way.sometimes = true;
-                    way.again = true;
-                }
-                "for_statement" => {
-                    if is("init") {
-                        way.before = way.before.and(self.all(&earlier));
-                    } else {
-                        way.sometimes = true;
-                        way.again = true;
-                    }
-                }
-                "enhanced_for_statement" => {
-                    if !is("value") {
-                        way.sometimes = true;
-                        way.again = true;
-                    }
-                }
-                "switch_expression" => {
-                    if !is("condition") {
-                        way.before = way.before.and(self.all(&earlier));
-                        way.sometimes = true;
-                    }
-                }
-                "catch_clause" | "finally_clause" | "synchronized_statement" => {
-                    way.before = way.before.and(Effects::RUNS);
+            self.step(&mut way, parent, child);
+            child = parent;
+        }
+        way
+    }
+
+    /// What runs from the start of `statement` until `place` in it is reached.
+    pub(crate) fn way_in(&mut self, statement: Node, place: Node) -> Way {
+        let mut way = Way::default();
+        let mut child = place;
+        while child.id() != statement.id()
+            && let Some(parent) = child.parent()
+        {
+            self.step(&mut way, parent, child);
+            child = parent;
+        }
+        way
+    }
+
+    /// Adds what `parent` does before `child` to the way.
+    fn step(&mut self, way: &mut Way, parent: Node, child: Node) {
+        let is = |name: &str| field(parent, name).is_some_and(|part| part.id() == child.id());
+        let earlier = parts_before(parent, child);
+        match parent.kind() {
+            "lambda_expression"
+            | "class_body"
+            | "enum_body"
+            | "interface_body"
+            | "enum_body_declarations"
+            | "annotation_type_body" => {
+                way.again = true;
+                way.captured = true;
+            }
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => {
+                way.again = true;
+            }
+            "if_statement" | "ternary_expression" => {
+                if !is("condition") {
+                    let condition = field(parent, "condition").map(|it| self.effects(it));
+                    way.before = way.before.and(condition.unwrap_or_default());
                     way.sometimes = true;
                 }
-                "try_statement" | "try_with_resources_statement" => {
+            }
+            "binary_expression" => {
+                way.before = way.before.and(self.all(&earlier));
+                let operator = field(parent, "operator").map(|operator| operator.kind());
+                way.sometimes |= is("right") && matches!(operator, Some("&&" | "||"));
+            }
+            "while_statement" | "do_statement" => {
+                way.sometimes = true;
+                way.again = true;
+            }
+            "for_statement" => {
+                if is("init") {
                     way.before = way.before.and(self.all(&earlier));
-                    way.caught = true;
-                }
-                "assignment_expression" => {
-                    let left = field(parent, "left").filter(|left| left.id() != child.id());
-                    if let Some(left) = left {
-                        let is_compound = field(parent, "operator").is_none_or(|operator| operator.kind() != "=");
-                        let target = match left.kind() {
-                            _ if is_compound => self.effects(left),
-                            "identifier" => Effects::NONE,
-                            _ => self.all(&parts(left)),
-                        };
-                        way.before = way.before.and(target);
-                    }
-                }
-                "block"
-                | "constructor_body"
-                | "switch_block"
-                | "switch_block_statement_group"
-                | "switch_rule"
-                | "expression_statement"
-                | "labeled_statement"
-                | "parenthesized_expression"
-                | "argument_list"
-                | "variable_declarator"
-                | "local_variable_declaration"
-                | "field_declaration"
-                | "constant_declaration"
-                | "return_statement"
-                | "throw_statement"
-                | "yield_statement"
-                | "array_initializer"
-                | "array_access"
-                | "array_creation_expression"
-                | "dimensions_expr"
-                | "unary_expression"
-                | "cast_expression"
-                | "instanceof_expression"
-                | "method_invocation"
-                | "object_creation_expression"
-                | "field_access"
-                | "method_reference"
-                | "explicit_constructor_invocation" => {
-                    way.before = way.before.and(self.all(&earlier));
-                    way.sometimes |= way.before.leaves;
-                }
-                _ => {
+                } else {
                     way.sometimes = true;
                     way.again = true;
                 }
             }
-            child = parent;
+            "enhanced_for_statement" => {
+                if !is("value") {
+                    way.sometimes = true;
+                    way.again = true;
+                }
+            }
+            "switch_expression" => {
+                if !is("condition") {
+                    way.before = way.before.and(self.all(&earlier));
+                    way.sometimes = true;
+                }
+            }
+            "catch_clause" | "finally_clause" | "synchronized_statement" => {
+                way.before = way.before.and(Effects::RUNS);
+                way.sometimes = true;
+            }
+            "try_statement" | "try_with_resources_statement" => {
+                way.before = way.before.and(self.all(&earlier));
+                way.caught = true;
+            }
+            "assignment_expression" => {
+                let left = field(parent, "left").filter(|left| left.id() != child.id());
+                if let Some(left) = left {
+                    let is_compound = field(parent, "operator").is_none_or(|operator| operator.kind() != "=");
+                    let target = match left.kind() {
+                        _ if is_compound => self.effects(left),
+                        "identifier" => Effects::NONE,
+                        _ => self.all(&parts(left)),
+                    };
+                    way.before = way.before.and(target);
+                }
+            }
+            "block"
+            | "constructor_body"
+            | "switch_block"
+            | "switch_block_statement_group"
+            | "switch_rule"
+            | "expression_statement"
+            | "labeled_statement"
+            | "parenthesized_expression"
+            | "argument_list"
+            | "variable_declarator"
+            | "local_variable_declaration"
+            | "field_declaration"
+            | "constant_declaration"
+            | "return_statement"
+            | "throw_statement"
+            | "yield_statement"
+            | "array_initializer"
+            | "array_access"
+            | "array_creation_expression"
+            | "dimensions_expr"
+            | "unary_expression"
+            | "cast_expression"
+            | "instanceof_expression"
+            | "method_invocation"
+            | "object_creation_expression"
+            | "field_access"
+            | "method_reference"
+            | "explicit_constructor_invocation" => {
+                way.before = way.before.and(self.all(&earlier));
+                way.sometimes |= way.before.leaves;
+            }
+            _ => {
+                way.sometimes = true;
+                way.again = true;
+            }
         }
-        way
     }
 }
 
@@ -559,6 +577,10 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
                 )
         })
         .collect()
+}
+
+fn parts_before<'t>(parent: Node<'t>, child: Node) -> Vec<Node<'t>> {
+    parts(parent).into_iter().filter(|part| part.end_byte() <= child.start_byte()).collect()
 }
 
 #[cfg(test)]

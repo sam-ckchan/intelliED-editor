@@ -356,7 +356,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_rename.is_some() {
+        if self.pending_rename.is_some() || self.java_naming.is_some() {
             return;
         }
 

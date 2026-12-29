@@ -35,6 +35,8 @@ use crate::SelectionExt;
 use crate::ToDisplayPoint;
 use crate::ToggleCodeActions;
 use crate::ToggleMinimap;
+use crate::actions::ExtractConstant;
+use crate::actions::ExtractVariable;
 use crate::actions::Format;
 use crate::actions::FormatSelections;
 use crate::actions::ImportClass;
@@ -241,6 +243,8 @@ pub fn deploy_context_menu(
                 .action_disabled_when(!can_edit, "Rename Symbol", Box::new(Rename))
                 .when_some(java.import, |menu, label| menu.action(label, Box::new(ImportClass)))
                 .when_some(java.inline, |menu, label| menu.action(label, Box::new(InlineVariable)))
+                .when(java.extract.is_in_method, |menu| menu.action("Extract Variable", Box::new(ExtractVariable)))
+                .when(java.extract.may_be_constant, |menu| menu.action("Extract Constant", Box::new(ExtractConstant)))
                 .when(java.has_unused_imports, |menu| {
                     menu.action("Remove Unused Imports", Box::new(RemoveUnusedImports))
                 })

@@ -61,6 +61,7 @@ mod diagnostics;
 mod diff_sides;
 mod input;
 mod java_actions;
+mod java_naming;
 mod markdown_actions;
 mod navigation;
 mod occurrences;
@@ -1298,6 +1299,7 @@ pub struct Editor {
     linked_editing_range_task: Option<Task<Option<()>>>,
     linked_edit_ranges: linked_editing_ranges::LinkedEditingRanges,
     pending_rename: Option<RenameState>,
+    java_naming: Option<java_naming::Naming>,
     searchable: bool,
     cursor_shape: CursorShape,
     /// Whether the cursor is offset one character to the left when something is
@@ -2201,6 +2203,7 @@ impl Editor {
             document_highlights_task: None,
             linked_editing_range_task: None,
             pending_rename: None,
+            java_naming: None,
             searchable: !is_minimap,
             cursor_shape: CursorShape::Bar,
             cursor_offset_on_selection: false,
@@ -2935,6 +2938,9 @@ impl Editor {
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.selection_mark_mode = false;
 
+        if self.end_naming(false, window, cx) {
+            return;
+        }
         if self.dismiss_menus_and_popups(true, window, cx) {
             cx.notify();
             return;
@@ -5742,6 +5748,7 @@ impl Editor {
         if self.read_only(cx) || self.toggle_saved_rename(false, window, cx) {
             return;
         }
+        self.java_naming = None;
 
         if let Some(transaction_id) = self.buffer.update(cx, |buffer, cx| buffer.undo(cx)) {
             let transaction = self.selection_history.transaction(transaction_id);
@@ -6405,6 +6412,7 @@ impl Editor {
                 log::error!("unexpectedly ended a transaction that wasn't started by this editor");
             }
 
+            self.group_naming(cx);
             cx.emit(EditorEvent::Edited { transaction_id });
             Some(transaction_id)
         } else {

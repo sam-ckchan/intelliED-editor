@@ -1278,6 +1278,7 @@ impl Editor {
         self.invalidate_autoclose_regions(&selection_anchors, buffer);
         self.snippet_stack.invalidate(&selection_anchors, buffer);
         self.take_rename(false, window, cx);
+        self.check_naming(cx);
 
         self.follow_occurrence(cx);
 

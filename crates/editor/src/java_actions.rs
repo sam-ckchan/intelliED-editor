@@ -16,6 +16,8 @@ use project::CodeAction;
 use project::LspAction;
 use project::Project;
 use project::ProjectTransaction;
+use project::java_extract::ExtractTo;
+use project::java_extract::JavaExtract;
 use project::java_imports::FoundClass;
 use project::java_inline::JavaInline;
 use serde::Deserialize;
@@ -23,6 +25,8 @@ use serde::Serialize;
 use util::ResultExt as _;
 
 use crate::Editor;
+use crate::actions::ExtractConstant;
+use crate::actions::ExtractVariable;
 use crate::actions::ImportClass;
 use crate::actions::InlineVariable;
 use crate::actions::RemoveUnusedImports;
@@ -40,6 +44,7 @@ pub(crate) struct JavaActions {
 enum JavaAction {
     Import { path: String },
     Inline { only_here: bool },
+    Extract(ExtractTo),
     RemoveUnusedImports,
 }
 
@@ -67,6 +72,24 @@ fn inline_label(inline: &JavaInline) -> String {
     format!("Inline {} '{}'", inline.kind, inline.name)
 }
 
+fn extract_titles(found: JavaExtract) -> Vec<(String, JavaAction)> {
+    let title = |title: &str, constant, all| (title.to_string(), JavaAction::Extract(ExtractTo { constant, all }));
+    let mut titles = Vec::new();
+    if found.is_in_method {
+        titles.push(title("Extract Variable", false, false));
+        if found.is_again_in_block {
+            titles.push(title("Extract Variable for All Equal Expressions", false, true));
+        }
+    }
+    if found.may_be_constant {
+        titles.push(title("Extract Constant", true, false));
+        if found.is_again_in_class {
+            titles.push(title("Extract Constant for All Equal Expressions", true, true));
+        }
+    }
+    titles
+}
+
 fn imports_label(count: usize) -> String {
     if count == 1 { "1 unused import".into() } else { format!("{count} unused imports") }
 }
@@ -86,10 +109,12 @@ impl CodeActionProvider for JavaActions {
         let project = self.project.read(cx);
         let classes = project.java_classes_to_import(buffer, range.start, cx);
         let inline = project.java_inline_at(buffer, range.start, cx);
+        let extract = project.java_extract_at(buffer, &range, cx);
         let unused = project.unused_java_imports(buffer, cx);
         cx.background_spawn(async move {
             let mut titles = import_titles(classes.await.log_err().unwrap_or_default());
             titles.extend(inline.await.iter().flat_map(inline_titles));
+            titles.extend(extract_titles(extract.await));
             let unused = unused.await;
             if unused > 0 {
                 titles.push((format!("Remove {}", imports_label(unused)), JavaAction::RemoveUnusedImports));
@@ -115,16 +140,17 @@ impl CodeActionProvider for JavaActions {
         buffer: Entity<Buffer>,
         action: CodeAction,
         _push_to_history: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<ProjectTransaction>> {
         // Called while the editor is being updated; touch it once that ends.
         let editor = self.editor.clone();
-        cx.spawn(async move |cx| {
+        window.spawn(cx, async move |cx| {
             let LspAction::Action(chosen) = action.lsp_action else { return Ok(ProjectTransaction::default()) };
             let chosen = serde_json::from_value(chosen.data.unwrap_or_default())?;
             let position = action.range.start;
-            editor.update(cx, |editor, cx| match chosen {
+            editor.update_in(cx, |editor, window, cx| match chosen {
+                JavaAction::Extract(to) => editor.extract_java(buffer, action.range, to, window, cx),
                 JavaAction::Import { path } => editor.import_java_class(buffer, path, cx),
                 JavaAction::Inline { only_here } => editor.inline_java(buffer, position, only_here, cx),
                 JavaAction::RemoveUnusedImports => editor.remove_unused_java_imports(buffer, cx),
@@ -139,6 +165,7 @@ impl CodeActionProvider for JavaActions {
 pub(crate) struct JavaMenu {
     pub(crate) import: Option<String>,
     pub(crate) inline: Option<String>,
+    pub(crate) extract: JavaExtract,
     pub(crate) has_unused_imports: bool,
 }
 
@@ -157,6 +184,10 @@ impl Editor {
         JavaMenu {
             import: project.unknown_java_class(&buffer, position, cx).map(|name| format!("Import Class '{name}'")),
             inline: project.java_inline_now(&buffer, position, cx).as_ref().map(inline_label),
+            extract: self
+                .java_selection(cx)
+                .map(|(buffer, range)| project.java_extract_now(&buffer, &range, cx))
+                .unwrap_or_default(),
             has_unused_imports: project.is_at_unused_java_imports(&buffer, position, cx),
         }
     }
@@ -212,10 +243,53 @@ impl Editor {
         .detach();
     }
 
-    fn say(&self, message: String, cx: &mut App) {
+    pub(crate) fn say(&self, message: String, cx: &mut App) {
         if let Some(workspace) = self.workspace() {
             show_message(message, &workspace.downgrade(), cx);
         }
+    }
+
+    fn java_selection(&self, cx: &App) -> Option<(Entity<Buffer>, Range<text::Anchor>)> {
+        let selection = self.selections.newest_anchor();
+        let buffer = self.buffer.read(cx);
+        let (start_buffer, start) = buffer.text_anchor_for_position(selection.start, cx)?;
+        let (end_buffer, end) = buffer.text_anchor_for_position(selection.end, cx)?;
+        (start_buffer == end_buffer).then_some((start_buffer, start..end))
+    }
+
+    pub fn extract_variable(&mut self, _: &ExtractVariable, window: &mut Window, cx: &mut Context<Self>) {
+        self.extract_selection(false, window, cx);
+    }
+
+    pub fn extract_constant(&mut self, _: &ExtractConstant, window: &mut Window, cx: &mut Context<Self>) {
+        self.extract_selection(true, window, cx);
+    }
+
+    fn extract_selection(&self, constant: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some((buffer, range)) = self.java_selection(cx) {
+            self.extract_java(buffer, range, ExtractTo { constant, all: false }, window, cx);
+        }
+    }
+
+    fn extract_java(
+        &self,
+        buffer: Entity<Buffer>,
+        range: Range<text::Anchor>,
+        to: ExtractTo,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone().filter(|_| !self.read_only(cx)) else { return };
+        let before = self.selections.disjoint_anchors_arc();
+        let extracted = project.update(cx, |project, cx| project.extract_java(buffer.clone(), range, to, cx));
+        cx.spawn_in(window, async move |editor, cx| {
+            let extracted = extracted.await;
+            editor.update_in(cx, |editor, window, cx| match extracted {
+                Ok((step, places)) => editor.start_naming(buffer, step, places, before, window, cx),
+                Err(error) => editor.say(format!("Not extracted: {error}"), cx),
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn inline_variable(&mut self, _: &InlineVariable, _window: &mut Window, cx: &mut Context<Self>) {
@@ -255,6 +329,17 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_titles() {
+        let titles = |found| extract_titles(found).into_iter().map(|(title, _)| title).collect::<Vec<_>>();
+        let mut found = JavaExtract { is_in_method: true, may_be_constant: true, ..JavaExtract::default() };
+        assert_eq!(titles(JavaExtract::default()), [""; 0]);
+        assert_eq!(titles(found), ["Extract Variable", "Extract Constant"]);
+        (found.is_again_in_block, found.is_again_in_class) = (true, true);
+        assert_eq!(titles(found).len(), 4);
+        assert_eq!(extract_titles(found)[3].1, JavaAction::Extract(ExtractTo { constant: true, all: true }));
+    }
+
+    #[test]
     fn test_import_titles() {
         let titles = import_titles(vec![FoundClass { path: "a.B".into() }; 20]);
         assert_eq!(titles.len(), MOST_CLASSES);
@@ -264,7 +349,11 @@ mod tests {
 
     #[test]
     fn test_an_action_survives_the_way_through_the_list() -> Result<()> {
-        for action in [JavaAction::Import { path: "a.B".into() }, JavaAction::RemoveUnusedImports] {
+        for action in [
+            JavaAction::Import { path: "a.B".into() },
+            JavaAction::RemoveUnusedImports,
+            JavaAction::Extract(ExtractTo { constant: true, all: false }),
+        ] {
             assert_eq!(serde_json::from_value::<JavaAction>(serde_json::to_value(&action)?)?, action);
         }
         Ok(())

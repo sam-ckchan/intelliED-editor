@@ -736,6 +736,10 @@ actions!(
         Redo,
         /// Redoes the last selection change.
         RedoSelection,
+        /// Declares a constant for the selected Java expression.
+        ExtractConstant,
+        /// Declares a variable for the selected Java expression.
+        ExtractVariable,
         /// Imports the unknown Java class at cursor, or lists those that it may be.
         ImportClass,
         /// Removes the imports of a Java file that nothing uses.

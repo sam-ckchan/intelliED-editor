@@ -191,6 +191,34 @@ fn source_set(path: &str) -> &str {
     path.rfind("/src/").and_then(|at| path[at + 5..].split('/').next()).unwrap_or_default()
 }
 
+/// The full name of a class, if code in `package` may use it.
+pub(crate) fn visible_name(index: &Index, id: TypeId, package: &str) -> Option<String> {
+    let file = &index.files[index.types[id].file];
+    let mut names = Vec::new();
+    let mut current = Some(id);
+    while let Some(id) = current {
+        let ty = &index.types[id];
+        let declaration = node_at(file, ty.at).parent()?;
+        let place = declaration.parent()?;
+        let outer = ty.outer.map(|outer| index.types[outer].kind);
+        let is_member = matches!(
+            place.kind(),
+            "program" | "class_body" | "interface_body" | "enum_body_declarations" | "annotation_type_body"
+        );
+        let is_public =
+            has_mod(file, declaration, "public") || matches!(outer, Some(Kind::Interface | Kind::Annotation));
+        let is_seen = is_public || file.package == package && !has_mod(file, declaration, "private");
+        if !is_member || !is_seen {
+            return None;
+        }
+        names.push(ty.name.clone());
+        current = ty.outer;
+    }
+    names.reverse();
+    // Classes without a package can't be imported.
+    (!file.package.is_empty()).then(|| format!("{}.{}", file.package, names.join(".")))
+}
+
 struct Search<'q, 's> {
     query: &'q JavaQuery,
     index: Index<'s>,
@@ -212,36 +240,8 @@ impl Search<'_, '_> {
             {
                 continue;
             }
-            self.found.extend(self.visible_name(id));
+            self.found.extend(visible_name(&self.index, id, self.package));
         }
-    }
-
-    /// The full name of a class, if code in this file's package may use it.
-    fn visible_name(&self, id: TypeId) -> Option<String> {
-        let file = &self.index.files[self.index.types[id].file];
-        let mut names = Vec::new();
-        let mut current = Some(id);
-        while let Some(id) = current {
-            let ty = &self.index.types[id];
-            let declaration = node_at(file, ty.at).parent()?;
-            let place = declaration.parent()?;
-            let outer = ty.outer.map(|outer| self.index.types[outer].kind);
-            let is_member = matches!(
-                place.kind(),
-                "program" | "class_body" | "interface_body" | "enum_body_declarations" | "annotation_type_body"
-            );
-            let is_public =
-                has_mod(file, declaration, "public") || matches!(outer, Some(Kind::Interface | Kind::Annotation));
-            let is_seen = is_public || file.package == self.package && !has_mod(file, declaration, "private");
-            if !is_member || !is_seen {
-                return None;
-            }
-            names.push(ty.name.clone());
-            current = ty.outer;
-        }
-        names.reverse();
-        // Classes without a package can't be imported.
-        (!file.package.is_empty()).then(|| format!("{}.{}", file.package, names.join(".")))
     }
 
     fn declares(&self, source: &str) -> bool {
@@ -253,6 +253,9 @@ impl Search<'_, '_> {
 
     fn project(&mut self, files: &[String], dependencies: &HashMap<String, HashSet<String>>) {
         let (module, set) = (module_of(self.path), source_set(self.path));
+        // They were found by several threads. Those of the own module come first.
+        let mut files: Vec<_> = files.iter().collect();
+        files.sort_by_key(|path| (module_of(path) != module, path.as_str()));
         for path in files {
             let is_own = module_of(path) == module;
             let is_seen = dependencies.get(module).is_none_or(|all| is_own || all.contains(module_of(path)));
