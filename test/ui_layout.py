@@ -77,6 +77,12 @@ def main():
         if missing:
             failures.append(f"start: missing chrome {sorted(missing)}")
 
+        stripe = ["Project Panel", "GitPanel", "Outline Panel", "TODO Panel", "stripe-problems", "TerminalPanel",
+                  "stripe-git"]
+        found = sorted((name for name in stripe if name in baseline), key=lambda name: baseline[name][1])
+        if not missing and found != stripe:
+            failures.append(f"start: the left stripe is in the order {found}")
+
         steps = [(f"click {name}", ("click", "--text", text)) for name, text in [
             ("Project", "Project"), ("Commit", "Commit"), ("Structure", "Structure"), ("TODO", "TODO"),
             ("Git", "Git"), ("Terminal", "Terminal"), ("Problems", "Problems"), ("Database", "Database"),

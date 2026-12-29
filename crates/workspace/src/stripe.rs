@@ -1,7 +1,7 @@
 //! The tool window stripes: icon columns at the window's left and right
 //! edges, outside the modes, like IntelliJ's. The left stripe holds the left
-//! dock's tool windows at its top and the bottom dock's, plus Git (the Git
-//! History mode), at its bottom; the right stripe holds the right dock's.
+//! dock's tool windows at its top and, at its bottom, Problems, the bottom
+//! dock's and Git (the Git History mode); the right stripe holds the right dock's.
 
 use ed_actions::mode::Editor;
 use ed_actions::mode::GitHistory;
@@ -113,7 +113,7 @@ impl Workspace {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         });
         stripe(self.show_tool_window_names).child(self.left_dock_buttons.clone()).child(
-            v_flex().items_center().gap_1().children(git).child(self.bottom_dock_buttons.clone()).children(problems),
+            v_flex().items_center().gap_1().children(problems).child(self.bottom_dock_buttons.clone()).children(git),
         )
     }
 

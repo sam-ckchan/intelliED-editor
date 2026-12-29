@@ -116,9 +116,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   sit 5px in from it, `STRIPE_INNER_PADDING`). `workspace::ToggleToolWindowNames` (View › Tool
   Window Names) switches to icon-only 30px buttons in a 35px stripe, for the
   session. The left stripe holds the left dock's tool windows at its top
-  (Project, Commit, Structure, TODO) and, at its bottom, Git (Git History mode,
-  only with a repository), the bottom dock's Terminal, and Problems (opens
-  project diagnostics). A right stripe shows only when a tool window sits in
+  (Project, Commit, Structure, TODO) and, at its bottom, Problems (opens
+  project diagnostics), the bottom dock's Terminal, and Git in the corner (Git
+  History mode, only with a repository). A right stripe shows only when a tool window sits in
   the right dock: Database (`database.md`). A button is muted with 6px corners; while
   its tool window is showing it gets a light wash and a full-contrast icon.
   A click shows and focuses the tool window, or hides it when it is already
