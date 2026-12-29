@@ -212,7 +212,7 @@ async fn references_at_live_line(
     let Some(task) = cx.update(|cx| project.references(&live_buffer, live_anchor, cx)) else {
         return Ok(None);
     };
-    Ok(task.await?.filter(|found| !found.locations.is_empty() || !found.unsure.is_empty()))
+    Ok(task.await?.filter(|found| !found.usages.is_empty() || !found.unsure.is_empty()))
 }
 
 /// References of the one project symbol named like the word at `point`. With

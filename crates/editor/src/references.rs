@@ -12,6 +12,8 @@ use language::Buffer;
 use project::Location;
 use project::Project;
 use project::References;
+use project::Usage;
+use project::UsageKind;
 use project::java_search::Places;
 use text::ToOffset as _;
 use ui::prelude::*;
@@ -40,16 +42,18 @@ pub enum ListKind {
     Overridden,
 }
 
-/// Places that may belong to a list of code locations, but it isn't certain.
+/// Places that a tab with code locations lists in a tab of their own.
 #[derive(Clone)]
-pub(crate) struct Unsure {
+pub(crate) struct PlacesApart {
+    /// Of the button that opens it.
+    pub(crate) label: String,
     pub(crate) places: Places,
     /// Of the tab that lists them.
     pub(crate) title: String,
     pub(crate) tooltip: &'static str,
 }
 
-impl Unsure {
+impl PlacesApart {
     pub(crate) fn count(&self) -> usize {
         self.places.iter().map(|(_, ranges)| ranges.len()).sum()
     }
@@ -57,6 +61,20 @@ impl Unsure {
 
 pub(crate) fn unsure_label(count: usize) -> String {
     if count == 1 { "1 place is uncertain".to_string() } else { format!("{count} places are uncertain") }
+}
+
+pub(crate) fn writes_label(count: usize) -> String {
+    if count == 1 { "1 write".to_string() } else { format!("{count} writes") }
+}
+
+/// The usages that change the value and how many they are, if that isn't what all of them do. The value given in the
+/// declaration is one of the places but no usage.
+pub(crate) fn writes(found: &References) -> Option<(Vec<Location>, usize)> {
+    let writes = found.usages.iter().filter(|usage| usage.kind == Some(UsageKind::Write));
+    let mut places: Vec<Location> = writes.map(|usage| usage.location.clone()).collect();
+    let count = places.len();
+    places.extend(found.initial_value.clone());
+    (count > 0 && count < found.usages.len()).then_some((places, count))
 }
 
 pub(crate) fn by_buffer(locations: Vec<Location>) -> Places {
@@ -117,12 +135,14 @@ impl Editor {
             };
             let opened = editor.update_in(cx, |editor, window, cx| {
                 // Language servers list the declaration too.
-                let before = found.locations.len();
-                found.locations.retain(|it| it.buffer != buffer || !contains(&it.range, position, buffer.read(cx)));
-                let known = Project::is_java(&buffer, cx) || found.locations.len() < before;
-                match next(found.declaration.is_none(), found.locations.len(), found.unsure.len()) {
+                let before = found.usages.len();
+                found.usages.retain(|Usage { location, .. }| {
+                    location.buffer != buffer || !contains(&location.range, position, buffer.read(cx))
+                });
+                let known = Project::is_java(&buffer, cx) || found.usages.len() < before;
+                match next(found.declaration.is_none(), found.usages.len(), found.unsure.len()) {
                     Next::Declaration => found.declaration.map(|it| editor.open_location(it, false, window, cx)),
-                    Next::Only => found.locations.pop().map(|it| editor.open_location(it, false, window, cx)),
+                    Next::Only => found.usages.pop().map(|it| editor.open_location(it.location, false, window, cx)),
                     Next::List => {
                         Self::open_list(found, ListKind::Usages, window, cx);
                         Some(Task::ready(Ok(Navigated::Yes)))
@@ -149,17 +169,16 @@ impl Editor {
         }
     }
 
-    /// Lists the places that may belong to this tab.
-    pub(crate) fn open_unsure_places(&self, window: &Window, cx: &mut Context<Self>) {
-        let unsure = self.occurrences.as_ref().and_then(|occurrences| occurrences.unsure.clone());
-        let (Some(unsure), Some(workspace)) = (unsure, self.workspace()) else {
+    /// Lists places that belong, or may belong, to this tab.
+    pub(crate) fn open_places_apart(&self, apart: PlacesApart, window: &Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace() else {
             return;
         };
-        let places = locations(&unsure.places, cx);
+        let places = locations(&apart.places, cx);
         window.defer(cx, move |window, cx| {
             workspace.update(cx, |workspace, cx| {
                 let mode = MultibufferSelectionMode::First;
-                Self::open_locations_in_multibuffer(workspace, places, unsure.title, false, mode, window, cx);
+                Self::open_locations_in_multibuffer(workspace, places, apart.title, false, mode, window, cx);
             });
         });
     }
@@ -217,5 +236,10 @@ mod tests {
     fn test_unsure_label() {
         assert_eq!(unsure_label(1), "1 place is uncertain");
         assert_eq!(unsure_label(3), "3 places are uncertain");
+    }
+
+    #[test]
+    fn test_writes_label() {
+        assert_eq!([writes_label(1), writes_label(2)], ["1 write", "2 writes"]);
     }
 }

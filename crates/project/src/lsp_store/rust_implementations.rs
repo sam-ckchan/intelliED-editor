@@ -153,7 +153,10 @@ impl Project {
             if links.is_empty() {
                 bail!("The language server finds nothing here");
             }
-            Ok(References { locations: links.into_iter().map(|link| link.target).collect(), ..References::default() })
+            Ok(References {
+                usages: links.into_iter().map(|link| link.target.into()).collect(),
+                ..References::default()
+            })
         })
     }
 

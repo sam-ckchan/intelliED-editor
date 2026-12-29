@@ -36,7 +36,8 @@ use crate::actions::ToggleRenameUsage;
 use crate::hover_links::InlayHighlight;
 use crate::inlays::Inlay;
 use crate::inlays::InlayContent;
-use crate::references::Unsure;
+use crate::references::PlacesApart;
+use crate::references::unsure_label;
 
 pub(crate) struct RenameReview {
     old_name: String,
@@ -94,7 +95,8 @@ impl Editor {
             if !unsure.is_empty()
                 && let Some(occurrences) = &mut editor.occurrences
             {
-                occurrences.unsure = Some(Unsure {
+                occurrences.unsure = Some(PlacesApart {
+                    label: unsure_label(unsure.iter().map(|(_, ranges)| ranges.len()).sum()),
                     places: unsure,
                     title: format!("Not renamed: {old_name}"),
                     tooltip: "The name may mean the same thing there. These places are not renamed",
@@ -203,7 +205,7 @@ impl Editor {
             usages.iter().any(|(source, _)| path(source).as_ref() == Some(from))
         });
         let names = (review.old_name.clone(), review.new_name.clone());
-        let unsure = occurrences.unsure.as_ref().map_or(0, Unsure::count);
+        let unsure = occurrences.unsure.as_ref().map_or(0, PlacesApart::count);
         let unsaved_before = project.read(cx).unsaved_buffers(cx);
         let applied = project
             .update(cx, |project, cx| project.apply_java_rename(names.0.clone(), names.1.clone(), usages, moved, cx));

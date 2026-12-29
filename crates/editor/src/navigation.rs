@@ -129,6 +129,7 @@ use super::Task;
 use super::ToDisplayPoint;
 use super::ToOffset;
 use super::ToPoint;
+use super::Usage;
 use super::Window;
 use super::Workspace;
 use super::cmp;
@@ -139,10 +140,13 @@ use super::find_url_from_range;
 use super::future;
 use super::hover_links;
 use super::movement;
-use super::references::Unsure;
+use super::references::PlacesApart;
 use super::references::by_buffer;
 use super::references::show_message;
 use super::references::show_no_usages;
+use super::references::unsure_label;
+use super::references::writes;
+use super::references::writes_label;
 use super::rename_review;
 
 impl Editor {
@@ -1051,11 +1055,11 @@ impl Editor {
         let (buffer, text_head) = self.semantics_position(head, cx)?;
         let references = self.semantics_provider.clone()?.references(&buffer, text_head, cx)?;
         Some(cx.spawn_in(window, async move |editor, cx| -> Result<()> {
-            let Some(References { locations, .. }) = references.await? else {
+            let Some(References { usages, .. }) = references.await? else {
                 return Ok(());
             };
 
-            if locations.is_empty() {
+            if usages.is_empty() {
                 // totally normal - the cursor may be on something which is not
                 // a symbol (e.g. a keyword)
                 log::info!("no references found under cursor");
@@ -1066,9 +1070,9 @@ impl Editor {
 
             let (locations, current_location_index) = multi_buffer.update(cx, |multi_buffer, cx| {
                 let multi_buffer_snapshot = multi_buffer.snapshot(cx);
-                let mut locations = locations
+                let mut locations = usages
                     .into_iter()
-                    .filter_map(|loc| {
+                    .filter_map(|Usage { location: loc, .. }| {
                         let start = multi_buffer_snapshot.anchor_in_excerpt(loc.range.start)?;
                         let end = multi_buffer_snapshot.anchor_in_excerpt(loc.range.end)?;
                         Some(start..end)
@@ -1218,7 +1222,7 @@ impl Editor {
                 }
             });
 
-            let References { locations, unsure, called_by_library, .. } = match references.await {
+            let found = match references.await {
                 Ok(Some(references)) => references,
                 Ok(None) => return anyhow::Ok(Navigated::No),
                 Err(error) => {
@@ -1226,11 +1230,13 @@ impl Editor {
                     return Err(error);
                 }
             };
-            let unsure = by_buffer(unsure);
+            let writes = writes(&found);
+            let References { usages, unsure, called_by_library, .. } = found;
+            let unsure = by_buffer(unsure.into_iter().map(|usage| usage.location).collect());
             let mut locations = cx.update(|_, cx| {
-                locations
+                usages
                     .into_iter()
-                    .map(|location| {
+                    .map(|Usage { location, .. }| {
                         let buffer = location.buffer.read(cx);
                         (location.buffer, location.range.to_point(buffer))
                     })
@@ -1313,10 +1319,22 @@ impl Editor {
                 let locations = if certain { locations } else { rename_review::locations(&unsure, cx) };
                 let mode = MultibufferSelectionMode::First;
                 let opened = Self::open_locations_in_multibuffer(workspace, locations, title, false, mode, window, cx);
-                if let Some((editor, _)) = opened.filter(|_| certain && !unsure.is_empty()) {
+                if let Some((editor, _)) = opened.filter(|_| certain) {
                     editor.update(cx, |editor, cx| {
-                        if let Some(occurrences) = &mut editor.occurrences {
-                            occurrences.unsure = Some(Unsure {
+                        if let Some((places, count)) = writes {
+                            let writes = PlacesApart {
+                                label: writes_label(count),
+                                places: by_buffer(places),
+                                title: format!("Writes of {name}"),
+                                tooltip: "Show only where the value changes",
+                            };
+                            editor.set_written_occurrences(writes, cx);
+                        }
+                        if !unsure.is_empty()
+                            && let Some(occurrences) = &mut editor.occurrences
+                        {
+                            occurrences.unsure = Some(PlacesApart {
+                                label: unsure_label(unsure.iter().map(|(_, ranges)| ranges.len()).sum()),
                                 places: unsure,
                                 title: uncertain_title,
                                 tooltip: "The name may mean the same thing there",

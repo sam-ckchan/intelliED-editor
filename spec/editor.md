@@ -78,6 +78,12 @@
     default. A drag sideways leaves the height to the number of rows.
   - A row that is too long always shows the match, with what follows it for up to a third of the row: the start of the
     line is cut with "…", then the end. The whole line is in a tooltip.
+  - Usages of several kinds (`languages.md`) are listed in groups with a title and their number, writes first; the same
+    kind only has no title. Writes have their own title color and the background of a write in the editor. "Only
+    Writes" beside the filter hides the rest, but not uncertain writes. The first usage is selected, not the initial
+    value.
+  - The references tab keeps the files whole, so it isn't grouped: writes have the background of a write there, and
+    "5 writes" in the toolbar lists them in a tab of their own.
   - LSP: diagnostics down to hints; inline code actions; document colors as
     inlays only; document links on.
   - Completions: kind letter always shown, details left-aligned, no scrollbar.

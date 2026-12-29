@@ -144,9 +144,9 @@ impl Editor {
                     return Ok(Navigated::No);
                 }
             };
-            let only = if found.unsure.is_empty() && found.locations.len() == 1 { found.locations.pop() } else { None };
+            let only = if found.unsure.is_empty() && found.usages.len() == 1 { found.usages.pop() } else { None };
             let opened = editor.update_in(cx, |editor, window, cx| match only {
-                Some(only) => editor.open_location(only, false, window, cx),
+                Some(only) => editor.open_location(only.location, false, window, cx),
                 None => {
                     let kind = match direction {
                         Direction::Down => ListKind::Implementations,

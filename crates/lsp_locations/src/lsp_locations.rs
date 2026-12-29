@@ -63,9 +63,12 @@ use project::Location;
 use project::LocationLink;
 use project::ProjectPath;
 use project::References;
+use project::Usage;
+use project::UsageKind;
 use rustc_hash::FxHashMap;
 use text::Anchor;
 use text::Point;
+use ui::Button;
 use ui::Divider;
 use ui::FluentBuilder;
 use ui::ListItem;
@@ -73,6 +76,7 @@ use ui::ListItemSpacing;
 use ui::TextSize;
 use ui::font;
 use ui::prelude::ActiveTheme;
+use ui::prelude::Clickable as _;
 use ui::prelude::Color;
 use ui::prelude::DynamicSpacing;
 use ui::prelude::Icon;
@@ -277,7 +281,10 @@ impl LspPickerKind {
             LspPickerKind::TypeDefinition => GotoDefinitionKind::Type,
         };
         let locations = editor.definition_locations_of_kind(kind, cx)?;
-        Some(cx.spawn(async move |_, _| Ok(References { locations: locations.await?, ..References::default() })))
+        Some(cx.spawn(async move |_, _| {
+            let usages = locations.await?.into_iter().map(Usage::from).collect();
+            Ok(References { usages, ..References::default() })
+        }))
     }
 }
 
@@ -442,9 +449,19 @@ impl LspLocationsPicker {
     }
 }
 
-struct LocationMatch {
+/// A part of the list with a title of its own, in the order that they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Kind(Option<UsageKind>),
     /// It may not belong to the results.
-    unsure: bool,
+    Unsure,
+}
+
+struct LocationMatch {
+    group: Group,
+    is_write: bool,
+    /// The declaration that gives the value, which isn't counted as a usage.
+    is_initial_value: bool,
     path: ProjectPath,
     buffer: Entity<Buffer>,
     anchor_range: Range<Anchor>,
@@ -456,12 +473,12 @@ struct LocationMatch {
 }
 
 /// A row in the grouped display list: a non-selectable file header, a match, a
-/// separator between file groups, or the title of the uncertain ones. `selected_index` indexes into this list.
+/// separator between file groups, or the title of a group with its number of usages. `selected_index` indexes into this list.
 enum Entry {
     Header(ProjectPath),
     Match(usize),
     Separator,
-    Unsure,
+    Title(Group, usize),
 }
 
 struct LspLocationsDelegate {
@@ -476,6 +493,9 @@ struct LspLocationsDelegate {
     max_line_number: u32,
     /// For the longest row to show whole.
     needed_width: Pixels,
+    /// The usages do different things, so each kind has a title.
+    has_kinds: bool,
+    only_writes: bool,
 }
 
 impl LspLocationsDelegate {
@@ -500,6 +520,7 @@ impl LspLocationsDelegate {
             })
             .collect();
         let matches = (0..all_matches.len()).collect();
+        let has_kinds = has_several_kinds(all_matches.iter().map(|it| it.group));
         let mut this = Self {
             kind,
             editor,
@@ -511,6 +532,8 @@ impl LspLocationsDelegate {
             selected_index: 0,
             max_line_number: 0,
             needed_width: Pixels::ZERO,
+            has_kinds,
+            only_writes: false,
         };
         this.rebuild_entries();
         this.needed_width = this.measure_width(window, cx);
@@ -518,23 +541,26 @@ impl LspLocationsDelegate {
     }
 
     /// Rebuilds the grouped [`Self::entries`] from the filtered [`Self::matches`]:
-    /// one header per file, its matches, and a separator before every group
-    /// after the first. Selection snaps to the first selectable row.
+    /// one title per kind of usage, one header per file, its matches, and a separator before
+    /// every group after the first. Selection snaps to the first selectable row.
     fn rebuild_entries(&mut self) {
         let mut entries = Vec::with_capacity(self.matches.len());
         let mut last_path: Option<&ProjectPath> = None;
-        let mut unsure = false;
+        let mut last_group = None;
         let mut max_line_number = 0;
-        for &match_index in &self.matches {
+        let shown = |index: &&usize| !self.only_writes || self.all_matches[**index].is_write;
+        for &match_index in self.matches.iter().filter(shown) {
             let location_match = &self.all_matches[match_index];
-            let unsure_start = location_match.unsure && !unsure;
-            unsure = location_match.unsure;
-            if last_path != Some(&location_match.path) || unsure_start {
+            let group = location_match.group;
+            let is_new_group = last_group.replace(group) != Some(group);
+            if last_path != Some(&location_match.path) || is_new_group {
                 if last_path.is_some() {
                     entries.push(Entry::Separator);
                 }
-                if unsure_start {
-                    entries.push(Entry::Unsure);
+                if is_new_group && (self.has_kinds || group == Group::Unsure) {
+                    let usages = self.matches.iter().filter(shown).map(|index| &self.all_matches[*index]);
+                    let count = usages.filter(|it| it.group == group && !it.is_initial_value).count();
+                    entries.push(Entry::Title(group, count));
                 }
                 entries.push(Entry::Header(location_match.path.clone()));
                 last_path = Some(&location_match.path);
@@ -544,7 +570,7 @@ impl LspLocationsDelegate {
         }
         self.entries = entries;
         self.max_line_number = max_line_number;
-        self.selected_index = self.first_selectable_index().unwrap_or(0);
+        self.selected_index = first_selected(&self.entries, |index| self.all_matches[index].is_initial_value);
     }
 
     fn measure_width(&self, window: &Window, cx: &App) -> Pixels {
@@ -573,14 +599,10 @@ impl LspLocationsDelegate {
         paddings + (self.line_number_width() + LINE_NUMBER_GAP).to_pixels(window.rem_size())
     }
 
-    fn first_selectable_index(&self) -> Option<usize> {
-        self.entries.iter().position(|entry| matches!(entry, Entry::Match(_)))
-    }
-
     fn selected_location_match(&self) -> Option<&LocationMatch> {
         match self.entries.get(self.selected_index)? {
             Entry::Match(match_index) => self.all_matches.get(*match_index),
-            Entry::Header(_) | Entry::Separator | Entry::Unsure => None,
+            Entry::Header(_) | Entry::Separator | Entry::Title(..) => None,
         }
     }
 
@@ -615,10 +637,16 @@ impl LspLocationsDelegate {
 fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatch> {
     use gpui::EntityId;
     let mut snapshots: FxHashMap<EntityId, language::BufferSnapshot> = FxHashMap::default();
-    let mut matches = Vec::with_capacity(references.locations.len() + references.unsure.len());
-    let certain = references.locations.iter().map(|location| (location, false));
+    let count = references.usages.len() + references.unsure.len();
+    let mut matches = Vec::with_capacity(count + 1);
+    let is_write = |usage: &Usage| usage.kind == Some(UsageKind::Write);
+    let certain = references.usages.iter().map(|it| (&it.location, Group::Kind(it.kind), is_write(it), false));
+    let unsure = references.unsure.iter().map(|it| (&it.location, Group::Unsure, is_write(it), false));
+    // A single usage is gone to, not listed.
+    let initial = references.initial_value.iter().filter(|_| count > 1);
+    let initial = initial.map(|location| (location, Group::Kind(Some(UsageKind::Write)), true, true));
 
-    for (location, unsure) in certain.chain(references.unsure.iter().map(|location| (location, true))) {
+    for (location, group, is_write, is_initial_value) in certain.chain(unsure).chain(initial) {
         let snapshot =
             snapshots.entry(location.buffer.entity_id()).or_insert_with(|| location.buffer.read(cx).snapshot());
 
@@ -663,7 +691,9 @@ fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatc
         let match_range = clamped_start.min(clamped_end)..clamped_start.max(clamped_end);
 
         matches.push(LocationMatch {
-            unsure,
+            group,
+            is_write,
+            is_initial_value,
             path,
             buffer: location.buffer.clone(),
             anchor_range: location.range.clone(),
@@ -677,9 +707,55 @@ fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatc
 
     // Group by file and order by position so the grouped display list is stable,
     // then drop exact-duplicate ranges a server may report more than once.
-    matches.sort_by(|a, b| (a.unsure, &a.path, a.range.start).cmp(&(b.unsure, &b.path, b.range.start)));
+    matches.sort_by(|a, b| (a.group, &a.path, a.range.start).cmp(&(b.group, &b.path, b.range.start)));
     matches.dedup_by(|a, b| a.path == b.path && a.range == b.range);
     matches
+}
+
+/// Whether the certain usages are of more than one kind.
+fn has_several_kinds(mut groups: impl Iterator<Item = Group>) -> bool {
+    let first = groups.next();
+    groups.any(|group| group != Group::Unsure && Some(group) != first)
+}
+
+const fn kind_title(kind: UsageKind) -> &'static str {
+    match kind {
+        UsageKind::Write => "Write",
+        UsageKind::Read => "Read",
+        UsageKind::Declaration => "Used in a declaration",
+        UsageKind::New => "New instance",
+        UsageKind::Call => "Call",
+        UsageKind::Reference => "Method reference",
+        UsageKind::Other => "Other",
+        UsageKind::Unknown => "Unknown: the code around it can't be read",
+    }
+}
+
+impl LspLocationsDelegate {
+    fn render_title(&self, group: Group, count: usize) -> impl IntoElement + use<> {
+        let (title, color) = match group {
+            Group::Kind(Some(UsageKind::Write)) => (kind_title(UsageKind::Write), Color::Accent),
+            Group::Kind(Some(UsageKind::Unknown)) => (kind_title(UsageKind::Unknown), Color::Warning),
+            Group::Kind(kind) => (kind.map_or("Other", kind_title), Color::Default),
+            Group::Unsure => (self.kind.unsure_title(), Color::Warning),
+        };
+        h_flex()
+            .px_2()
+            .gap_1p5()
+            .child(Label::new(title).weight(gpui::FontWeight::SEMIBOLD).color(color))
+            .child(Label::new(count.to_string()).color(Color::Muted))
+    }
+}
+
+/// The first usage rather than the declaration that sets the value, as the caret often comes from there.
+fn first_selected(entries: &[Entry], is_initial_value: impl Fn(usize) -> bool) -> usize {
+    let mut matches = entries.iter().enumerate().filter_map(|(row, entry)| match entry {
+        Entry::Match(index) => Some((row, *index)),
+        _ => None,
+    });
+    let first = matches.next();
+    let usage = first.into_iter().chain(matches).find(|(_, index)| !is_initial_value(*index));
+    usage.or(first).map_or(0, |(row, _)| row)
 }
 
 impl PickerDelegate for LspLocationsDelegate {
@@ -687,6 +763,21 @@ impl PickerDelegate for LspLocationsDelegate {
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         self.kind.placeholder().into()
+    }
+
+    fn searchbar_trailer(&self, _window: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        let has_writes = self.has_kinds && self.all_matches.iter().any(|it| it.is_write);
+        has_writes.then(|| {
+            Button::new("only-writes", "Only Writes")
+                .label_size(LabelSize::Small)
+                .toggle_state(self.only_writes)
+                .on_click(cx.listener(|picker, _, window, cx| {
+                    picker.delegate.only_writes = !picker.delegate.only_writes;
+                    picker.refresh(window, cx);
+                    picker.focus(window, cx);
+                }))
+                .into_any_element()
+        })
     }
 
     fn match_count(&self) -> usize {
@@ -761,9 +852,7 @@ impl PickerDelegate for LspLocationsDelegate {
             Entry::Separator => {
                 Some(div().py(DynamicSpacing::Base04.rems()).child(Divider::horizontal()).into_any_element())
             }
-            Entry::Unsure => {
-                Some(div().px_2().child(Label::new(self.kind.unsure_title()).color(Color::Warning)).into_any_element())
-            }
+            Entry::Title(group, count) => Some(self.render_title(*group, *count).into_any_element()),
             Entry::Header(path) => {
                 let file_name = path.path.file_name().map(|name| name.to_string()).unwrap_or_default();
                 let directory =
@@ -816,7 +905,11 @@ impl PickerDelegate for LspLocationsDelegate {
                                             .color(Color::Custom(cx.theme().colors().text_muted.opacity(0.5))),
                                     ),
                                 )
-                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(line)),
+                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(line))
+                                .when(location_match.is_initial_value, |this| {
+                                    let label = Label::new(INITIAL_VALUE).size(LabelSize::Small).color(Color::Muted);
+                                    this.child(div().flex_none().child(label))
+                                }),
                         )
                         .into_any_element(),
                 )
@@ -825,6 +918,8 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 }
 
+/// Beside a declaration that gives the value.
+const INITIAL_VALUE: &str = "initial value";
 const LINE_NUMBER_GAP: Rems = Rems(0.625);
 /// The icon, the gaps and the paddings of a file's row.
 const PATH_PADDING: Rems = Rems(3.);
@@ -873,7 +968,11 @@ fn render_matched_line(location_match: &LocationMatch, width: Pixels, window: &W
         .collect::<Vec<_>>();
 
     let match_style = HighlightStyle {
-        background_color: Some(cx.theme().colors().search_match_background),
+        background_color: Some(if location_match.is_write {
+            cx.theme().colors().editor_document_highlight_write_background
+        } else {
+            cx.theme().colors().search_match_background
+        }),
         font_weight: Some(gpui::FontWeight::BOLD),
         ..Default::default()
     };
@@ -892,5 +991,48 @@ impl Render for WholeLine {
         let max_width = window.viewport_size().width * 0.8;
         let line = div().max_w(max_width).font(font::buffer_font().clone()).text_sm().child(self.0.clone());
         tooltip_container(cx, |this, _| this.child(line))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kinds_have_titles_only_if_there_are_several() {
+        let kind = |kind| Group::Kind(Some(kind));
+        assert!(has_several_kinds([kind(UsageKind::Write), kind(UsageKind::Read)].into_iter()));
+        assert!(!has_several_kinds([kind(UsageKind::Call), kind(UsageKind::Call), Group::Unsure].into_iter()));
+        assert!(!has_several_kinds([Group::Kind(None), Group::Kind(None)].into_iter()));
+        assert!(!has_several_kinds([Group::Unsure].into_iter()));
+    }
+
+    #[test]
+    fn test_writes_come_first_and_uncertain_places_last() {
+        let mut groups = [
+            Group::Unsure,
+            Group::Kind(Some(UsageKind::Unknown)),
+            Group::Kind(Some(UsageKind::Read)),
+            Group::Kind(Some(UsageKind::Write)),
+        ];
+        groups.sort();
+        assert_eq!(groups[0], Group::Kind(Some(UsageKind::Write)));
+        assert_eq!(groups[3], Group::Unsure);
+    }
+
+    #[test]
+    fn test_kind_titles_differ() {
+        use UsageKind::*;
+        let titles = [Write, Read, Declaration, New, Call, Reference, Other, Unknown].map(kind_title);
+        assert!((1..titles.len()).all(|index| !titles[..index].contains(&titles[index])));
+    }
+
+    #[test]
+    fn test_the_first_usage_is_selected() {
+        let entries = [Entry::Separator, Entry::Match(0), Entry::Match(1)];
+        assert_eq!(first_selected(&entries, |_| false), 1);
+        assert_eq!(first_selected(&entries, |index| index == 0), 2);
+        assert_eq!(first_selected(&entries[..2], |index| index == 0), 1);
+        assert_eq!(first_selected(&[], |_| false), 0);
     }
 }

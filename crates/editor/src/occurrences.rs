@@ -2,6 +2,7 @@
 //! definitions): their highlight, and the toolbar that steps through them.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::Focusable as _;
 use gpui::Subscription;
+use text::ToOffset as _;
 use ui::Divider;
 use ui::Tooltip;
 use ui::prelude::*;
@@ -24,8 +26,7 @@ use crate::Editor;
 use crate::HighlightKey;
 use crate::SelectionEffects;
 use crate::ToOffset as _;
-use crate::references::Unsure;
-use crate::references::unsure_label;
+use crate::references::PlacesApart;
 use crate::rename_review::review_buttons;
 
 #[derive(Clone)]
@@ -34,7 +35,11 @@ pub(crate) struct Occurrences {
     pub(crate) ranges: Arc<[Range<Anchor>]>,
     pub(crate) current: usize,
     by_buffer: HashMap<BufferId, usize>,
-    pub(crate) unsure: Option<Unsure>,
+    pub(crate) unsure: Option<PlacesApart>,
+    /// The usages that change the value, if there are others too.
+    pub(crate) writes: Option<PlacesApart>,
+    /// Which of `ranges` are in `writes`.
+    written: Arc<[bool]>,
 }
 
 impl Occurrences {
@@ -52,9 +57,35 @@ impl Editor {
                 *by_buffer.entry(anchor.buffer_id).or_default() += 1;
             }
         }
-        self.occurrences = Some(Occurrences { ranges: ranges.into(), current: 0, by_buffer, unsure: None });
+        self.occurrences = Some(Occurrences {
+            ranges: ranges.into(),
+            current: 0,
+            by_buffer,
+            unsure: None,
+            writes: None,
+            written: vec![false; ranges.len()].into(),
+        });
         self.highlight_occurrences(cx);
         self.follow_occurrence(cx);
+    }
+
+    pub(crate) fn set_written_occurrences(&mut self, writes: PlacesApart, cx: &mut Context<Self>) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let mut starts = HashSet::new();
+        for (buffer, ranges) in &writes.places {
+            let buffer = buffer.read(cx);
+            starts.extend(ranges.iter().map(|range| (buffer.buffer_id(), range.start.to_offset(buffer))));
+        }
+        let Some(occurrences) = &mut self.occurrences else {
+            return;
+        };
+        let is_written = |range: &Range<Anchor>| {
+            let start = snapshot.anchor_to_buffer_anchor(range.start);
+            start.is_some_and(|(anchor, buffer)| starts.contains(&(anchor.buffer_id, anchor.to_offset(buffer))))
+        };
+        occurrences.written = occurrences.ranges.iter().map(is_written).collect();
+        occurrences.writes = Some(writes);
+        self.highlight_occurrences(cx);
     }
 
     pub(crate) fn copy_occurrences(&mut self, other: &Self, cx: &mut Context<Self>) {
@@ -65,7 +96,7 @@ impl Editor {
     }
 
     pub(crate) fn highlight_occurrences(&mut self, cx: &mut Context<Self>) {
-        let Some(Occurrences { ranges, current, .. }) = self.occurrences.clone() else {
+        let Some(Occurrences { ranges, current, written, .. }) = self.occurrences.clone() else {
             return;
         };
         let review = self.rename_review.as_ref();
@@ -84,6 +115,8 @@ impl Editor {
                     }
                 } else if *index == current {
                     colors.editor_occurrence_current_background
+                } else if written[*index] {
+                    colors.editor_document_highlight_write_background
                 } else {
                     colors.editor_occurrence_background
                 }
@@ -213,18 +246,27 @@ impl Render for OccurrencesToolbar {
             .child(step("next-occurrence", IconName::ArrowDown, "Next Occurrence", true))
             .child(Label::new(position).size(LabelSize::Small).color(Color::Muted))
             .children(review_buttons(editor, cx))
-            .children(occurrences.unsure.as_ref().map(|unsure| {
-                let editor = editor.downgrade();
-                Button::new("unsure-places", unsure_label(unsure.count()))
-                    .label_size(LabelSize::Small)
-                    .color(Color::Warning)
-                    .tooltip(Tooltip::text(unsure.tooltip))
-                    .on_click(move |_, window, cx| {
-                        editor.update(cx, |editor, cx| editor.open_unsure_places(window, cx)).ok();
-                    })
-            }))
+            .children(occurrences.writes.as_ref().map(|writes| places_button("writes", Color::Accent, writes, editor)))
+            .children(
+                occurrences
+                    .unsure
+                    .as_ref()
+                    .map(|unsure| places_button("unsure-places", Color::Warning, unsure, editor)),
+            )
             .into_any_element()
     }
+}
+
+fn places_button(id: &'static str, color: Color, places: &PlacesApart, editor: &Entity<Editor>) -> Button {
+    let editor = editor.downgrade();
+    let opened = places.clone();
+    Button::new(id, places.label.clone())
+        .label_size(LabelSize::Small)
+        .color(color)
+        .tooltip(Tooltip::text(places.tooltip))
+        .on_click(move |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.open_places_apart(opened.clone(), window, cx)).ok();
+        })
 }
 
 #[cfg(test)]

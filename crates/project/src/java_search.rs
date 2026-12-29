@@ -26,6 +26,7 @@ use tree_sitter::Node;
 
 use crate::Project;
 use crate::ProjectPath;
+use crate::UsageKind;
 use crate::java_index::FileId;
 use crate::java_index::Index;
 use crate::java_index::Library;
@@ -40,6 +41,7 @@ use crate::java_index::kids;
 use crate::java_index::node_at;
 use crate::java_index::read_source;
 use crate::java_navigation::library_sources;
+use crate::java_usage_kinds::usage_kind;
 
 /// The resolver follows an expression's structure, which nests deeply in long call chains. The
 /// memory is only used when touched.
@@ -135,6 +137,7 @@ pub(crate) struct Occurrence {
     pub(crate) name: usize,
     pub(crate) range: Range<usize>,
     pub(crate) role: Role,
+    pub(crate) kind: UsageKind,
     pub(crate) meaning: Meaning,
     /// In an import or a constructor's declaration.
     pub(crate) only_named: bool,
@@ -568,7 +571,8 @@ pub(crate) fn occurrences(
                     let found = index.constructor(file, call);
                     let meaning = meaning(&index, file, ambiguous, found);
                     let role = Role::Constructor(arguments);
-                    all.push(Occurrence { name, range: range.clone(), role, meaning, only_named: false });
+                    let kind = usage_kind(node, role);
+                    all.push(Occurrence { name, range: range.clone(), role, kind, meaning, only_named: false });
                 }
                 if !matches!(node.kind(), "identifier" | "type_identifier") {
                     continue;
@@ -576,7 +580,9 @@ pub(crate) fn occurrences(
                 let ambiguous = index.ambiguous.len();
                 let found = index.resolve(file, at);
                 let meaning = meaning(&index, file, ambiguous, found);
-                all.push(Occurrence { name, range, role: role(node), meaning, only_named: is_only_named(node) });
+                let role = role(node);
+                let kind = usage_kind(node, role);
+                all.push(Occurrence { name, range, role, kind, meaning, only_named: is_only_named(node) });
             }
             found.lock().unwrap_or_else(|error| error.into_inner()).push((path.clone(), all));
         }

@@ -21,6 +21,8 @@ use util::ResultExt as _;
 
 use crate::Project;
 use crate::References;
+use crate::Usage;
+use crate::UsageKind;
 use crate::java_index::FileId;
 use crate::java_index::Gap;
 use crate::java_index::Index;
@@ -48,15 +50,20 @@ use crate::java_search::name_at_caret;
 use crate::java_search::occurrences;
 use crate::java_search::scan;
 use crate::java_search::with_deep_stack;
+use crate::java_usage_kinds::has_initial_value;
 
 pub(crate) type Ranges = Vec<(PathBuf, Vec<Range<usize>>)>;
+
+/// Ranges with the kind of each, in the same order.
+type KindedRanges = (Ranges, Vec<UsageKind>);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Found {
     name: String,
     declaration: Option<Place>,
-    usages: Ranges,
-    unsure: Ranges,
+    initial_value: Option<Place>,
+    usages: KindedRanges,
+    unsure: KindedRanges,
     called_by_library: bool,
 }
 
@@ -109,18 +116,29 @@ impl Project {
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| find(&query())) });
         cx.spawn(async move |this, cx| {
-            let Found { name, declaration, usages, unsure, called_by_library } = found.await?;
+            let Found { name, declaration, initial_value, usages, unsure, called_by_library } = found.await?;
             let names = [name.as_str(), "this", "super"];
-            let declaration = declaration.map(|(path, at)| (PathBuf::from(path), vec![at..at + name.len()]));
-            let mut opened: [Vec<Location>; 3] = Default::default();
-            for (places, opened) in [declaration.into_iter().collect(), usages, unsure].into_iter().zip(&mut opened) {
+            let declared = |place: Option<Place>| {
+                place.into_iter().map(|(path, at)| (PathBuf::from(path), vec![at..at + name.len()])).collect()
+            };
+            let mut opened: [Vec<Location>; 4] = Default::default();
+            let places = [declared(declaration), declared(initial_value), usages.0, unsure.0];
+            for (places, opened) in places.into_iter().zip(&mut opened) {
                 for (buffer, ranges) in Self::open_java_places(&this, places, &names, cx).await? {
                     opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }));
                 }
             }
-            let [declaration, locations, unsure] = opened;
-            let declaration = declaration.into_iter().next();
-            Ok(Some(References { locations, unsure, called_by_library, declaration }))
+            let [declaration, initial_value, used, maybe_used] = opened;
+            let with_kinds = |locations: Vec<Location>, kinds: Vec<UsageKind>| {
+                locations.into_iter().zip(kinds).map(|(location, kind)| Usage { location, kind: Some(kind) }).collect()
+            };
+            Ok(Some(References {
+                usages: with_kinds(used, usages.1),
+                unsure: with_kinds(maybe_used, unsure.1),
+                initial_value: initial_value.into_iter().next(),
+                called_by_library,
+                declaration: declaration.into_iter().next(),
+            }))
         })
     }
 }
@@ -175,6 +193,12 @@ fn find(query: &JavaQuery) -> Result<Found> {
         let (_, (file, at)) = declared[0];
         (index.files[file].path.clone(), at)
     });
+    let initial_value = match declared[..] {
+        [(_, (file, at))] if has_initial_value(node_at(&index.files[file], at)) => {
+            Some((index.files[file].path.clone(), at))
+        }
+        _ => None,
+    };
     drop(index);
     let mut usages = Vec::new();
     let mut unsure = Vec::new();
@@ -184,7 +208,15 @@ fn find(query: &JavaQuery) -> Result<Found> {
     }
     unsure.retain(|place| !usages.contains(place));
     let called_by_library = targets.iter().any(|target| target.called_by_library);
-    Ok(Found { name, declaration, usages: by_file(usages), unsure: by_file(unsure), called_by_library })
+    let (usages, unsure) = (with_kinds(usages), with_kinds(unsure));
+    Ok(Found { name, declaration, initial_value, usages, unsure, called_by_library })
+}
+
+fn with_kinds(mut places: Vec<(String, Range<usize>, UsageKind)>) -> KindedRanges {
+    places.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
+    places.dedup_by(|a, b| (&a.0, &a.1) == (&b.0, &b.1));
+    let kinds = places.iter().map(|(_, _, kind)| *kind).collect();
+    (by_file(places.into_iter().map(|(path, range, _)| (path, range)).collect()), kinds)
 }
 
 pub(crate) fn by_file(mut places: Vec<(String, Range<usize>)>) -> Ranges {
@@ -383,8 +415,17 @@ pub(crate) fn annotations<'t>(
 
 #[derive(Default)]
 pub(crate) struct Places {
-    pub(crate) usages: Vec<(String, Range<usize>)>,
-    pub(crate) unsure: Vec<(String, Range<usize>)>,
+    pub(crate) usages: Vec<(String, Range<usize>, UsageKind)>,
+    pub(crate) unsure: Vec<(String, Range<usize>, UsageKind)>,
+}
+
+/// The syntax doesn't tell a type from a variable in `Name.member`, nor a record's accessor from other methods.
+const fn kind_for(target: SymbolKind, kind: UsageKind) -> UsageKind {
+    match (target, kind) {
+        (SymbolKind::Type, UsageKind::Read) => UsageKind::Other,
+        (SymbolKind::Component, UsageKind::Call | UsageKind::Reference) => UsageKind::Read,
+        _ => kind,
+    }
 }
 
 /// The usages of each target.
@@ -421,7 +462,7 @@ pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Pl
                 {
                     continue;
                 }
-                let place = || (path.clone(), occurrence.range.clone());
+                let place = || (path.clone(), occurrence.range.clone(), kind_for(target.kind, occurrence.kind));
                 match belongs(target.kind, &target.places, &target.arities, occurrence.role, &occurrence.meaning) {
                     Belongs::Yes => found[*number].usages.push(place()),
                     Belongs::Maybe | Belongs::Shared => found[*number].unsure.push(place()),
@@ -460,8 +501,8 @@ mod tests {
         };
         let found = find(&query)?;
         Ok(Lines {
-            usages: lines(found.usages),
-            unsure: lines(found.unsure),
+            usages: lines(found.usages.0),
+            unsure: lines(found.unsure.0),
             declaration: found.declaration.map(|(path, at)| line(&path, at)),
         })
     }
@@ -590,6 +631,39 @@ mod tests {
             usages(&[("src/main/java/A.java", "record A(int x) {\n  ^A(String s) { this(1); }\n  A a = new A(1);\n}")]);
         let found = found.unwrap();
         assert_eq!((found.usages.len(), found.unsure.len()), (0, 2));
+    }
+
+    #[test]
+    fn test_kinds_fit_what_is_searched() {
+        let kinds = |source: &str| {
+            let (_directory, query) = project(&[("src/main/java/A.java", source)]).unwrap();
+            let found = find(&query).unwrap();
+            (found.usages.1, found.initial_value.is_some())
+        };
+        use UsageKind::*;
+        let field = "class A {\n  int ^a = 1;\n  int b() { this.a += 2; return a; }\n}";
+        assert_eq!(kinds(field), (vec![Write, Read], true));
+        // `A.b` names the type, `x.a()` reads the component.
+        assert_eq!(
+            kinds("class ^A {\n  static int b;\n  int c = A.b;\n  A d = new A();\n}").0,
+            [Other, Declaration, New]
+        );
+        let component = "record A(int ^a) {\n  A { a = 1; }\n  int b(A x) { return x.a(); }\n}";
+        assert!(kinds(component).0.ends_with(&[Read]));
+        assert_eq!(
+            kinds("class A {\n  void ^a() {}\n  Runnable b = this::a;\n  void c() { a(); }\n}").0,
+            [Reference, Call]
+        );
+    }
+
+    #[test]
+    fn test_uncertain_usages_have_kinds_too() {
+        let (_directory, query) =
+            project(&[("src/main/java/A.java", "class A {\n  int ^a;\n  void b(Unknown u) { u.a = 1; a = u.a; }\n}")])
+                .unwrap();
+        let found = find(&query).unwrap();
+        assert_eq!(found.usages.1, [UsageKind::Write]);
+        assert_eq!(found.unsure.1, [UsageKind::Write, UsageKind::Read]);
     }
 
     #[test]

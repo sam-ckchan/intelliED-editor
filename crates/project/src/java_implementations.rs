@@ -18,6 +18,7 @@ use text::Anchor;
 
 use crate::Project;
 use crate::References;
+use crate::Usage;
 use crate::java_index::Index;
 use crate::java_index::Kind;
 use crate::java_index::MethodId;
@@ -102,17 +103,17 @@ impl Project {
                     Direction::Up => bail!("{name} implements and overrides nothing"),
                 }
             }
-            let mut opened: [Vec<Location>; 2] = Default::default();
+            let mut opened: [Vec<Usage>; 2] = Default::default();
             for (places, opened) in [certain, unsure].into_iter().zip(&mut opened) {
                 let names: Vec<String> = places.iter().map(|(.., name)| name.clone()).collect();
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 let places = places.into_iter().map(|(path, range, _)| (path, range)).collect();
                 for (buffer, ranges) in Self::open_java_places(&this, by_file(places), &names, cx).await? {
-                    opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }));
+                    opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }.into()));
                 }
             }
-            let [locations, unsure] = opened;
-            Ok(References { locations, unsure, ..References::default() })
+            let [usages, unsure] = opened;
+            Ok(References { usages, unsure, ..References::default() })
         })
     }
 }

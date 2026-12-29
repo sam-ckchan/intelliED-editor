@@ -304,6 +304,18 @@
     with `this(…)` and `super(…)`.
   - Places that can't be resolved for certain are never mixed in: the tab has a yellow "3 places are uncertain" that
     lists them in their own tab, and the list below shows them in a group of their own.
+  - The kinds of Java usages come from the syntax around the name (`project::java_usage_kinds`), in this order:
+    - Fields, variables, parameters: Write (assignment, compound assignment, `++`, `--`, an annotation's element) and
+      Read. `x += 1` is only a write. Storing into an array or into a member of `x` reads `x`.
+    - Types: used in a declaration (extends, implements, `throws`, the type of a field, parameter, variable or
+      result), new instance, and other (casts, `instanceof`, static access, class literals, annotations, new arrays).
+    - Methods and constructors: call and method reference.
+    - Code that doesn't parse has an unknown kind, in a group that says so. The kind of an uncertain place is only
+      shown by its color, in the uncertain group.
+    - The initial value in a declaration is listed with the writes, but it isn't a usage and isn't counted, so that the
+      numbers add up to the usage count.
+    - An assignment in a setter is a write of the field; calls of the setter are only usages of the setter.
+  - Language servers don't tell the kind of a reference, so usages in other languages have no groups.
   - No usages is said in a toast, which adds when the method overrides a library's, as the library may call it.
   - Folders outside git that the project hasn't looked into yet are searched too, without build output. Files that git
     ignores are not.

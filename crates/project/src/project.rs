@@ -17,6 +17,7 @@ mod java_index;
 pub mod java_navigation;
 pub mod java_rename;
 pub mod java_search;
+mod java_usage_kinds;
 pub mod java_usages;
 pub mod library;
 pub mod lsp_command;
@@ -724,12 +725,44 @@ pub struct LocationLink {
     pub target: Location,
 }
 
+/// What a usage does with a symbol, in the order that lists show them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UsageKind {
+    /// It gives a variable or field a value, also if it reads the old one: `x += 1`.
+    Write,
+    Read,
+    /// A type is what something is declared as, extends or implements.
+    Declaration,
+    New,
+    Call,
+    /// `Type::method`.
+    Reference,
+    Other,
+    /// The code around it can't be parsed.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Usage {
+    pub location: Location,
+    /// `None` if it isn't known for the language.
+    pub kind: Option<UsageKind>,
+}
+
+impl From<Location> for Usage {
+    fn from(location: Location) -> Self {
+        Self { location, kind: None }
+    }
+}
+
 /// Where a symbol is used.
 #[derive(Debug, Default)]
 pub struct References {
-    pub locations: Vec<Location>,
+    pub usages: Vec<Usage>,
     /// Where it may be used, but that isn't certain.
-    pub unsure: Vec<Location>,
+    pub unsure: Vec<Usage>,
+    /// The declaration of a variable or field that gives it a value there. It isn't one of the usages.
+    pub initial_value: Option<Location>,
     /// It overrides a library's method, which the library may call.
     pub called_by_library: bool,
     /// Its declaration, if that is known and isn't the place that was asked about.
@@ -1852,7 +1885,7 @@ impl Project {
             let related = self.java_related(buffer, position, Direction::Down, cx);
             return cx.background_spawn(async move {
                 let link = |target| LocationLink { origin: None, target };
-                Ok(Some(related.await?.locations.into_iter().map(link).collect()))
+                Ok(Some(related.await?.usages.into_iter().map(|usage| link(usage.location)).collect()))
             });
         }
         self.lsp_store.update(cx, |lsp_store, cx| lsp_store.implementations(buffer, position, cx))
@@ -1870,7 +1903,8 @@ impl Project {
         }
         let references = self.lsp_store.update(cx, |lsp_store, cx| lsp_store.references(buffer, position, cx));
         cx.background_spawn(async move {
-            Ok(references.await?.map(|locations| References { locations, ..References::default() }))
+            let usages = |locations: Vec<Location>| locations.into_iter().map(Usage::from).collect();
+            Ok(references.await?.map(|locations| References { usages: usages(locations), ..References::default() }))
         })
     }
 

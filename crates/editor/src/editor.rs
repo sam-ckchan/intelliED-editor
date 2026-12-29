@@ -581,6 +581,7 @@ use project::ProjectItem;
 use project::ProjectPath;
 use project::ProjectTransaction;
 use project::References;
+use project::Usage;
 use project::WorktreeId;
 use project::git_store::GitStoreEvent;
 use project::java_counts::DeclarationMarks;
