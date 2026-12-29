@@ -231,6 +231,8 @@ pub(crate) struct MacPlatformState {
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
+    /// Stands in for the user's clipboard in an app driven in the background.
+    private_pasteboard: Option<Pasteboard>,
     find_pasteboard: Option<Pasteboard>,
     reopen: Option<Box<dyn FnMut()>>,
     on_displays_changed: Option<Box<dyn FnMut()>>,
@@ -286,6 +288,18 @@ unsafe fn new_menu_item(title: &str, action: Sel, key_equivalent: &str) -> id {
     }
 }
 
+impl MacPlatformState {
+    fn clipboard(&mut self) -> Option<&Pasteboard> {
+        if crate::window::background_windows() {
+            if self.private_pasteboard.is_none() {
+                self.private_pasteboard = Pasteboard::private();
+            }
+            return self.private_pasteboard.as_ref();
+        }
+        self.general_pasteboard.as_ref()
+    }
+}
+
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
         let marker = MainThreadMarker::new().expect("Mac platform not created on main thread");
@@ -302,6 +316,7 @@ impl MacPlatform {
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
+            private_pasteboard: None,
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
@@ -981,13 +996,11 @@ impl Platform for MacPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        let state = self.0.lock();
-        state.general_pasteboard.as_ref()?.read()
+        self.0.lock().clipboard()?.read()
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.general_pasteboard {
+        if let Some(pasteboard) = self.0.lock().clipboard() {
             pasteboard.write(item);
         }
     }

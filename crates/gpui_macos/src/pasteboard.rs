@@ -36,6 +36,11 @@ impl Pasteboard {
         unsafe { Self::new(msg_send![class!(NSPasteboard), generalPasteboard]) }
     }
 
+    /// A pasteboard no other app sees, for an app driven in the background.
+    pub(crate) fn private() -> Option<Self> {
+        unsafe { Self::new(msg_send![class!(NSPasteboard), pasteboardWithUniqueName]) }
+    }
+
     pub(crate) fn find() -> Option<Self> {
         unsafe {
             Self::new(msg_send![
