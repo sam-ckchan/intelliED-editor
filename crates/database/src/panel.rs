@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
 
 use gpui::Action;
 use gpui::App;
@@ -49,6 +51,7 @@ use crate::console::QueryConsole;
 use crate::driver;
 use crate::driver::DbKind;
 use crate::driver::QueryResult;
+use crate::queries;
 use crate::source;
 use crate::source::DataSource;
 use crate::source_modal::DataSourceModal;
@@ -65,19 +68,28 @@ enum NodeKey {
     Schema(String, String, String),
     /// Source id, database, schema, table.
     Table(String, String, String, String),
+    /// The source's saved queries.
+    Queries(String),
+    /// Source id, file.
+    Query(String, PathBuf),
 }
 
 impl NodeKey {
     fn source_id(&self) -> &str {
         match self {
-            NodeKey::Source(id) | NodeKey::Database(id, _) | NodeKey::Schema(id, ..) | NodeKey::Table(id, ..) => id,
+            NodeKey::Source(id)
+            | NodeKey::Database(id, _)
+            | NodeKey::Schema(id, ..)
+            | NodeKey::Table(id, ..)
+            | NodeKey::Queries(id)
+            | NodeKey::Query(id, _) => id,
         }
     }
 
     /// The PostgreSQL database the node's queries run in; empty for the source's own.
     fn database(&self) -> &str {
         match self {
-            NodeKey::Source(_) => "",
+            NodeKey::Source(_) | NodeKey::Queries(_) | NodeKey::Query(..) => "",
             NodeKey::Database(_, db) | NodeKey::Schema(_, db, _) | NodeKey::Table(_, db, ..) => db,
         }
     }
@@ -133,6 +145,14 @@ enum Row {
         is_view: bool,
         expanded: bool,
     },
+    Queries {
+        key: NodeKey,
+        expanded: bool,
+    },
+    Query {
+        key: NodeKey,
+        name: SharedString,
+    },
     Column {
         depth: usize,
         name: SharedString,
@@ -167,7 +187,9 @@ fn children_from_result(key: &NodeKey, result: &QueryResult) -> Vec<Child> {
             let name: SharedString = row.first()?.clone()?.into();
             let second = row.get(1).cloned().flatten().unwrap_or_default();
             let (detail, is_view) = match key {
-                NodeKey::Source(_) | NodeKey::Database(..) => (String::new(), false),
+                NodeKey::Source(_) | NodeKey::Database(..) | NodeKey::Queries(_) | NodeKey::Query(..) => {
+                    (String::new(), false)
+                }
                 NodeKey::Schema(..) => (String::new(), second == "view"),
                 NodeKey::Table(..) => match row.get(2).cloned().flatten() {
                     Some(default) => (format!("{second} = {default}"), false),
@@ -258,10 +280,28 @@ impl DatabasePanel {
             let expanded = self.expanded.contains(&key);
             rows.push(Row::Source { source: source.clone(), expanded });
             if expanded {
+                self.push_queries(source, &mut rows, cx);
                 self.push_children(&key, source.kind, 1, &mut rows);
             }
         }
         rows
+    }
+
+    fn push_queries(&self, source: &DataSource, rows: &mut Vec<Row>, cx: &App) {
+        let store = self.store.read(cx);
+        let mut queries = store.queries.iter().filter(|query| query.belongs_to(source, &store.sources)).peekable();
+        if queries.peek().is_none() {
+            return;
+        }
+        let key = NodeKey::Queries(source.id.clone());
+        let expanded = self.expanded.contains(&key);
+        rows.push(Row::Queries { key, expanded });
+        if expanded {
+            rows.extend(queries.map(|query| Row::Query {
+                key: NodeKey::Query(source.id.clone(), query.path.clone()),
+                name: query.name().into(),
+            }));
+        }
     }
 
     fn push_children(&self, key: &NodeKey, kind: DbKind, depth: usize, rows: &mut Vec<Row>) {
@@ -279,7 +319,7 @@ impl DatabasePanel {
                         NodeKey::Source(id) => NodeKey::Schema(id.clone(), String::new(), name),
                         NodeKey::Database(id, db) => NodeKey::Schema(id.clone(), db.clone(), name),
                         NodeKey::Schema(id, db, schema) => NodeKey::Table(id.clone(), db.clone(), schema.clone(), name),
-                        NodeKey::Table(..) => {
+                        NodeKey::Table(..) | NodeKey::Queries(_) | NodeKey::Query(..) => {
                             rows.push(Row::Column { depth, name: child.name.clone(), detail: child.detail.clone() });
                             continue;
                         }
@@ -309,9 +349,9 @@ impl DatabasePanel {
 
     fn toggle(&mut self, key: NodeKey, cx: &mut Context<Self>) {
         self.selected = Some(key.clone());
-        if !self.expanded.remove(&key) {
+        if !matches!(key, NodeKey::Query(..)) && !self.expanded.remove(&key) {
             self.expanded.insert(key.clone());
-            if !self.children.contains_key(&key) {
+            if !matches!(key, NodeKey::Queries(_)) && !self.children.contains_key(&key) {
                 self.load_children(key, cx);
             }
         }
@@ -328,6 +368,7 @@ impl DatabasePanel {
             NodeKey::Source(_) | NodeKey::Database(..) => driver::schemas_sql(source.kind).to_string(),
             NodeKey::Schema(_, _, schema) => driver::tables_sql(source.kind, schema),
             NodeKey::Table(_, _, schema, table) => driver::columns_sql(source.kind, schema, table),
+            NodeKey::Queries(_) | NodeKey::Query(..) => return,
         };
         let sizes_sql = match &key {
             NodeKey::Schema(_, _, schema) => Some(driver::table_sizes_sql(source.kind, schema)),
@@ -370,12 +411,17 @@ impl DatabasePanel {
 
     /// Reloads `key` and drops everything loaded below it.
     fn refresh(&mut self, key: NodeKey, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.reload_queries(cx));
+        if matches!(key, NodeKey::Queries(_) | NodeKey::Query(..)) {
+            return;
+        }
         self.children.retain(|loaded, _| !is_under(loaded, &key));
         self.expanded.insert(key.clone());
         self.load_children(key, cx);
     }
 
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.reload_queries(cx));
         self.children.clear();
         let expanded_sources: Vec<NodeKey> =
             self.expanded.iter().filter(|key| matches!(key, NodeKey::Source(_))).cloned().collect();
@@ -400,7 +446,9 @@ impl DatabasePanel {
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &format!("Delete data source \"{}\"?", source.name),
-            Some("Its saved password is removed from the Keychain. The database is not touched."),
+            Some(
+                "Its saved password is removed from the Keychain. The database is not touched and saved queries are kept.",
+            ),
             &["Delete", "Cancel"],
             cx,
         );
@@ -432,6 +480,47 @@ impl DatabasePanel {
                 workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
             })
             .ok();
+    }
+
+    /// Opens a saved query in a console on the source it was saved from, or shows the tab it is
+    /// already open in.
+    fn open_query(&self, key: &NodeKey, window: &mut Window, cx: &mut Context<Self>) {
+        let NodeKey::Query(id, path) = key else {
+            return;
+        };
+        let Some(source) = self.source(id, cx) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let open = workspace.items_of_type::<QueryConsole>(cx).find(|item| item.read(cx).path() == Some(path));
+                if let Some(console) = open {
+                    workspace.activate_item(&console, true, true, window, cx);
+                    return;
+                }
+                let text = match std::fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        workspace.show_error(anyhow::anyhow!("opening {}: {error}", path.display()), cx);
+                        return;
+                    }
+                };
+                let (target, sql) = queries::parse(&text);
+                let database = target.filter(|target| target.source == source.id).map(|target| target.database);
+                let source = source_in(source, &database.unwrap_or_default());
+                let sql = sql.to_string();
+                let console = cx.new(|cx| QueryConsole::open(source, path.clone(), text, &sql, window, cx));
+                workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
+            })
+            .ok();
+    }
+
+    fn delete_query(&self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(error) = trash::delete_with_info(path) {
+            let error = anyhow::anyhow!("deleting {}: {error}", path.display());
+            self.workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)).ok();
+        }
+        self.store.update(cx, |store, cx| store.reload_queries(cx));
     }
 
     fn open_table(&self, key: &NodeKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -490,6 +579,16 @@ impl DatabasePanel {
                     })
                     .separator();
             }
+            if let NodeKey::Query(_, path) = &key {
+                let open_key = key.clone();
+                let reveal = path.clone();
+                let delete = path.clone();
+                return menu
+                    .entry("Open", None, on(Box::new(move |this, window, cx| this.open_query(&open_key, window, cx))))
+                    .entry(ui::utils::reveal_in_file_manager_label(), None, move |_, cx| cx.reveal_path(&reveal))
+                    .separator()
+                    .entry("Move to Trash", None, on(Box::new(move |this, _, cx| this.delete_query(&delete, cx))));
+            }
             let console_key = key.clone();
             let refresh_key = key.clone();
             menu = menu
@@ -535,6 +634,8 @@ impl DatabasePanel {
             Row::Schema { depth, key, expanded, .. } | Row::Table { depth, key, expanded, .. } => {
                 (*depth, Some(key.clone()), true, *expanded)
             }
+            Row::Queries { key, expanded } => (1, Some(key.clone()), true, *expanded),
+            Row::Query { key, .. } => (2, Some(key.clone()), false, false),
             Row::Column { depth, .. } => (*depth, None, false, false),
             Row::Status { depth, .. } => (*depth, None, false, false),
         };
@@ -552,6 +653,18 @@ impl DatabasePanel {
                 Some(tree_icon(if *is_view { "view" } else { "table" })),
                 name.clone(),
                 Some(detail.clone()),
+                Color::Default,
+            ),
+            Row::Queries { .. } => (
+                Some(Icon::new(IconName::Folder).size(IconSize::Small).color(Color::Muted).into_any_element()),
+                "Saved Queries".into(),
+                None,
+                Color::Default,
+            ),
+            Row::Query { name, .. } => (
+                Some(Icon::new(IconName::Terminal).size(IconSize::Small).color(Color::Muted).into_any_element()),
+                name.clone(),
+                None,
                 Color::Default,
             ),
             Row::Column { name, detail, .. } => {
@@ -606,11 +719,14 @@ impl DatabasePanel {
         if let Some(key) = key {
             let click_key = key.clone();
             let is_table = matches!(row, Row::Table { .. });
+            let is_query = matches!(row, Row::Query { .. });
             element = element
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if is_table && event.click_count() > 1 {
                         this.open_table(&click_key, window, cx);
+                    } else if is_query && event.click_count() > 1 {
+                        this.open_query(&click_key, window, cx);
                     } else {
                         this.toggle(click_key.clone(), cx);
                     }

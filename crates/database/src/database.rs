@@ -5,6 +5,8 @@
 mod console;
 pub mod driver;
 mod panel;
+mod queries;
+mod save_modal;
 mod source;
 mod source_modal;
 
@@ -17,6 +19,7 @@ use gpui::actions;
 pub use panel::DatabasePanel;
 use workspace::Workspace;
 
+use crate::queries::SavedQuery;
 use crate::source::DataSource;
 use crate::source::DataSources;
 
@@ -32,9 +35,10 @@ actions!(
     ]
 );
 
-/// The data sources every window shares.
+/// The data sources and saved queries every window shares.
 pub(crate) struct DatabaseStore {
     pub(crate) sources: DataSources,
+    pub(crate) queries: Vec<SavedQuery>,
 }
 
 struct GlobalDatabaseStore(Entity<DatabaseStore>);
@@ -59,6 +63,12 @@ impl DatabaseStore {
         self.save(cx);
     }
 
+    /// Lists the saved queries again.
+    pub(crate) fn reload_queries(&mut self, cx: &mut Context<Self>) {
+        self.queries = queries::list(&queries::root_dir());
+        cx.notify();
+    }
+
     fn save(&self, cx: &mut Context<Self>) {
         let sources = self.sources.clone();
         cx.background_spawn(async move {
@@ -73,7 +83,7 @@ impl DatabaseStore {
 
 pub fn init(cx: &mut App) {
     let sources = DataSources::load(&DataSources::file_path());
-    let store = cx.new(|_| DatabaseStore { sources });
+    let store = cx.new(|_| DatabaseStore { sources, queries: queries::list(&queries::root_dir()) });
     cx.set_global(GlobalDatabaseStore(store));
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {

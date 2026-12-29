@@ -258,8 +258,9 @@ pub fn find_program(kind: DbKind) -> Result<PathBuf> {
         .with_context(|| format!("`{}` was not found. Install it with `{}`.", kind.program(), kind.install_hint()))
 }
 
-/// Turns a client's output into a result. `stdout` is the whole output of a successful run.
-pub fn parse_output(kind: DbKind, stdout: &str) -> QueryResult {
+/// Turns a client's output into a result of at most `max_rows` rows. `stdout` is the whole output of
+/// a successful run.
+pub fn parse_output(kind: DbKind, stdout: &str, max_rows: usize) -> QueryResult {
     let records = match kind {
         DbKind::Postgres => {
             // A statement without rows prints its command tag (`UPDATE 3`, `CREATE TABLE`).
@@ -272,7 +273,7 @@ pub fn parse_output(kind: DbKind, stdout: &str) -> QueryResult {
                 .map(|record| record.into_iter().map(|field| field.filter(|value| value != PSQL_NULL)).collect())
                 .collect::<Vec<Vec<Option<String>>>>()
         }
-        DbKind::MySql => return parse_mysql_xml(stdout),
+        DbKind::MySql => return parse_mysql_xml(stdout, max_rows),
         DbKind::ClickHouse => parse_tsv(stdout, "\\N"),
     };
     let mut records = records.into_iter();
@@ -280,7 +281,7 @@ pub fn parse_output(kind: DbKind, stdout: &str) -> QueryResult {
         return QueryResult { message: Some("OK".to_string()), ..Default::default() };
     };
     let columns: Vec<String> = header.into_iter().map(Option::unwrap_or_default).collect();
-    let mut rows: Vec<Vec<Option<String>>> = records.by_ref().take(MAX_ROWS).collect();
+    let mut rows: Vec<Vec<Option<String>>> = records.by_ref().take(max_rows).collect();
     let truncated = records.next().is_some();
     for row in &mut rows {
         row.resize(columns.len(), None);
@@ -290,7 +291,7 @@ pub fn parse_output(kind: DbKind, stdout: &str) -> QueryResult {
 
 /// `mysql --xml` output: the first result set's rows; SQL NULL is `xsi:nil="true"`. A result
 /// set without rows names no columns, so it is reported as "0 rows".
-fn parse_mysql_xml(xml: &str) -> QueryResult {
+fn parse_mysql_xml(xml: &str, max_rows: usize) -> QueryResult {
     let Some(start) = xml.find("<resultset") else {
         return QueryResult { message: Some("OK".to_string()), ..Default::default() };
     };
@@ -300,7 +301,7 @@ fn parse_mysql_xml(xml: &str) -> QueryResult {
     let mut truncated = false;
     for row_text in resultset.split("<row>").skip(1) {
         let row_text = row_text.split("</row>").next().unwrap_or_default();
-        if rows.len() == MAX_ROWS {
+        if rows.len() == max_rows {
             truncated = true;
             break;
         }
@@ -609,6 +610,22 @@ pub fn statement_at(text: &str, cursor: usize) -> Option<&str> {
     (!statement.is_empty()).then_some(statement)
 }
 
+/// Whether `sql` asks for a plan: its first word, after comments, is EXPLAIN.
+pub fn is_explain(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        rest = if rest.starts_with("--") {
+            rest.split_once('\n').map_or("", |(_, rest)| rest)
+        } else if rest.starts_with("/*") {
+            rest.split_once("*/").map_or("", |(_, rest)| rest)
+        } else {
+            break;
+        }
+        .trim_start();
+    }
+    rest.split(|c: char| !c.is_ascii_alphanumeric()).next().is_some_and(|word| word.eq_ignore_ascii_case("explain"))
+}
+
 /// Whether `text` has nothing but whitespace, `;` and comments.
 fn is_blank_sql(text: &str) -> bool {
     text.lines()
@@ -647,7 +664,9 @@ pub async fn run(kind: DbKind, params: ConnectionParams, sql: String) -> Result<
     if !output.status.success() {
         bail!("{}", error_message(&stdout, &String::from_utf8_lossy(&output.stderr)));
     }
-    Ok(parse_output(kind, &stdout))
+    // A plan has a row per line and is only useful whole.
+    let max_rows = if is_explain(&sql) { usize::MAX } else { MAX_ROWS };
+    Ok(parse_output(kind, &stdout, max_rows))
 }
 
 fn write_private_file(path: &Path, contents: &str) -> Result<()> {
@@ -750,7 +769,7 @@ mod tests {
     #[test]
     fn test_parse_postgres_csv() {
         let out = "id,name,note\n1,\"a, \"\"b\"\"\",\u{1}\n2,\"multi\nline\",\n";
-        let result = parse_output(DbKind::Postgres, out);
+        let result = parse_output(DbKind::Postgres, out, MAX_ROWS);
         assert_eq!(result.columns, ["id", "name", "note"]);
         assert_eq!(
             result.rows,
@@ -759,17 +778,17 @@ mod tests {
                 vec![Some("2".into()), Some("multi\nline".into()), Some(String::new())],
             ]
         );
-        assert_eq!(parse_output(DbKind::Postgres, "UPDATE 3\n").message.as_deref(), Some("UPDATE 3"));
-        assert_eq!(parse_output(DbKind::Postgres, "CREATE TABLE\n").message.as_deref(), Some("CREATE TABLE"));
+        assert_eq!(parse_output(DbKind::Postgres, "UPDATE 3\n", MAX_ROWS).message.as_deref(), Some("UPDATE 3"));
+        assert_eq!(parse_output(DbKind::Postgres, "CREATE TABLE\n", MAX_ROWS).message.as_deref(), Some("CREATE TABLE"));
         // An empty single-column result keeps its header.
-        assert_eq!(parse_output(DbKind::Postgres, "count\n").columns, ["count"]);
+        assert_eq!(parse_output(DbKind::Postgres, "count\n", MAX_ROWS).columns, ["count"]);
     }
 
     #[test]
     fn test_parse_tsv_outputs() {
-        let clickhouse = parse_output(DbKind::ClickHouse, "a\tb\n\\N\tline\\nbreak\\\\\n");
+        let clickhouse = parse_output(DbKind::ClickHouse, "a\tb\n\\N\tline\\nbreak\\\\\n", MAX_ROWS);
         assert_eq!(clickhouse.rows, [vec![None, Some("line\nbreak\\".into())]]);
-        assert_eq!(parse_output(DbKind::ClickHouse, "").message.as_deref(), Some("OK"));
+        assert_eq!(parse_output(DbKind::ClickHouse, "", MAX_ROWS).message.as_deref(), Some("OK"));
     }
 
     #[test]
@@ -778,13 +797,13 @@ mod tests {
                    name=\"id\">1</field>\n\t<field name=\"note\">NULL</field>\n\t<field name=\"q\" xsi:nil=\"true\" \
                    />\n  </row>\n  <row>\n\t<field name=\"id\">2</field>\n\t<field name=\"note\">a &lt;b&gt; &amp; \
                    &#20013;\nline</field>\n\t<field name=\"q\">3</field>\n  </row>\n</resultset>\n";
-        let result = parse_output(DbKind::MySql, xml);
+        let result = parse_output(DbKind::MySql, xml, MAX_ROWS);
         assert_eq!(result.columns, ["id", "note", "q"]);
         assert_eq!(result.rows[0], [Some("1".into()), Some("NULL".into()), None]);
         assert_eq!(result.rows[1], [Some("2".into()), Some("a <b> & 中\nline".into()), Some("3".into())]);
         let empty = "<?xml version=\"1.0\"?>\n<resultset statement=\"x\" xmlns:xsi=\"x\"></resultset>\n";
-        assert_eq!(parse_output(DbKind::MySql, empty).message.as_deref(), Some("0 rows"));
-        assert_eq!(parse_output(DbKind::MySql, "").message.as_deref(), Some("OK"));
+        assert_eq!(parse_output(DbKind::MySql, empty, MAX_ROWS).message.as_deref(), Some("0 rows"));
+        assert_eq!(parse_output(DbKind::MySql, "", MAX_ROWS).message.as_deref(), Some("OK"));
         assert_eq!(unescape_xml("&bogus; &#x41;&"), "&bogus; A&");
     }
 
@@ -794,7 +813,7 @@ mod tests {
         for i in 0..MAX_ROWS + 5 {
             writeln!(out, "{i}").ok();
         }
-        let result = parse_output(DbKind::ClickHouse, &out);
+        let result = parse_output(DbKind::ClickHouse, &out, MAX_ROWS);
         assert_eq!(result.rows.len(), MAX_ROWS);
         assert!(result.truncated);
     }
@@ -838,5 +857,22 @@ mod tests {
         assert_eq!(statement_at("select 1;\n\n", 11), Some("select 1"));
         assert_eq!(statement_at("  \n ", 1), None);
         assert_eq!(statement_at("/* ; */ select 2", 0), Some("/* ; */ select 2"));
+    }
+
+    #[test]
+    fn test_is_explain() {
+        assert!(is_explain("EXPLAIN SELECT 1"));
+        assert!(is_explain("-- why slow?\n/* a */ explain(analyze) select 1"));
+        assert!(!is_explain("SELECT 'explain'"));
+        assert!(!is_explain("explained"));
+        assert!(!is_explain("-- explain"));
+        assert!(!is_explain(""));
+    }
+
+    #[test]
+    fn test_parse_output_keeps_a_whole_plan() {
+        let out = format!("QUERY PLAN\n{}", "Seq Scan\n".repeat(MAX_ROWS + 5));
+        let plan = parse_output(DbKind::Postgres, &out, usize::MAX);
+        assert_eq!((plan.rows.len(), plan.truncated), (MAX_ROWS + 5, false));
     }
 }
