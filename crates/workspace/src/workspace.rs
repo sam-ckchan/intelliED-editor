@@ -996,10 +996,22 @@ pub struct Workspace {
     active_worktree_creation: ActiveWorktreeCreation,
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
     recent_navigation_paths: Vec<PathBuf>,
+    /// The project whose stored files are in `recent_navigation_paths`.
+    recent_files_location: Option<ProjectLocation>,
     last_active_project_path: Option<ProjectPath>,
 }
 
 impl EventEmitter<Event> for Workspace {}
+
+/// Adds the files of an earlier session behind those already used in this one.
+fn append_recent_files(recent: &mut Vec<PathBuf>, stored: Vec<PathBuf>) {
+    for path in stored {
+        if !recent.contains(&path) {
+            recent.push(path);
+        }
+    }
+    recent.truncate(MAX_RECENT_SELECTIONS);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OpenMode {
@@ -1037,6 +1049,7 @@ impl Workspace {
 
                 project::Event::EntryRenamed { old_abs_path, new_abs_path, .. } => {
                     this.rename_recent_navigation_paths(old_abs_path, new_abs_path);
+                    this.save_recent_files(cx);
                 }
 
                 project::Event::Closed => {
@@ -1242,6 +1255,7 @@ impl Workspace {
             active_worktree_creation: ActiveWorktreeCreation::default(),
             deferred_save_items: Vec::new(),
             recent_navigation_paths: Vec::new(),
+            recent_files_location: None,
             last_active_project_path: None,
         }
     }
@@ -1668,6 +1682,7 @@ impl Workspace {
         }
         self.recent_navigation_paths.clear();
         self.last_active_project_path = None;
+        self.save_recent_files(cx);
     }
 
     fn is_deleted_history_path(&self, path: &ProjectPath, cx: &App) -> bool {
@@ -1743,6 +1758,7 @@ impl Workspace {
         if self.last_active_project_path.as_ref().is_some_and(|path| paths.contains(path)) {
             self.last_active_project_path = None;
         }
+        self.save_recent_files(cx);
         cx.notify();
     }
 
@@ -1779,6 +1795,16 @@ impl Workspace {
         self.recent_navigation_paths.retain(|path| path != &absolute_path);
         self.recent_navigation_paths.insert(0, absolute_path);
         self.recent_navigation_paths.truncate(MAX_RECENT_SELECTIONS);
+        self.save_recent_files(cx);
+    }
+
+    /// Does nothing before the stored files were loaded, so as not to lose them.
+    fn save_recent_files(&self, cx: &App) {
+        if let Some(location) = &self.recent_files_location
+            && let Some(store) = ProjectsStore::try_global(cx)
+        {
+            store.set_recent_files(location, &self.recent_navigation_paths, cx);
+        }
     }
 
     fn navigate_history(
@@ -4242,12 +4268,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn update_history(&self, cx: &App) {
+    fn update_history(&mut self, cx: &App) {
         let Some(location) = self.project_location(cx) else {
             return;
         };
         if let Some(store) = ProjectsStore::try_global(cx) {
-            store.record_recent(location, cx);
+            store.record_recent(location.clone(), cx);
+            if self.recent_files_location.as_ref() != Some(&location) {
+                append_recent_files(&mut self.recent_navigation_paths, store.recent_files(&location));
+                self.recent_files_location = Some(location);
+                self.save_recent_files(cx);
+            }
         }
     }
 
@@ -5678,6 +5709,23 @@ mod tests {
         assert!(hidden_by_zoom(true, None, DockPosition::Bottom));
         assert!(hidden_by_zoom(true, Some(DockPosition::Left), DockPosition::Bottom));
         assert!(!hidden_by_zoom(true, Some(DockPosition::Bottom), DockPosition::Bottom));
+    }
+
+    #[test]
+    fn test_stored_recent_files_come_after_those_of_this_session() {
+        use std::path::PathBuf;
+
+        use super::MAX_RECENT_SELECTIONS;
+        use super::append_recent_files;
+
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut recent = paths(&["/a/new", "/a/1"]);
+        append_recent_files(&mut recent, paths(&["/a/2", "/a/1", "/a/3"]));
+        assert_eq!(recent, paths(&["/a/new", "/a/1", "/a/2", "/a/3"]));
+
+        append_recent_files(&mut recent, (0..30).map(|index| PathBuf::from(format!("/b/{index}"))).collect());
+        assert_eq!(recent.len(), MAX_RECENT_SELECTIONS);
+        assert_eq!(recent[0], PathBuf::from("/a/new"));
     }
 
     #[test]

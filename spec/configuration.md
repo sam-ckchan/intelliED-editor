@@ -20,7 +20,8 @@ migrator, or Vim/Helix mode.
   `~/.local/share/intelliED/projects.json`: recent projects (local root folders in open
   order), most recent first and
   capped at 100, each flagged `open` while it has a window (the open list
-  is the recents, not a separate list). Window bounds are not saved. It is
+  is the recents, not a separate list) and with the files last active in it, for the file finder's
+  history (`file-finder.md`). Window bounds are not saved. It is
   read once at launch; unreadable contents count as empty. Every change
   rewrites the whole file. A project moves to the front of the recents when
   opened or its window is focused.

@@ -60,6 +60,9 @@ pub struct RecentProject {
     /// next launch can reopen it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
+    /// Files last active in the project, most recent first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
 }
 
 /// Contents of `projects.json`.
@@ -103,7 +106,7 @@ impl ProjectsFile {
         }
         let mut project = match existing {
             Some(index) => self.recent.remove(index),
-            None => RecentProject { location, opened_at: 0, open: false },
+            None => RecentProject { location, opened_at: 0, open: false, files: Vec::new() },
         };
         project.opened_at = now;
         self.recent.insert(0, project);
@@ -128,6 +131,23 @@ impl ProjectsFile {
             project.open = is_open;
         }
         changed
+    }
+
+    /// Returns whether the files of the project changed. A project that isn't
+    /// in the recent list has none.
+    pub fn set_files(&mut self, location: &ProjectLocation, files: &[PathBuf]) -> bool {
+        let Some(project) = self.recent.iter_mut().find(|project| project.location == *location) else {
+            return false;
+        };
+        let changed = project.files != files;
+        if changed {
+            project.files = files.to_vec();
+        }
+        changed
+    }
+
+    pub fn files(&self, location: &ProjectLocation) -> &[PathBuf] {
+        self.recent.iter().find(|project| project.location == *location).map_or(&[], |project| &project.files)
     }
 
     /// Locations of the projects marked open, most recent first.
@@ -189,6 +209,19 @@ impl ProjectsStore {
         if self.state.lock().remove_recent(remove) { self.save(cx) } else { Task::ready(()) }
     }
 
+    /// Files last active in the project that still exist, most recent first.
+    pub fn recent_files(&self, location: &ProjectLocation) -> Vec<PathBuf> {
+        let mut files = self.state.lock().files(location).to_vec();
+        files.retain(|path| path.is_file());
+        files
+    }
+
+    pub fn set_recent_files(&self, location: &ProjectLocation, files: &[PathBuf], cx: &App) {
+        if self.state.lock().set_files(location, files) {
+            self.save(cx).detach();
+        }
+    }
+
     fn set_open(&self, open: &[ProjectLocation], cx: &App) -> Task<()> {
         if self.state.lock().set_open(open) { self.save(cx) } else { Task::ready(()) }
     }
@@ -236,9 +269,13 @@ fn track_session(cx: &App) {
     })
     .detach();
 
-    cx.on_app_quit(|cx| match open_project_locations(cx) {
-        Some(open) => ProjectsStore::global(cx).set_open(&open, cx),
-        None => Task::ready(()),
+    cx.on_app_quit(|cx| {
+        let store = ProjectsStore::global(cx);
+        if let Some(open) = open_project_locations(cx) {
+            store.state.lock().set_open(&open);
+        }
+        // Always, as a detached write may not have finished.
+        store.save(cx)
     })
     .detach();
 }
@@ -386,8 +423,13 @@ mod tests {
     fn test_projects_file_round_trip() {
         let file = ProjectsFile {
             recent: vec![
-                RecentProject { location: local(&["/b", "/a"]), opened_at: 7, open: true },
-                RecentProject { location: local(&["/srv"]), opened_at: 3, open: false },
+                RecentProject {
+                    location: local(&["/b", "/a"]),
+                    opened_at: 7,
+                    open: true,
+                    files: vec![PathBuf::from("/a/x.rs")],
+                },
+                RecentProject { location: local(&["/srv"]), opened_at: 3, open: false, files: Vec::new() },
             ],
         };
         let json = serde_json::to_string(&file).unwrap();
@@ -406,8 +448,8 @@ mod tests {
         assert_eq!(
             file.recent,
             [
-                RecentProject { location: local(&["/a"]), opened_at: 4, open: false },
-                RecentProject { location: local(&["/b"]), opened_at: 3, open: false }
+                RecentProject { location: local(&["/a"]), opened_at: 4, open: false, files: Vec::new() },
+                RecentProject { location: local(&["/b"]), opened_at: 3, open: false, files: Vec::new() }
             ]
         );
     }
@@ -420,7 +462,7 @@ mod tests {
         ]}"#;
         assert_eq!(
             ProjectsFile::parse(json).recent,
-            [RecentProject { location: local(&["/a"]), opened_at: 1, open: false }]
+            [RecentProject { location: local(&["/a"]), opened_at: 1, open: false, files: Vec::new() }]
         );
     }
 
@@ -451,7 +493,10 @@ mod tests {
         file.record_recent(local(&["/b"]), 2);
         file.set_open(&[local(&["/a"])]);
         assert!(file.record_recent(local(&["/a"]), 3));
-        assert_eq!(file.recent[0], RecentProject { location: local(&["/a"]), opened_at: 3, open: true });
+        assert_eq!(
+            file.recent[0],
+            RecentProject { location: local(&["/a"]), opened_at: 3, open: true, files: Vec::new() }
+        );
     }
 
     #[test]
@@ -483,6 +528,22 @@ mod tests {
         assert!(!serde_json::to_string(&file).unwrap().contains(r#""open":"#));
         file.set_open(&[local(&["/a"])]);
         assert!(serde_json::to_string(&file).unwrap().contains(r#""open":true"#));
+    }
+
+    #[test]
+    fn test_files_are_kept_per_project() {
+        let mut file = ProjectsFile::default();
+        file.record_recent(local(&["/a"]), 1);
+        file.record_recent(local(&["/b"]), 2);
+        let files = [PathBuf::from("/a/2.rs"), PathBuf::from("/a/1.rs")];
+        assert!(file.set_files(&local(&["/a"]), &files));
+        assert!(!file.set_files(&local(&["/a"]), &files));
+        assert!(!file.set_files(&local(&["/c"]), &files));
+
+        file.record_recent(local(&["/a"]), 3);
+        assert_eq!(file.files(&local(&["/a"])), files);
+        assert!(file.files(&local(&["/b"])).is_empty());
+        assert!(file.files(&local(&["/c"])).is_empty());
     }
 
     #[test]
