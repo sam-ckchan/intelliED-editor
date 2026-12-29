@@ -2,8 +2,8 @@
 //! name is resolved through the file's `package` and `import` lines to a fully qualified class
 //! name, which is looked up as `<source root>/<package path>/<Class>.java` in the project's
 //! `src/<set>/java` folders, then in sibling repositories (a local clone of a library, such as
-//! core-ng next to the project), then in the installed JDK's `lib/src.zip`. The declaration inside
-//! the file comes from its outline.
+//! core-ng next to the project), then in the installed JDK's `lib/src.zip`, then in the source jars that Gradle has in
+//! its cache (`java_maven`). The declaration inside the file comes from its outline.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -34,6 +34,8 @@ use crate::Project;
 use crate::ProjectPath;
 use crate::java_index::Library;
 use crate::java_index::is_declared_name;
+use crate::java_maven::MavenSources;
+use crate::java_maven::maven_library;
 
 /// What a click on a name in Java source refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -629,6 +631,13 @@ fn jdk_target(types: &[String]) -> Option<(Target, Vec<String>)> {
         .find_map(|(relative, nested)| Some((Target::External(jdk_source(archive, sources, &relative)?), nested)))
 }
 
+/// The first of `types` that a Maven library declares, with nested type names.
+fn maven_target(maven: &MavenSources, types: &[String]) -> Option<(Target, Vec<String>)> {
+    let files = types.iter().flat_map(|fqcn| file_candidates(fqcn));
+    let mut files = files.map(|(relative, nested)| Some((Target::External(maven.source(&relative)?), nested)));
+    files.find_map(|target| target)
+}
+
 /// Sibling repositories' source roots that resolved a class: files under them open as a
 /// read-only library named after the repository.
 static LIBRARY_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -641,6 +650,9 @@ impl LibraryProvider for JavaSourcesLibraryProvider {
         if let Ok(path) = abs_path.strip_prefix(&jdk_sources) {
             let name = path.components().next()?.as_os_str();
             return Some(LibraryRoot { path: jdk_sources.join(name), name: name.to_string_lossy().into_owned() });
+        }
+        if let Some(library) = maven_library(abs_path) {
+            return Some(library);
         }
         let roots = LIBRARY_ROOTS.lock().ok()?;
         let root = roots.iter().find(|root| abs_path.starts_with(root))?;
@@ -773,6 +785,7 @@ impl Project {
         let roots: Vec<PathBuf> =
             self.visible_worktrees(cx).map(|worktree| worktree.read(cx).abs_path().to_path_buf()).collect();
         if !file.starts_with(jdk_sources_dir())
+            && maven_library(file).is_none()
             && let Some(repo) = sibling_repository(&roots, file)
         {
             let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
@@ -851,7 +864,10 @@ impl Project {
         let parents: Vec<PathBuf> = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
         let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
 
+        let query = self.java_query(buffer, snapshot.anchor_before(position), true, cx);
+
         cx.spawn(async move |this, cx| {
+            let maven = cx.background_spawn(async move { query.map(|query| query().maven) }).await;
             let mut visited = HashSet::new();
             let mut links = Vec::new();
             let mut lookups = 0;
@@ -873,7 +889,9 @@ impl Project {
                             targets
                         };
                         let targets = if targets.is_empty() {
-                            cx.background_spawn(async move { jdk_target(&types) }).await.into_iter().collect()
+                            let maven = maven.clone();
+                            let target = move || jdk_target(&types).or_else(|| maven_target(maven.as_deref()?, &types));
+                            cx.background_spawn(async move { target() }).await.into_iter().collect()
                         } else {
                             targets
                         };
@@ -1142,6 +1160,7 @@ fn check_version(repo: &Path, file: &Path, catalogs: &[PathBuf], cx: &Context<Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_maven::tests::add_jar_with;
 
     const SOURCE: &str = "package app.order.web;\n\nimport app.order.api.OrderWebService;\nimport \
                           core.framework.inject.Inject;\nimport app.sync.SyncOrderLog.OrderStatus;\nimport \
@@ -1586,6 +1605,9 @@ mod tests {
         let jdk = jdk_sources_dir().join("jdk-25");
         let library = JavaSourcesLibraryProvider.library_root(&jdk.join("java.base/java/util/List.java")).unwrap();
         assert_eq!((library.path, library.name.as_str()), (jdk, "jdk-25"));
+        let maven = crate::java_maven::maven_sources_dir().join("org.a/a-1.0");
+        let library = JavaSourcesLibraryProvider.library_root(&maven.join("org/a/A.java")).unwrap();
+        assert_eq!((library.path, library.name.as_str()), (maven, "a-1.0"));
     }
 
     #[test]
@@ -1606,6 +1628,19 @@ mod tests {
         assert_eq!(path.path.as_std_path(), Path::new("app/src/main/java/app/base/BaseService.java"));
         assert_eq!(nested, &["Inner".to_string()]);
         assert!(project_targets(&roots, &["app.Missing".into()]).is_empty());
+    }
+
+    #[test]
+    fn test_maven_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let add = add_jar_with;
+        add(dir.path(), "org.a/a", "1.0", "", &[("org/a/A.class", "")]);
+        add(dir.path(), "org.a/a", "1.0", "-sources", &[("org/a/A.java", "")]);
+        let maven = MavenSources::with_cache(dir.path().into(), dir.path().join("out"), Vec::new(), Vec::new());
+        let (target, nested) = maven_target(&maven, &["app.A".into(), "org.a.A.Inner".into()]).unwrap();
+        assert!(matches!(target, Target::External(path) if path.ends_with("org.a/a-1.0/org/a/A.java")));
+        assert_eq!(nested, ["Inner"]);
+        assert!(maven_target(&maven, &["org.a.B".into()]).is_none());
     }
 
     #[test]

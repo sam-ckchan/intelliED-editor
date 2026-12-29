@@ -1,0 +1,822 @@
+//! The sources of Maven libraries, from the `-sources.jar` files that Gradle already has in its cache. Nothing is
+//! downloaded and nothing is written there: only the class that is asked for is taken out, to the app's own cache.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fs::File;
+use std::hash::Hash as _;
+use std::hash::Hasher as _;
+use std::io::BufReader;
+use std::io::Read as _;
+use std::os::unix::fs::FileExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+use aho_corasick::AhoCorasick;
+use language::LibraryRoot;
+
+/// Versions by `group/artifact`, and how often they are named.
+type Versions = HashMap<String, BTreeMap<String, usize>>;
+
+/// Which version of an artifact is shown, and why that isn't certain.
+#[derive(Debug, PartialEq, Eq)]
+struct Choice {
+    version: String,
+    doubt: Option<String>,
+}
+
+/// Finds classes of libraries for one lookup of a project.
+pub(crate) struct MavenSources {
+    /// Gradle's, `<cache>/<group>/<artifact>/<version>/<hash>/<jar>`.
+    cache: PathBuf,
+    taken_out: PathBuf,
+    roots: Vec<PathBuf>,
+    gradle_files: Vec<PathBuf>,
+    index: OnceLock<Arc<Index>>,
+    project: OnceLock<ProjectVersions>,
+    found: Mutex<HashMap<String, Option<PathBuf>>>,
+    /// Libraries that have a class that was asked for, but no source of it.
+    missing: Mutex<BTreeSet<String>>,
+}
+
+struct ProjectVersions {
+    /// Written in the build files.
+    pinned: Versions,
+    /// Those of the last builds.
+    used: Arc<Versions>,
+}
+
+/// Which artifacts have classes in a package.
+struct Index {
+    stamp: u64,
+    /// `group/artifact`
+    artifacts: Vec<Box<str>>,
+    packages: HashMap<Box<str>, Vec<u32>>,
+}
+
+/// Why the version of an opened library isn't certain, by the folder its classes are taken out to.
+static DOUBTS: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+/// Where classes are taken out to: `<dir>/<group>/<artifact>-<version>/…`.
+pub(crate) fn maven_sources_dir() -> PathBuf {
+    paths::temp_dir().join("maven-sources")
+}
+
+/// The library that a taken out class belongs to.
+pub(crate) fn maven_library(abs_path: &Path) -> Option<LibraryRoot> {
+    let dir = maven_sources_dir();
+    let mut parts = abs_path.strip_prefix(&dir).ok()?.components();
+    let (group, name) = (parts.next()?, parts.next()?);
+    Some(LibraryRoot { path: dir.join(group).join(name), name: name.as_os_str().to_string_lossy().into_owned() })
+}
+
+/// What to say when a class of a library is opened whose version isn't certain.
+pub fn version_doubt(abs_path: &Path) -> Option<String> {
+    let library = maven_library(abs_path)?;
+    DOUBTS.lock().ok()?.as_ref()?.get(&library.path).cloned()
+}
+
+impl MavenSources {
+    pub(crate) fn new(roots: Vec<PathBuf>, gradle_files: Vec<PathBuf>) -> Self {
+        let home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from);
+        let home = home.unwrap_or_else(|| paths::home_dir().join(".gradle"));
+        Self::with_cache(home.join("caches/modules-2/files-2.1"), maven_sources_dir(), roots, gradle_files)
+    }
+
+    pub(crate) fn with_cache(
+        cache: PathBuf,
+        taken_out: PathBuf,
+        roots: Vec<PathBuf>,
+        gradle_files: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            cache,
+            taken_out,
+            roots,
+            gradle_files,
+            index: OnceLock::new(),
+            project: OnceLock::new(),
+            found: Mutex::default(),
+            missing: Mutex::default(),
+        }
+    }
+
+    /// The file of `relative` (`org/slf4j/Logger.java`), taken out of its library the first time.
+    pub(crate) fn source(&self, relative: &str) -> Option<PathBuf> {
+        // Held during the lookup, so that no one reads a file that is just being taken out.
+        let mut found = self.found.lock().ok()?;
+        if let Some(file) = found.get(relative) {
+            return file.clone();
+        }
+        let file = self.find(relative);
+        found.insert(relative.to_string(), file.clone());
+        file
+    }
+
+    /// `gson 2.14.0`, for every library that a source was asked from in vain.
+    pub(crate) fn missing(&self) -> Vec<String> {
+        self.missing.lock().map(|missing| missing.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    fn find(&self, relative: &str) -> Option<PathBuf> {
+        let class = relative.strip_suffix(".java")?;
+        let (package, _) = class.rsplit_once('/')?;
+        let index = self.index.get_or_init(|| index(&self.cache));
+        let artifacts = index.packages.get(package)?;
+        let project = self.project.get_or_init(|| ProjectVersions {
+            pinned: pinned_versions(&self.roots, &self.gradle_files),
+            used: used_versions(&self.roots),
+        });
+        let class = format!("{class}.class");
+        let mut having = Vec::new();
+        for artifact in artifacts {
+            let artifact = &*index.artifacts[*artifact as usize];
+            let cached: Vec<String> = names(&self.cache.join(artifact));
+            let (pinned, used) = (project.pinned.get(artifact), project.used.get(artifact));
+            let known = pinned.is_some() || used.is_some();
+            let Some(choice) = choose(artifact, &cached, used, pinned) else { continue };
+            let folder = self.cache.join(artifact).join(&choice.version);
+            let jars = jars(&folder);
+            let has_class = |jar: &PathBuf| directory(jar).is_some_and(|it| entries(&it).any(|entry| entry == class));
+            // A version that isn't in the cache can't be looked into; the others have the package.
+            if jars.classes.is_empty() || jars.classes.iter().any(has_class) {
+                having.push((known, artifact, choice, jars));
+            }
+        }
+        // Tools of the build have libraries too, which the project itself doesn't use.
+        if having.iter().any(|(known, ..)| *known) {
+            having.retain(|(known, ..)| *known);
+        }
+        let mut unseen = Vec::new();
+        for at in 0..having.len() {
+            let (_, artifact, choice, jars) = &having[at];
+            let (group, name) = artifact.split_once('/')?;
+            let library = format!("{name} {}", choice.version);
+            let folder = self.taken_out.join(group).join(format!("{name}-{}", choice.version));
+            let Some(file) = jars.sources.iter().find_map(|jar| take_out(jar, &folder, relative)) else {
+                let why = if jars.sources.is_empty() { "" } else { " (its sources have no such Java file)" };
+                unseen.push(format!("{library}{why}"));
+                continue;
+            };
+            let others = having.iter().enumerate().filter(|(other, _)| *other != at);
+            let others: Vec<_> = others.map(|(_, (_, artifact, ..))| artifact.replace('/', ":")).collect();
+            let doubt = choice.doubt.clone().or_else(|| {
+                let others = others.join(", ");
+                (!others.is_empty()).then(|| format!("This is {library}. The same class is also in {others}"))
+            });
+            if let Ok(mut doubts) = DOUBTS.lock() {
+                let doubts = doubts.get_or_insert_default();
+                match doubt {
+                    Some(doubt) => doubts.insert(folder, doubt),
+                    None => doubts.remove(&folder),
+                };
+            }
+            return Some(file);
+        }
+        if let Ok(mut missing) = self.missing.lock() {
+            missing.extend(unseen);
+        }
+        None
+    }
+}
+
+/// The version of `artifact` that the project uses: the one on most class paths of the last builds, as a pinned one
+/// may be raised by a library that asks for a higher one. Modules may differ, and tools of the build have their own.
+fn choose(
+    artifact: &str,
+    cached: &[String],
+    used: Option<&BTreeMap<String, usize>>,
+    pinned: Option<&BTreeMap<String, usize>>,
+) -> Option<Choice> {
+    let pin = pinned.and_then(|pinned| pinned.keys().max_by(|a, b| compare(a, b)));
+    let not_below = |version: &&String| pin.is_none_or(|pin| compare(version, pin) != Ordering::Less);
+    let mut used: Vec<_> = used.into_iter().flatten().filter(|(version, _)| not_below(version)).collect();
+    used.sort_by(|(a, count_a), (b, count_b)| count_b.cmp(count_a).then_with(|| compare(b, a)));
+    let used: Vec<&String> = used.into_iter().map(|(version, _)| version).collect();
+    let mut cached: Vec<&String> = cached.iter().filter(not_below).collect();
+    cached.sort_by(|a, b| compare(b, a));
+    let (version, why, others) = match (used.first(), pin) {
+        (Some(version), _) => (*version, "Most builds of the project use it, but some use", used),
+        (None, Some(pin)) => (pin, "The build files name it, but without a record of a build it could also be", cached),
+        (None, None) => (
+            *cached.first()?,
+            "Which one the project uses isn't known. It is the highest in Gradle's cache, which also has",
+            cached,
+        ),
+    };
+    let name = artifact.rsplit('/').next()?;
+    let others: Vec<_> = others.into_iter().filter(|other| *other != version).map(String::as_str).collect();
+    let doubt = (!others.is_empty()).then(|| format!("This is {name} {version}. {why} {}", others.join(", ")));
+    Some(Choice { version: version.clone(), doubt })
+}
+
+/// Compares versions as Gradle does, for what is common: numbers by value and above words, and `1.0-rc` below `1.0`.
+fn compare(a: &str, b: &str) -> Ordering {
+    let (a, b) = (version_parts(a), version_parts(b));
+    for at in 0..a.len().max(b.len()) {
+        let order = match (a.get(at), b.get(at)) {
+            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                (Ok(_), Err(_)) => Ordering::Greater,
+                (Err(_), Ok(_)) => Ordering::Less,
+                (Err(_), Err(_)) => a.cmp(b),
+            },
+            (Some(more), None) => {
+                if more.parse::<u64>().is_ok() {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (None, Some(more)) => {
+                if more.parse::<u64>().is_ok() {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (None, None) => Ordering::Equal,
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// `2.0-rc1` is `2`, `0`, `rc`, `1`.
+fn version_parts(version: &str) -> Vec<&str> {
+    let words = version.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    words
+        .flat_map(|word| word.as_bytes().chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit()))
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .collect()
+}
+
+/// The versions that the version catalogs and build files of the project name.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn pinned_versions(roots: &[PathBuf], gradle_files: &[PathBuf]) -> Versions {
+    let catalogs = roots.iter().flat_map(|root| files_in(&root.join("gradle")));
+    let catalogs = catalogs.filter(|file| file.to_string_lossy().ends_with(".versions.toml"));
+    let mut versions = Versions::new();
+    for file in catalogs.chain(gradle_files.iter().cloned()) {
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        for (artifact, version) in pins(&text) {
+            *versions.entry(artifact).or_default().entry(version).or_default() += 1;
+        }
+    }
+    versions
+}
+
+/// `"group:artifact:version"`, and a catalog's `{ module = "group:artifact", version.ref = "name" }`.
+fn pins(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for line in text.lines().filter(|line| !line.trim_start().starts_with(['#', '/', '*'])) {
+        if let Some((artifact, version)) = catalog_library(text, line) {
+            found.push((artifact, version));
+            continue;
+        }
+        for quoted in line.split(['"', '\'']).skip(1).step_by(2) {
+            let parts: Vec<&str> = quoted.split(':').collect();
+            let is_word = |part: &&str| {
+                !part.is_empty()
+                    && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+            };
+            if let [group, artifact, version, ..] = parts[..]
+                && [group, artifact, version].iter().all(is_word)
+                && version.starts_with(|c: char| c.is_ascii_digit() || c == 'v')
+            {
+                found.push((format!("{group}/{artifact}"), version.to_string()));
+            }
+        }
+    }
+    found
+}
+
+fn catalog_library(catalog: &str, line: &str) -> Option<(String, String)> {
+    let value = |key: &str| {
+        let at = line.match_indices(key).map(|(at, _)| at).find(|at| line[..*at].ends_with([' ', '{', ',']))?;
+        let rest = line[at + key.len()..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
+        Some(&rest[..rest.find('"')?])
+    };
+    let artifact = match value("module") {
+        Some(module) => module.replacen(':', "/", 1),
+        None => format!("{}/{}", value("group")?, value("name")?),
+    };
+    let version = match value("version.ref") {
+        Some(name) => catalog.lines().find_map(|line| {
+            let version = line.trim_start().strip_prefix(name)?.trim_start().strip_prefix('=')?.trim();
+            Some(version.strip_prefix('"')?.split('"').next()?.to_string())
+        })?,
+        None => value("version")?.to_string(),
+    };
+    Some((artifact, version))
+}
+
+/// The versions on the class paths of the project's last builds, which Gradle records in the project's folder.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn used_versions(roots: &[PathBuf]) -> Arc<Versions> {
+    static LAST: Mutex<Option<(PathBuf, SystemTime, Arc<Versions>)>> = Mutex::new(None);
+    // The folder that is open may be a module of the project.
+    let records = roots.iter().flat_map(|root| root.ancestors()).flat_map(|folder| files_in(&folder.join(".gradle")));
+    let records = records.map(|gradle| gradle.join("executionHistory/executionHistory.bin"));
+    let records = records.filter_map(|record| Some((record.metadata().ok()?.modified().ok()?, record)));
+    let (Some((modified, record)), Ok(mut last)) = (records.max(), LAST.lock()) else {
+        return Arc::default();
+    };
+    if let Some((path, time, versions)) = &*last
+        && (path, time) == (&record, &modified)
+    {
+        return versions.clone();
+    }
+    let versions = Arc::new(File::open(&record).map(recorded_versions).unwrap_or_default());
+    *last = Some((record, modified, versions.clone()));
+    versions
+}
+
+/// The versions in the paths `…/files-2.1/<group>/<artifact>/<version>/…` of a binary file, which can be large and is
+/// read bit by bit.
+fn recorded_versions(file: impl std::io::Read) -> Versions {
+    const LONGEST: usize = 512;
+    const FOLDER: &str = "/files-2.1/";
+    let mut class_paths = ClassPaths::default();
+    let Ok(folder) = AhoCorasick::new([FOLDER]) else { return Versions::new() };
+    let mut file = BufReader::new(file);
+    let (mut bytes, mut start, mut searched) = (Vec::new(), 0, 0);
+    loop {
+        let read = file.by_ref().take(1 << 20).read_to_end(&mut bytes).unwrap_or(0);
+        // A path at the end may go on in the next part.
+        let complete = if read == 0 { bytes.len() } else { bytes.len().saturating_sub(LONGEST) };
+        for found in folder.find_iter(&bytes[searched..]).map(|found| searched + found.start()) {
+            if found >= complete {
+                break;
+            }
+            let path = &bytes[found + FOLDER.len()..bytes.len().min(found + LONGEST)];
+            let mut parts = path.split(|byte| *byte == b'/').map(std::str::from_utf8);
+            if let (Some(Ok(group)), Some(Ok(artifact)), Some(Ok(version)), Some(_)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                class_paths.add(start + found, format!("{group}/{artifact}"), version);
+            }
+        }
+        if read == 0 {
+            return class_paths.versions();
+        }
+        let kept = complete.saturating_sub(FOLDER.len());
+        searched = complete - kept;
+        start += kept;
+        bytes.drain(..kept);
+    }
+}
+
+/// Tells the class paths in Gradle's record apart: the jars of one are close to each other.
+#[derive(Default)]
+struct ClassPaths {
+    last: usize,
+    current: HashMap<String, BTreeSet<String>>,
+    /// The only version on a class path.
+    alone: Versions,
+    /// Several on what looks like one class path, such as that of a tool next to that of the code it checks.
+    together: Versions,
+}
+
+impl ClassPaths {
+    const APART: usize = 600;
+
+    fn add(&mut self, at: usize, artifact: String, version: &str) {
+        if at > self.last + Self::APART {
+            self.finish();
+        }
+        self.last = at;
+        let versions = self.current.entry(artifact).or_default();
+        if !versions.contains(version) {
+            versions.insert(version.to_string());
+        }
+    }
+
+    fn finish(&mut self) {
+        for (artifact, found) in self.current.drain() {
+            let versions = if found.len() == 1 { &mut self.alone } else { &mut self.together };
+            let versions = versions.entry(artifact).or_default();
+            for version in found {
+                *versions.entry(version).or_default() += 1;
+            }
+        }
+    }
+
+    fn versions(mut self) -> Versions {
+        self.finish();
+        for (artifact, versions) in self.together {
+            self.alone.entry(artifact).or_insert(versions);
+        }
+        self.alone
+    }
+}
+
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok().into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).ok().into_iter().flatten().flatten();
+    entries.filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| !name.starts_with('.')).collect()
+}
+
+struct Jars {
+    classes: Vec<PathBuf>,
+    sources: Vec<PathBuf>,
+}
+
+/// The jars of a version: `<version>/<hash>/<jar>`.
+fn jars(version: &Path) -> Jars {
+    let files = files_in(version).into_iter().flat_map(|hash| files_in(&hash));
+    let jars = files.filter(|file| file.extension().is_some_and(|extension| extension == "jar"));
+    let is_kind = |jar: &PathBuf, kind: &str| jar.to_string_lossy().ends_with(kind);
+    let jars = jars.filter(|jar| !is_kind(jar, "-javadoc.jar"));
+    let (sources, classes) = jars.partition(|jar| is_kind(jar, "-sources.jar"));
+    Jars { classes, sources }
+}
+
+/// The index of Gradle's cache, made again when an artifact was added.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn index(cache: &Path) -> Arc<Index> {
+    static LAST: Mutex<Option<Arc<Index>>> = Mutex::new(None);
+    let groups = files_in(cache);
+    let mut stamp = std::hash::DefaultHasher::new();
+    for group in &groups {
+        (group, group.metadata().and_then(|it| it.modified()).ok()).hash(&mut stamp);
+    }
+    let stamp = stamp.finish();
+    let last = LAST.lock();
+    if let Ok(Some(index)) = last.as_deref()
+        && index.stamp == stamp
+    {
+        return index.clone();
+    }
+    let index = Arc::new(make_index(&groups, stamp));
+    if let Ok(mut last) = last {
+        *last = Some(index.clone());
+    }
+    index
+}
+
+fn make_index(groups: &[PathBuf], stamp: u64) -> Index {
+    let artifacts: Vec<PathBuf> = groups.iter().flat_map(|group| files_in(group)).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    let part = artifacts.len().div_ceil(threads).max(1);
+    let packages: Vec<HashSet<Box<str>>> = std::thread::scope(|scope| {
+        let parts = artifacts.chunks(part);
+        let parts: Vec<_> =
+            parts.map(|part| scope.spawn(|| part.iter().map(|it| packages(it)).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
+    });
+    let mut index = Index { stamp, artifacts: Vec::new(), packages: HashMap::new() };
+    for (artifact, packages) in artifacts.iter().zip(packages) {
+        let at = index.artifacts.len() as u32;
+        let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        index.artifacts.push(format!("{}/{}", name(artifact.parent().unwrap_or(artifact)), name(artifact)).into());
+        for package in packages {
+            index.packages.entry(package).or_default().push(at);
+        }
+    }
+    index
+}
+
+/// The packages with classes in any version of an artifact.
+fn packages(artifact: &Path) -> HashSet<Box<str>> {
+    let mut packages = HashSet::new();
+    for jar in files_in(artifact).iter().flat_map(|version| jars(version).classes) {
+        let directory = directory(&jar).unwrap_or_default();
+        for entry in entries(&directory).filter(|entry| entry.ends_with(".class")) {
+            if let Some((package, _)) = entry.rsplit_once('/')
+                && !packages.contains(package)
+            {
+                packages.insert(package.into());
+            }
+        }
+    }
+    packages
+}
+
+/// The central directory of a zip file, which lists its entries.
+fn directory(archive: &Path) -> Option<Vec<u8>> {
+    // The record at the end, and the longest comment that may follow it.
+    const END: usize = 22;
+    const LONGEST: usize = END + u16::MAX as usize;
+    let file = File::open(archive).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut tail = vec![0; LONGEST.min(length as usize)];
+    let start = length - tail.len() as u64;
+    file.read_exact_at(&mut tail, start).ok()?;
+    let end = (0..=tail.len().checked_sub(END)?).rev().find(|at| tail[*at..].starts_with(b"PK\x05\x06"))?;
+    let (size, start) = (number(&tail, end + 12, 4)?, number(&tail, end + 16, 4)?);
+    if (start + size) as u64 > length {
+        return None;
+    }
+    let mut directory = vec![0; size];
+    file.read_exact_at(&mut directory, start as u64).ok()?;
+    Some(directory)
+}
+
+fn entries(directory: &[u8]) -> impl Iterator<Item = &str> {
+    const NAME: usize = 46;
+    let mut rest = directory;
+    std::iter::from_fn(move || {
+        if !rest.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let (name, extra, comment) = (number(rest, 28, 2)?, number(rest, 30, 2)?, number(rest, 32, 2)?);
+        let entry = rest.get(NAME..NAME + name)?;
+        rest = rest.get(NAME + name + extra + comment..)?;
+        Some(std::str::from_utf8(entry).unwrap_or_default())
+    })
+}
+
+fn number(bytes: &[u8], at: usize, length: usize) -> Option<usize> {
+    Some(bytes.get(at..at + length)?.iter().rev().fold(0, |number, byte| number << 8 | usize::from(*byte)))
+}
+
+/// The file of `relative` in `folder`, taken out of `archive` the first time.
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn take_out(archive: &Path, folder: &Path, relative: &str) -> Option<PathBuf> {
+    static TAKING_OUT: Mutex<()> = Mutex::new(());
+    let _taking_out = TAKING_OUT.lock().ok()?;
+    let file = folder.join(relative);
+    if !file.is_file() {
+        std::fs::create_dir_all(folder).ok()?;
+        let mut unzip = std::process::Command::new("/usr/bin/unzip");
+        unzip.args(["-n", "-q"]).arg(archive).arg(relative).arg("-d").arg(folder).output().ok()?;
+    }
+    file.is_file().then_some(file)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn versions(versions: &[(&str, usize)]) -> BTreeMap<String, usize> {
+        versions.iter().map(|(version, count)| (version.to_string(), *count)).collect()
+    }
+
+    fn list(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// Puts a jar with `files`, each a path and its text, into a cache like Gradle's.
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    pub(crate) fn add_jar_with(
+        cache: &Path,
+        artifact: &str,
+        version: &str,
+        kind: &str,
+        files: &[(&str, &str)],
+    ) -> PathBuf {
+        let name = artifact.rsplit('/').next().unwrap();
+        let folder = cache.join(artifact).join(version).join(format!("hash{kind}"));
+        let content = folder.join("content");
+        for (file, text) in files {
+            std::fs::create_dir_all(content.join(file).parent().unwrap()).unwrap();
+            std::fs::write(content.join(file), text).unwrap();
+        }
+        let jar = folder.join(format!("{name}-{version}{kind}.jar"));
+        let output = Command::new("/usr/bin/zip").args(["-q", "-r"]).arg(&jar).arg(".").current_dir(&content).output();
+        assert!(output.unwrap().status.success());
+        std::fs::remove_dir_all(content).unwrap();
+        jar
+    }
+
+    fn add_jar(cache: &Path, artifact: &str, version: &str, kind: &str, files: &[&str]) -> PathBuf {
+        let text = format!("{artifact} {version}");
+        let files: Vec<_> = files.iter().map(|file| (*file, text.as_str())).collect();
+        add_jar_with(cache, artifact, version, kind, &files)
+    }
+
+    fn sources(folder: &Path) -> MavenSources {
+        MavenSources::with_cache(folder.join("cache"), folder.join("out"), vec![folder.join("project")], Vec::new())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_source_of_the_version_that_the_project_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, project) = (dir.path().join("cache"), dir.path().join("project"));
+        for version in ["1.0", "2.0"] {
+            add_jar(&cache, "org.a/a-core", version, "", &["org/a/A.class", "org/a/Generated.class"]);
+            add_jar(&cache, "org.a/a-core", version, "-sources", &["org/a/A.java"]);
+        }
+        add_jar(&cache, "org.b/b", "3.1", "", &["org/b/B.class"]);
+        std::fs::create_dir_all(project.join("gradle")).unwrap();
+        std::fs::write(project.join("gradle/libs.versions.toml"), "a = \"org.a:a-core:2.0\"\n").unwrap();
+
+        let maven = sources(dir.path());
+        let file = dir.path().join("out/org.a/a-core-2.0/org/a/A.java");
+        assert_eq!(maven.source("org/a/A.java"), Some(file.clone()));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "org.a/a-core 2.0");
+        assert_eq!(maven.source("org/a/Missing.java"), None);
+        assert_eq!(maven.source("org/unknown/A.java"), None);
+        assert!(maven.missing().is_empty());
+        assert_eq!(maven.source("org/b/B.java"), None);
+        assert_eq!(maven.source("org/a/Generated.java"), None);
+        assert_eq!(maven.missing(), ["a-core 2.0 (its sources have no such Java file)", "b 3.1"]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_pinned_version_without_source_opens_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, project) = (dir.path().join("cache"), dir.path().join("project"));
+        add_jar(&cache, "org.a/a", "1.0", "", &["org/a/A.class"]);
+        add_jar(&cache, "org.a/a", "1.0", "-sources", &["org/a/A.java"]);
+        std::fs::create_dir_all(project.join("gradle")).unwrap();
+        std::fs::write(project.join("gradle/libs.versions.toml"), "a = \"org.a:a:2.0\"\n").unwrap();
+        let maven = sources(dir.path());
+        assert_eq!(maven.source("org/a/A.java"), None);
+        assert_eq!(maven.missing(), ["a 2.0"]);
+    }
+
+    #[test]
+    fn test_class_in_two_libraries_leaves_a_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        for artifact in ["org.a/a", "org.a/copy"] {
+            add_jar(&dir.path().join("cache"), artifact, "1", "", &["org/a/A.class"]);
+            add_jar(&dir.path().join("cache"), artifact, "1", "-sources", &["org/a/A.java"]);
+        }
+        assert!(sources(dir.path()).source("org/a/A.java").is_some());
+        let doubts = DOUBTS.lock().unwrap();
+        let doubt = doubts.iter().flatten().find(|(folder, _)| folder.starts_with(dir.path())).unwrap().1.clone();
+        assert!(doubt.contains(". The same class is also in org.a:"), "{doubt}");
+    }
+
+    #[test]
+    fn test_choose() {
+        let choice = |cached: &[&str], used: Option<&[(&str, usize)]>, pinned: Option<&[(&str, usize)]>| {
+            let (used, pinned) = (used.map(versions), pinned.map(versions));
+            let choice = choose("org.a/a", &list(cached), used.as_ref(), pinned.as_ref()).unwrap();
+            (choice.version, choice.doubt)
+        };
+        let certain = |version: &str| (version.to_string(), None);
+        assert_eq!(choice(&["1.9"], None, None), certain("1.9"));
+        assert_eq!(choice(&["1.9", "1.10"], Some(&[("1.9", 3)]), None), certain("1.9"));
+        // A library asks for a higher version than the project does.
+        assert_eq!(choice(&["1.9", "1.10"], Some(&[("1.10", 3)]), Some(&[("1.9", 1)])), certain("1.10"));
+        // Raised since the last build.
+        assert_eq!(choice(&["1.9"], Some(&[("1.9", 3)]), Some(&[("2.0", 1)])), certain("2.0"));
+        assert_eq!(choice(&["1.8", "1.9"], None, Some(&[("1.9", 1)])), certain("1.9"));
+
+        let (version, doubt) = choice(&["1", "2", "3"], Some(&[("2", 1), ("1", 5), ("3", 2)]), None);
+        assert_eq!(version, "1");
+        assert_eq!(doubt.unwrap(), "This is a 1. Most builds of the project use it, but some use 3, 2");
+        let (version, doubt) = choice(&["1", "2"], None, Some(&[("1", 1)]));
+        assert!(version == "1" && doubt.unwrap().ends_with("it could also be 2"));
+        let (version, doubt) = choice(&["1.9", "1.10"], None, None);
+        assert!(version == "1.10" && doubt.unwrap().ends_with("which also has 1.9"));
+        assert_eq!(choose("org.a/a", &[], None, None), None);
+    }
+
+    #[test]
+    fn test_compare() {
+        assert_eq!(version_parts("33.4.0-jre"), ["33", "4", "0", "jre"]);
+        assert_eq!(version_parts("2.0-rc1"), ["2", "0", "rc", "1"]);
+        let ascending = ["1.0-rc", "1.0", "1.0.1", "1.9", "1.10", "2.0.0.Final", "33.4.0-jre", "33.5.0-android"];
+        for (at, version) in ascending.iter().enumerate() {
+            assert_eq!(compare(version, version), Ordering::Equal);
+            for higher in &ascending[at + 1..] {
+                assert_eq!((compare(version, higher), compare(higher, version)), (Ordering::Less, Ordering::Greater));
+            }
+        }
+    }
+
+    #[test]
+    fn test_pins() {
+        let catalog = r#"
+[versions]
+jackson = "3.2.4"
+
+[libraries]
+databind = { module = "tools.jackson.core:jackson-databind", version.ref = "jackson" }
+junit = { group = "org.junit", name = "junit", version = "4.13" }
+bom = { module = "org.b:bom" }
+# old = "org.old:old:1"
+jsoup = "org.jsoup:jsoup:1.20.1"
+"#;
+        let pin = |artifact: &str, version: &str| (artifact.to_string(), version.to_string());
+        let expected = [
+            ("tools.jackson.core/jackson-databind", "3.2.4"),
+            ("org.junit/junit", "4.13"),
+            ("org.jsoup/jsoup", "1.20.1"),
+        ];
+        assert_eq!(pins(catalog), expected.map(|(artifact, version)| pin(artifact, version)));
+        let build = "// testImplementation(\"a:old:1\")\n implementation(\"com.b:b:2.14.0\")\n runtimeOnly 'c:c:8:x86'\n\
+                     implementation(project(\":backend:common:1\"))\n url = \"http://a:b:80\"\n";
+        assert_eq!(pins(build), [pin("com.b/b", "2.14.0"), pin("c/c", "8")]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_pinned_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("gradle")).unwrap();
+        std::fs::write(dir.path().join("gradle/libs.versions.toml"), "a = \"a:a:1\"\n").unwrap();
+        std::fs::write(dir.path().join("build.gradle"), "api 'a:a:2'\napi 'b:b:1'\n").unwrap();
+        let found = pinned_versions(&[dir.path().to_path_buf()], &[dir.path().join("build.gradle")]);
+        assert_eq!(
+            found,
+            Versions::from([("a/a".into(), versions(&[("1", 1), ("2", 1)])), ("b/b".into(), versions(&[("1", 1)]))])
+        );
+    }
+
+    #[test]
+    fn test_recorded_versions() {
+        let jar = |artifact: &str, version: &str| {
+            format!("\u{1}/home/.gradle/files-2.1/{artifact}/{version}/12ab/x.jar\u{2}")
+        };
+        let apart = "-".repeat(1000);
+        let code = jar("org.a/a", "1") + &jar("org.b/b", "1");
+        // A tool's class path right next to that of the code.
+        let checked = code.clone() + &jar("org.a/a", "2") + &jar("org.t/t", "1") + &jar("org.t/t", "2");
+        let expected = Versions::from([
+            ("org.a/a".into(), versions(&[("1", 1)])),
+            ("org.b/b".into(), versions(&[("1", 2)])),
+            ("org.t/t".into(), versions(&[("1", 1), ("2", 1)])),
+        ]);
+        assert_eq!(recorded_versions((code.clone() + &apart + &checked).as_bytes()), expected);
+        // Read in parts, with a path across two of them.
+        for shift in [0, 20, 40, 60, 500, 530] {
+            let before = "-".repeat((1 << 20) - shift);
+            assert_eq!(recorded_versions((before + &code + &apart + &checked).as_bytes()), expected, "{shift}");
+        }
+        assert!(recorded_versions("/files-2.1/cut/off".as_bytes()).is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_used_versions_of_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(".gradle/9.9/executionHistory");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(record.join("executionHistory.bin"), "/files-2.1/org.a/a/1/12ab/a.jar").unwrap();
+        let found = used_versions(&[dir.path().join("backend/module")]);
+        assert_eq!(*found, Versions::from([("org.a/a".into(), versions(&[("1", 1)]))]));
+    }
+
+    #[test]
+    fn test_index() {
+        let dir = tempfile::tempdir().unwrap();
+        add_jar(dir.path(), "org.a/a", "1", "", &["org/a/A.class", "org/a/old/B.class", "META-INF/x.txt"]);
+        add_jar(dir.path(), "org.a/a", "2", "", &["org/a/A.class"]);
+        let found = packages(&dir.path().join("org.a/a"));
+        assert_eq!(found, HashSet::from(["org/a".into(), "org/a/old".into()]));
+        let first = index(dir.path());
+        assert_eq!((&*first.artifacts[0], first.packages["org/a"].as_slice()), ("org.a/a", [0].as_slice()));
+        assert_eq!(first.stamp, index(dir.path()).stamp);
+        add_jar(dir.path(), "org.b/b", "1", "", &["org/b/B.class"]);
+        assert!(index(dir.path()).packages.contains_key("org/b"));
+        assert_eq!(make_index(&[], 7).stamp, 7);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_reads_jars() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = add_jar(dir.path(), "org.a/a", "1", "", &["org/a/A.class"]);
+        let sources = add_jar(dir.path(), "org.a/a", "1", "-sources", &["org/a/A.java"]);
+        add_jar(dir.path(), "org.a/a", "1", "-javadoc", &["index.html"]);
+        let found = jars(&dir.path().join("org.a/a/1"));
+        assert_eq!((found.classes, found.sources), (vec![jar.clone()], vec![sources.clone()]));
+        assert_eq!(names(&dir.path().join("org.a")), ["a"]);
+        assert_eq!(files_in(&dir.path().join("org.a")), [dir.path().join("org.a/a")]);
+
+        assert_eq!(number(&[1, 2, 0], 0, 2), Some(513));
+        assert_eq!(number(&[1], 0, 2), None);
+        assert!(entries(&directory(&jar).unwrap()).any(|entry| entry == "org/a/A.class"));
+        let text = dir.path().join("text.jar");
+        std::fs::write(&text, "no archive, but long enough for its record").unwrap();
+        assert_eq!(directory(&text), None);
+
+        let out = dir.path().join("out");
+        assert_eq!(take_out(&sources, &out, "org/a/A.java"), Some(out.join("org/a/A.java")));
+        assert_eq!(take_out(&sources, &out, "org/a/B.java"), None);
+    }
+
+    #[test]
+    fn test_maven_library() {
+        let folder = maven_sources_dir().join("org.a/a-core-1.2");
+        let library = maven_library(&folder.join("org/a/A.java")).unwrap();
+        assert_eq!((library.path, library.name.as_str()), (folder.clone(), "a-core-1.2"));
+        assert!(maven_library(Path::new("/tmp/org/a/A.java")).is_none());
+
+        assert_eq!(version_doubt(&folder.join("org/a/A.java")), None);
+        DOUBTS.lock().unwrap().get_or_insert_default().insert(folder.clone(), "This is it".into());
+        assert_eq!(version_doubt(&folder.join("org/a/A.java")).as_deref(), Some("This is it"));
+    }
+}

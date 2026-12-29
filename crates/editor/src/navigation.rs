@@ -3,6 +3,7 @@ use std::iter;
 use std::marker::Copy;
 
 use anyhow::Context as _;
+use project::java_maven::version_doubt;
 use workspace::searchable::Direction;
 
 use super::Anchor;
@@ -1522,6 +1523,17 @@ impl Editor {
                 let fits_in_one_excerpt =
                     ranges.iter().tuple_windows().all(|(a, b)| b.start.row - a.end.row <= 2 * EXCERPT_CONTEXT_LINES);
                 num_locations += if fits_in_one_excerpt { 1 } else { ranges.len() };
+            }
+
+            if let Some(workspace) = &workspace {
+                editor.update_in(cx, |editor, _, cx| {
+                    let doubt =
+                        |buffer: &Entity<Buffer>| version_doubt(&buffer.read(cx).file()?.as_local()?.abs_path(cx));
+                    let here = editor.buffer.read(cx).as_singleton().and_then(|buffer| doubt(&buffer));
+                    if let Some(doubt) = locations.keys().find_map(doubt).filter(|doubt| Some(doubt) != here.as_ref()) {
+                        show_message(doubt, &workspace.downgrade(), cx);
+                    }
+                })?;
             }
 
             if num_locations > 1 {

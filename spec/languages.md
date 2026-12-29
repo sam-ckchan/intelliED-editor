@@ -394,13 +394,14 @@
   (one row per declarator), enum constants, and methods / constructors shown
   with their whole parameter list, `handle(List<String> ids, int retries)`.
 - Go to definition (cmd-click, cmd-hover underline) needs no server. The resolver of rename and usages answers first
-  when it is certain, for names in the project, in a repository next to it and in the JDK, and from any of these files.
+  when it is certain, for names in the project, in a repository next to it, in the JDK and in Maven libraries, and from
+  any of these files.
   It knows the type of every step of a chain (`START.plusDays(1).withHour(0)`, `list.get(0).name()`), with generics,
   lambdas, `var` and inherited members, and tells overloads apart by the types of the arguments; if several still fit
   they open as a list.
   - A member of what a call returns is never guessed: if a step's type isn't known, nothing opens.
   - A click on a name that leads nowhere says so in a toast: its source wasn't found, or it isn't certain what it
-    means. Members of a library without source are the usual reason.
+    means, with the libraries whose source is missing.
 - Other names that the resolver isn't certain about are looked up by their text (`project::java_navigation`), from the
   `package` / `import` lines:
   explicit imports, nested types (`Outer.Inner`, an import of a nested type),
@@ -437,8 +438,20 @@
     into `~/.cache/intelliED/jdk-sources/jdk-<version>/`, which opens as a
     read-only library. The JDK is `JAVA_HOME`, else macOS's default
     (`/usr/libexec/java_home`), else any installed one with sources; the
-    project's toolchain version is not read. Libraries from Maven without a
-    local clone resolve to nothing.
+    project's toolchain version is not read.
+  - Classes of Maven libraries come last, from the `-sources.jar` files in Gradle's cache (`project::java_maven`).
+    Nothing is downloaded, Gradle isn't run and its folder is only read. The clicked class alone is taken out into
+    `~/.cache/intelliED/maven-sources/<group>/<artifact>-<version>/`, which opens as a read-only library.
+    - Which artifact has a class is known from an index of the packages in the cached jars, made at the first use
+      (~0.1 s) and kept; it is made again when an artifact was added.
+    - The version is the one that most class paths of the project's last builds have, from the record in
+      `<project>/.gradle/<version>/executionHistory`, but not below one that the build files or version catalogs name;
+      without a record the named one, else the highest in the cache. The POM files can't tell, as Gradle deletes them
+      from its cache after a while. The record's format is Gradle's own, so only the jar paths in it are read; jars
+      close to each other are taken for one class path.
+    - Whenever a click opens a library whose version isn't certain by that, a toast names the version, the others and
+      why. If the version that is used has no source jar, none of another version is opened: a toast names the library.
+    - Only go to definition reads them. Usages, rename and inline treat Maven libraries as unknown, as before.
   - The declaration inside the file comes from its outline, so the cursor lands
     on the type or member name. Buffers opened for this are parsed at once
     (they would otherwise defer parsing until shown).

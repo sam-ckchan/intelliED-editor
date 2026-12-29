@@ -1224,6 +1224,8 @@ impl<'a> Index<'a> {
         let mut queue = vec![Ty::Class(c, args)];
         let mut seen = HashSet::default();
         let mut found: Vec<(MethodId, Map)> = vec![];
+        // Methods that an interface below has, maybe with a default body.
+        let mut overridden: HashSet<(String, usize)> = HashSet::default();
         while let Some(q) = queue.pop() {
             let Ty::Class(c, args) = q else {
                 if matches!(q, Ty::Lib | Ty::Unknown) {
@@ -1239,17 +1241,13 @@ impl<'a> Index<'a> {
             for (i, m) in ty.methods.iter().enumerate() {
                 let of_object =
                     matches!((m.name.as_str(), m.params.len()), ("equals", 1) | ("hashCode" | "toString", 0));
-                if !m.has_body
-                    && !m.is_static
-                    && !of_object
-                    && !found.iter().any(|((t, i), _)| {
-                        let o = &self.types[*t].methods[*i];
-                        o.name == m.name && o.params.len() == m.params.len()
-                    })
+                if !m.has_body && !m.is_static && !of_object && !overridden.contains(&(m.name.clone(), m.params.len()))
                 {
                     found.push(((c, i), map.clone()))
                 }
             }
+            let instance = ty.methods.iter().filter(|m| !m.is_static);
+            overridden.extend(instance.map(|m| (m.name.clone(), m.params.len())));
             for s in self.supers(c).iter() {
                 queue.push(self.subst(s, &map))
             }
@@ -1264,6 +1262,73 @@ impl<'a> Index<'a> {
             .collect();
         let ret = self.ret_ty(*id);
         Some((params, self.subst(&ret, map)))
+    }
+
+    /// The simple names of the class of an argument and of everything above it, if all of it is known.
+    fn names_above(&mut self, t: &Ty) -> Option<HashSet<String>> {
+        let object = || ["Object", "Cloneable", "Serializable"].map(String::from).into_iter().collect();
+        let mut queue = match self.bound(t) {
+            Ty::Prim(name) => vec![self.lang(boxed(name))],
+            Ty::Array(_) => return Some(object()),
+            class @ Ty::Class(..) => vec![class],
+            _ => return None,
+        };
+        let mut seen = HashSet::default();
+        let mut names = HashSet::from_iter(["Object".to_string()]);
+        while let Some(ty) = queue.pop() {
+            let Ty::Class(id, _) = ty else { return None };
+            if seen.insert(id) {
+                names.insert(self.types[id].name.clone());
+                queue.extend(self.supers(id).iter().cloned());
+            }
+        }
+        Some(names)
+    }
+
+    /// The class that parameter `p` is written as, if it is one: no type parameter, array or variable argument.
+    fn written_class(&self, (t, i): MethodId, p: usize) -> Option<String> {
+        let ty = &self.types[t];
+        let method = &ty.methods[i];
+        let (Some(span), 0) = method.params.get(p)? else { return None };
+        if method.varargs && p + 1 == method.params.len() {
+            return None;
+        }
+        let file = &self.files[ty.file];
+        let mut written = node(file, *span);
+        while matches!(written.kind(), "annotated_type" | "generic_type" | "scoped_type_identifier") {
+            let parts = kids(written);
+            let is_name = |part: &&Node| matches!(part.kind(), "type_identifier" | "scoped_type_identifier");
+            written = match written.kind() {
+                "scoped_type_identifier" => *parts.iter().rfind(is_name)?,
+                "generic_type" => *parts.iter().find(is_name)?,
+                _ => *parts.last()?,
+            };
+        }
+        if written.kind() != "type_identifier" {
+            return None;
+        }
+        let name = text(file, written);
+        let mut around = written.parent();
+        while let Some(node) = around {
+            let parameters = child(node, "type_parameters").map(kids).unwrap_or_default();
+            if parameters.into_iter().any(|parameter| kids(parameter).iter().any(|it| text(file, *it) == name)) {
+                return None;
+            }
+            around = node.parent();
+        }
+        Some(name.to_string())
+    }
+
+    /// Whether a lambda or method reference that fits one of two functional interfaces also fits the other.
+    fn same_function(&mut self, a: &Ty, b: &Ty) -> bool {
+        let (Some((params_a, ret_a)), Some((params_b, ret_b))) = (self.functional(a), self.functional(b)) else {
+            return false;
+        };
+        let known = |ty: &Ty| !matches!(ty, Ty::Unknown | Ty::Lib);
+        let same = |index: &mut Self, a: &Ty, b: &Ty| known(a) && known(b) && index.erased_eq(a, b);
+        params_a.len() == params_b.len()
+            && params_a.iter().zip(&params_b).all(|(a, b)| same(self, a, b))
+            && same(self, &ret_a, &ret_b)
     }
 
     /// Some(true) if an argument of type `a` fits, None if it is not known.
@@ -1315,10 +1380,15 @@ impl<'a> Index<'a> {
                     None => Some(false),
                 }
             }
+            (Ty::Prim(_), Ty::Array(_)) | (Ty::Array(_), Ty::Prim(_)) => Some(false),
             (Ty::Prim(_), _) => None,
+            // An `int[]` is no `long[]`.
+            (Ty::Array(p), Ty::Array(a)) if matches!((&**p, &**a), (Ty::Prim(_), Ty::Prim(_))) => Some(p == a),
             (Ty::Array(p), Ty::Array(a)) => self.fits(p, a, true),
             (Ty::Array(_), Ty::Class(..)) => Some(false),
-            (Ty::Class(c, _), Ty::Array(_)) => Some(self.types[*c].name == "Object"),
+            (Ty::Class(c, _), Ty::Array(_)) => {
+                Some(matches!(self.types[*c].name.as_str(), "Object" | "Cloneable" | "Serializable"))
+            }
             (Ty::Class(c, _), _) => {
                 let (r, g) = self.as_super(a, *c);
                 if r.is_some() {
@@ -1417,6 +1487,25 @@ impl<'a> Index<'a> {
                 v && n + 1 >= c
             })
             .collect();
+        let known: Vec<Option<HashSet<String>>> = args
+            .iter()
+            .map(|arg| {
+                if found.len() == 1 || Self::is_functional_arg(*arg) {
+                    return None;
+                }
+                let ty = self.ty(fid, *arg);
+                self.names_above(&ty)
+            })
+            .collect();
+        // Tells without reading what every overload of a method such as `assertThat` takes.
+        let cannot_fit = |s: &Self, id: MethodId| {
+            let written = |(i, names): (usize, &Option<HashSet<String>>)| {
+                Some(!names.as_ref()?.contains(&s.written_class(id, i)?))
+            };
+            known.iter().enumerate().any(|it| written(it) == Some(true))
+        };
+        let fixed: Vec<_> = fixed.into_iter().filter(|id| !cannot_fit(self, *id)).collect();
+        let spread: Vec<_> = spread.into_iter().filter(|id| !cannot_fit(self, *id)).collect();
         for (phase, cands) in [(0, &fixed), (1, &fixed), (2, &spread)] {
             let cands = self.without_overridden(cands);
             if cands.is_empty() {
@@ -1427,10 +1516,13 @@ impl<'a> Index<'a> {
             }
             let mut yes = vec![];
             let mut maybe = vec![];
+            // Only whether lambdas and method references fit isn't known.
+            let mut only_functional = true;
             for id in cands {
                 let args_of = self.as_super(recv, id.0).0.unwrap_or_default();
                 let map = self.map_of(id.0, &args_of);
                 let mut all = Some(true);
+                let mut functional = true;
                 for (i, a) in args.iter().enumerate() {
                     let p = self.arg_param(id, i, phase == 2);
                     let p = self.subst(&p, &map);
@@ -1445,13 +1537,19 @@ impl<'a> Index<'a> {
                             all = Some(false);
                             break;
                         }
-                        None => all = None,
+                        None => {
+                            all = None;
+                            functional &= Self::is_functional_arg(*a);
+                        }
                         _ => {}
                     }
                 }
                 match all {
                     Some(true) => yes.push(id),
-                    None => maybe.push(id),
+                    None => {
+                        maybe.push(id);
+                        only_functional &= functional;
+                    }
                     _ => {}
                 }
             }
@@ -1484,11 +1582,12 @@ impl<'a> Index<'a> {
                                     if let Ty::Var(..) = y { self.bound(&y) } else { y },
                                 );
                                 self.fits(&y, &x, true) == Some(true)
+                                    && (!Self::is_functional_arg(args[i]) || self.same_function(&x, &y))
                             })
                     })
                 })
                 .collect();
-            if maybe.is_empty() && best.len() == 1 {
+            if (maybe.is_empty() || only_functional) && best.len() == 1 {
                 return (best, true, phase == 2);
             }
             return (all, false, phase == 2);

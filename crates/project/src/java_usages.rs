@@ -4,10 +4,10 @@
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use anyhow::Result;
-use anyhow::anyhow;
 use anyhow::bail;
 use gpui::AppContext as _;
 use gpui::Context;
@@ -73,14 +73,21 @@ struct Found {
 pub struct Undeclared {
     name: String,
     in_library: bool,
+    /// Libraries without source that were in the way.
+    missing: Vec<String>,
 }
 
 impl Undeclared {
     /// Why a click on the name goes nowhere.
     pub fn why_no_definition(&self) -> String {
         let name = &self.name;
-        if self.in_library {
-            format!("The source of {name} wasn't found in the project, the JDK or a library's clone")
+        let missing = self.missing.join(", ");
+        if !missing.is_empty() && self.in_library {
+            format!("The source of {name} is missing: Gradle's cache has no source of {missing}")
+        } else if !missing.is_empty() {
+            format!("It isn't certain what {name} means here: Gradle's cache has no source of {missing}")
+        } else if self.in_library {
+            format!("The source of {name} wasn't found in the project, the JDK or a library")
         } else {
             format!("It isn't certain what {name} means here. The source of a library may be missing")
         }
@@ -125,9 +132,10 @@ impl Project {
         let Some(query) = self.java_query(buffer, position, true, cx) else {
             return Task::ready(None);
         };
-        let found = cx.background_spawn(async move { with_deep_stack(|| Ok(declarations(&query()))) });
+        let found = cx.background_spawn(async move { with_deep_stack(|| declarations(&query())) });
         cx.spawn(async move |this, cx| {
-            let (name, places) = found.await.log_err()??;
+            // Why there is none is told when usages are looked for instead.
+            let (name, places) = found.await.ok()?;
             this.update(cx, |project, cx| {
                 for (path, _) in &places {
                     project.register_java_library(path, cx);
@@ -151,9 +159,23 @@ impl Project {
     ) -> Task<Result<Option<References>>> {
         let position = buffer.read(cx).anchor_before(position);
         let Some(query) = self.java_query(buffer, position, false, cx) else {
-            return Task::ready(Err(anyhow!("Usages are only found for names in files of the project")));
+            let query = self.java_query(buffer, position, true, cx);
+            return cx.background_spawn(async move {
+                if let Some(query) = query {
+                    with_deep_stack(|| declarations(&query()))?;
+                }
+                bail!("Usages are only found for names in files of the project")
+            });
         };
-        let found = cx.background_spawn(async move { with_deep_stack(|| find(&query())) });
+        let found = cx.background_spawn(async move {
+            with_deep_stack(|| {
+                let query = query();
+                find(&query).map_err(|error| {
+                    let because = error.is::<Undeclared>().then(|| declarations(&query).err()).flatten();
+                    because.unwrap_or(error)
+                })
+            })
+        });
         cx.spawn(async move |this, cx| {
             let Found { name, declaration, initial_value, usages, unsure, called_by_library } = found.await?;
             let names = [name.as_str(), "this", "super"];
@@ -182,9 +204,9 @@ impl Project {
     }
 }
 
-/// The declarations that the name at the caret certainly means.
-fn declarations(query: &JavaQuery) -> Option<(String, Ranges)> {
-    let name = name_at_caret(query)?;
+/// The declarations that the name at the caret certainly means, also in libraries.
+fn declarations(query: &JavaQuery) -> Result<(String, Ranges)> {
+    let name = name_at_caret(query).context("There is no name at the caret")?;
     let text = |path: &PathBuf| path.to_string_lossy().into_owned();
     let mut project: HashMap<String, Vec<String>> = HashMap::default();
     for path in query.files.iter().map(text) {
@@ -192,19 +214,24 @@ fn declarations(query: &JavaQuery) -> Option<(String, Ranges)> {
             project.entry(relative.to_string()).or_default().push(path.clone());
         }
     }
+    let (library, maven) = (query.library.clone(), query.maven.clone());
     let sources = Sources {
         project,
         unsaved: query.unsaved.iter().map(|(path, source)| (text(path), source.clone())).collect(),
         dependencies: dependencies(query),
-        library: query.library.clone(),
+        library: Arc::new(move |relative| library(relative).or_else(|| maven.source(relative))),
     };
     let mut index = Index::new(&sources);
-    let file = index.load(&text(&query.path), true)?;
+    let file = index.load(&text(&query.path), true).context("This file can't be read")?;
     index.into_libraries = true;
-    let found = declarations_at(&mut index, file, name.range.start, &name.name).ok()?;
+    let found = declarations_at(&mut index, file, name.range.start, &name.name);
+    let found = found.map_err(|error| match error.downcast::<Undeclared>() {
+        Ok(undeclared) => Undeclared { missing: query.maven.missing(), ..undeclared }.into(),
+        Err(error) => error,
+    })?;
     let places = found.into_iter().map(|(_, (file, at))| (index.files[file].path.clone(), at..at + name.name.len()));
     let places = by_file(places.collect());
-    Some((name.name, places))
+    Ok((name.name, places))
 }
 
 /// `a/b/C.java`, from the source folder that Gradle projects have: `src/<set>/java`.
@@ -291,8 +318,10 @@ pub(crate) fn declarations_at(index: &mut Index, file: FileId, at: usize, name: 
         Res::Sym(found, sure) if sure != Sure::No && !found.is_empty() => {
             Ok(found.into_iter().map(|symbol| (None, symbol)).collect())
         }
-        Res::Sym(..) | Res::Unknown => bail!(Undeclared { name: name.to_string(), in_library: false }),
-        Res::Lib => bail!(Undeclared { name: name.to_string(), in_library: true }),
+        Res::Sym(..) | Res::Unknown => {
+            bail!(Undeclared { name: name.to_string(), in_library: false, missing: Vec::new() })
+        }
+        Res::Lib => bail!(Undeclared { name: name.to_string(), in_library: true, missing: Vec::new() }),
         Res::Other => bail!("Only classes, methods, fields, variables and type parameters can be looked up"),
     }
 }
@@ -517,6 +546,7 @@ pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_maven::tests::add_jar_with;
     use crate::java_search::short;
     use crate::java_search::tests::project;
 
@@ -735,7 +765,7 @@ mod tests {
             ));
             let files: Vec<_> = files.iter().map(|(path, source)| (*path, source.as_str())).collect();
             let (_directory, query) = project(&files).unwrap();
-            let (_, places) = declarations(&query)?;
+            let (_, places) = declarations(&query).ok()?;
             Some(places.iter().map(|(path, _)| short(&path.to_string_lossy()).to_string()).collect::<Vec<_>>())
         };
         assert_eq!(declared("area", "one().area").unwrap(), ["Circle.java"]);
@@ -771,7 +801,7 @@ mod tests {
     #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
     fn declared_in(files: &[(&str, &str)]) -> Vec<String> {
         let (_directory, query) = project(files).unwrap();
-        let Some((_, found)) = declarations(&query) else { return Vec::new() };
+        let Ok((_, found)) = declarations(&query) else { return Vec::new() };
         let places = found.iter().flat_map(|(path, ranges)| ranges.iter().map(move |range| (path, range.start)));
         let shown = places.map(|(path, at)| {
             let source = std::fs::read_to_string(path).unwrap();
@@ -846,11 +876,100 @@ mod tests {
         assert!(body("gone.b().^day(0);").is_empty());
     }
 
+    /// Asks what the name at `^` in a test of a project with a library means: the declarations' lines, or why
+    /// there is none.
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn declared_with_library(source: &str) -> Result<Vec<String>, String> {
+        const ASSERTIONS: &str = "package org.check;
+import java.util.function.Consumer;
+public class Assertions {
+  public static BooleanAssert that(boolean actual) { return null; }
+  public static BooleanAssert that(boolean[] actual) { return null; }
+  public static IntAssert that(int actual) { return null; }
+  public static IntAssert that(long actual) { return null; }
+  public static IntAssert that(int[] actual) { return null; }
+  public static IntAssert that(java.time.Day actual) { return null; }
+  public static IntAssert that(Integer actual) { return null; }
+  public static <T> ObjectAssert<T> that(T actual) { return null; }
+  public static <T> ObjectAssert<T> that(T[] actual) { return null; }
+}
+class BooleanAssert { public void isTrue() {} }
+class IntAssert {
+  public IntAssert isBetween(int a, int b) { return this; }
+}
+class ObjectAssert<T> {
+  public ObjectAssert<T> satisfies(Consumer<? super T>... all) { return this; }
+  public ObjectAssert<T> satisfies(ThrowingConsumer<? super T>... all) { return this; }
+}
+interface ThrowingConsumer<I> extends Consumer<I> {
+  default void accept(I input) {}
+  void acceptThrows(I input) throws Throwable;
+}
+";
+        let (_directory, query) = project(&[("src/test/java/ATest.java", source)]).unwrap();
+        let cache = query.roots[0].join("gradle");
+        let add = add_jar_with;
+        add(&cache, "org.check/check", "1.0", "", &[("org/check/Assertions.class", "")]);
+        add(&cache, "org.check/check", "1.0", "-sources", &[("org/check/Assertions.java", ASSERTIONS)]);
+        add(&cache, "org.gone/gone", "2.0", "", &[("org/gone/Gone.class", "")]);
+        match declarations(&query) {
+            Ok((_, places)) => {
+                let places = places.iter().flat_map(|(path, ranges)| ranges.iter().map(move |range| (path, range)));
+                let line = |(path, range): (&PathBuf, &Range<usize>)| {
+                    let text = std::fs::read_to_string(path).unwrap();
+                    text[..range.start].rsplit('\n').next().unwrap().trim_start().to_string()
+                        + text[range.start..].split(['{', ';']).next().unwrap().trim()
+                };
+                Ok(places.map(line).collect())
+            }
+            Err(error) => Err(error.downcast::<Undeclared>().unwrap().why_no_definition()),
+        }
+    }
+
+    #[test]
+    fn test_declarations_in_maven_libraries() {
+        let declared = |statement: &str| {
+            let source = "import static org.check.Assertions.that; import org.gone.Gone; class ATest { boolean flag; \
+                          int count() { return 1; } int[] all; String[] names; Gone gone; void test() { STATEMENT } }";
+            declared_with_library(&source.replace("STATEMENT", statement))
+        };
+        let one = |line: &str| Ok(vec![line.to_string()]);
+        assert_eq!(declared("^that(flag).isTrue();"), one("public static BooleanAssert that(boolean actual)"));
+        assert_eq!(declared("^that(count());"), one("public static IntAssert that(int actual)"));
+        let day = "public static IntAssert that(java.time.Day actual)";
+        assert_eq!(declared("^that(java.time.Day.parse(null));"), one(day));
+        assert_eq!(declared("^that(all);"), one("public static IntAssert that(int[] actual)"));
+        assert_eq!(declared("^that(\"text\");"), one("public static <T> ObjectAssert<T> that(T actual)"));
+        assert_eq!(declared("^that(names);"), one("public static <T> ObjectAssert<T> that(T[] actual)"));
+        assert_eq!(
+            declared("that(count()).isBetween(1, 2).^isBetween(1, 3);"),
+            one("public IntAssert isBetween(int a, int b)")
+        );
+        // The more specific of two functional interfaces, whose parameter tells what a lambda gets.
+        assert_eq!(
+            declared("that(this).^satisfies(it -> it.count());"),
+            one("public ObjectAssert<T> satisfies(ThrowingConsumer<? super T>... all)")
+        );
+        assert_eq!(
+            declared("that(this).satisfies(it -> it.^count());").unwrap(),
+            ["import static org.check.Assertions.that; import org.gone.Gone; class ATest { boolean flag; int count()"]
+        );
+
+        assert_eq!(
+            declared("gone.^go();").unwrap_err(),
+            "The source of go is missing: Gradle's cache has no source of gone 2.0"
+        );
+        assert!(declared("that(gone.go()).^any();").unwrap_err().contains("no source of gone 2.0"));
+    }
+
     #[test]
     fn test_why_no_definition() {
-        let undeclared = |in_library| Undeclared { name: "at".into(), in_library };
+        let undeclared = |in_library| Undeclared { name: "at".into(), in_library, missing: Vec::new() };
         assert!(undeclared(true).why_no_definition().starts_with("The source of at wasn't found"));
         assert!(undeclared(false).why_no_definition().starts_with("It isn't certain what at means"));
+        let without = |in_library| Undeclared { missing: vec!["a 1".into(), "b 2".into()], ..undeclared(in_library) };
+        assert!(without(true).why_no_definition().ends_with("is missing: Gradle's cache has no source of a 1, b 2"));
+        assert!(without(false).why_no_definition().starts_with("It isn't certain what at means here: Gradle's cache"));
         assert!(undeclared(true).to_string().contains("declared in a library"));
         assert!(undeclared(false).to_string().contains("It isn't certain"));
     }

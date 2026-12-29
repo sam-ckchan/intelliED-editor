@@ -40,6 +40,7 @@ use crate::java_index::field;
 use crate::java_index::kids;
 use crate::java_index::node_at;
 use crate::java_index::read_source;
+use crate::java_maven::MavenSources;
 use crate::java_navigation::library_sources;
 use crate::java_usage_kinds::usage_kind;
 
@@ -81,7 +82,10 @@ pub(crate) struct JavaQuery {
     pub(crate) roots: Vec<PathBuf>,
     /// Texts of open files with unsaved changes.
     pub(crate) unsaved: HashMap<PathBuf, String>,
+    /// The JDK and the repositories next to the project.
     pub(crate) library: Library,
+    /// Only for going to definitions: reading libraries as well would slow a search down.
+    pub(crate) maven: Arc<MavenSources>,
     pub(crate) effort: Effort,
 }
 
@@ -210,7 +214,8 @@ impl Project {
             }
             let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
             let library = library_sources(parents, roots.clone());
-            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, effort: Effort::default() }
+            let maven = Arc::new(MavenSources::new(roots.clone(), gradle_files.clone()));
+            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, maven, effort: Effort::default() }
         })
     }
 
@@ -748,8 +753,9 @@ pub(crate) mod tests {
             offset,
             files: all("java"),
             gradle_files: all("gradle"),
-            roots: vec![root],
+            roots: vec![root.clone()],
             unsaved: HashMap::default(),
+            maven: Arc::new(MavenSources::with_cache(root.join("gradle"), root.join("taken"), vec![root], Vec::new())),
             effort: Effort::default(),
             library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
         };

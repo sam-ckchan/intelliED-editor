@@ -16,6 +16,7 @@ mod java_effects;
 pub mod java_implementations;
 mod java_index;
 pub mod java_inline;
+pub mod java_maven;
 pub mod java_navigation;
 pub mod java_rename;
 pub mod java_search;
