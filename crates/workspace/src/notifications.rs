@@ -18,6 +18,7 @@ use gpui::ClickEvent;
 use gpui::Context;
 use gpui::DismissEvent;
 use gpui::Entity;
+use gpui::EntityId;
 use gpui::EventEmitter;
 use gpui::FocusHandle;
 use gpui::Focusable;
@@ -219,12 +220,24 @@ impl Workspace {
         });
 
         if toast.autohide {
+            let shown = self.notification_view(&toast.id);
             cx.spawn(async move |workspace, cx| {
                 cx.background_executor().timer(Duration::from_millis(5000)).await;
-                workspace.update(cx, |workspace, cx| workspace.dismiss_toast(&toast.id, cx)).ok();
+                workspace
+                    .update(cx, |workspace, cx| {
+                        // Another one may be there by now, with a time of its own.
+                        if workspace.notification_view(&toast.id) == shown {
+                            workspace.dismiss_toast(&toast.id, cx);
+                        }
+                    })
+                    .ok();
             })
             .detach();
         }
+    }
+
+    fn notification_view(&self, id: &NotificationId) -> Option<EntityId> {
+        self.notifications.iter().find(|(existing, _)| existing == id).map(|(_, view)| view.entity_id())
     }
 
     pub fn dismiss_toast(&mut self, id: &NotificationId, cx: &mut Context<Self>) {
