@@ -67,7 +67,9 @@ def scratch_project():
 
 
 def main():
-    edctl("launch", "--fresh", scratch_project())
+    # Other test apps may be running, so the steps name the one they are for.
+    launched = edctl("launch", "--fresh", scratch_project())
+    os.environ["ED_CONTROL_SOCKET"] = re.search(r"^socket (\S+)", launched, re.MULTILINE).group(1)
     failures = []
     try:
         baseline = chrome_bounds()
