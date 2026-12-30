@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::File;
 use std::hash::Hash as _;
 use std::hash::Hasher as _;
 use std::io::BufReader;
 use std::io::Read as _;
-use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +21,9 @@ use std::time::SystemTime;
 
 use aho_corasick::AhoCorasick;
 use language::LibraryRoot;
+
+use crate::java_archive::Archive;
+use crate::java_archive::write_file;
 
 /// Versions by `group/artifact`, and how often they are named.
 type Versions = HashMap<String, BTreeMap<String, usize>>;
@@ -43,7 +46,60 @@ pub(crate) struct MavenSources {
     project: OnceLock<ProjectVersions>,
     found: Mutex<HashMap<String, Option<PathBuf>>>,
     /// Libraries that have a class that was asked for, but no source of it.
-    missing: Mutex<BTreeSet<String>>,
+    missing: Mutex<BTreeSet<Missing>>,
+}
+
+/// A library that has a class, but no source of it to show.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Missing {
+    /// `gson 2.14.0`
+    pub(crate) library: String,
+    pub(crate) why: WhyMissing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WhyMissing {
+    /// It isn't in Gradle's cache.
+    NotDownloaded {
+        /// Roughly, in bytes.
+        size: Option<u64>,
+        /// The versions that have it.
+        others: Vec<String>,
+    },
+    /// The library's source has no such Java file.
+    NotInSource,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let library = &self.library;
+        match &self.why {
+            WhyMissing::NotDownloaded { size, others } => {
+                write!(f, "The source of {library} isn't on this Mac and has to be downloaded first")?;
+                if let Some(size) = size {
+                    write!(f, " (about {})", rounded(*size))?;
+                }
+                if others.is_empty() { Ok(()) } else { write!(f, ". Only that of {} is there", others.join(", ")) }
+            }
+            WhyMissing::NotInSource => {
+                write!(f, "The source of {library} has no Java file for it. It may be generated or in another language")
+            }
+        }
+    }
+}
+
+/// A source jar compared to the jar with the classes: the median of about 480 libraries. Four of five large ones are
+/// within half and double of it.
+const fn size_of_source(jar: u64) -> u64 {
+    jar * 7 / 10
+}
+
+fn rounded(bytes: u64) -> String {
+    match bytes as f64 / 1e6 {
+        size if size >= 9.5 => format!("{size:.0} MB"),
+        size if size >= 0.95 => format!("{size:.1} MB"),
+        size => format!("{:.0} KB", (size * 100.).ceil() * 10.),
+    }
 }
 
 struct ProjectVersions {
@@ -129,8 +185,7 @@ impl MavenSources {
 
     /// What a source set (`main`) of a module, by its folder below the project's, was last compiled with.
     pub(crate) fn class_path(&self, module: &str, set: &str) -> Option<ClassPath> {
-        static LAST: Mutex<Option<Recorded<Vec<ClassPath>>>> = Mutex::new(None);
-        let recorded = from_record(&self.roots, &LAST, recorded_class_paths);
+        let recorded = self.class_paths();
         let output = format!("/{module}");
         let mut found: Option<ClassPath> = None;
         for class_path in recorded.iter() {
@@ -163,10 +218,10 @@ impl MavenSources {
         let mut found = Vec::new();
         for (artifact, version) in used {
             for jar in jars(&self.cache.join(artifact).join(version)).classes {
-                let directory = directory(&jar).unwrap_or_default();
-                let entries = entries(&directory).filter(|entry| entry.ends_with(&class) && !entry.contains('-'));
+                let Some(archive) = Archive::open(&jar) else { continue };
+                let entries = archive.names().filter(|entry| entry.ends_with(&class) && !entry.contains('-'));
                 for entry in entries {
-                    let flags = class_file(&jar, entry).and_then(|bytes| class_flags(&bytes)).unwrap_or_default();
+                    let flags = archive.read_named(entry).and_then(|bytes| class_flags(&bytes)).unwrap_or_default();
                     if flags & PUBLIC != 0 {
                         let class = entry.trim_end_matches(".class").replace('/', ".");
                         found.push((class, flags & ANNOTATION != 0));
@@ -179,9 +234,58 @@ impl MavenSources {
         found
     }
 
-    /// `gson 2.14.0`, for every library that a source was asked from in vain.
-    pub(crate) fn missing(&self) -> Vec<String> {
+    /// The libraries that a source was asked from in vain.
+    pub(crate) fn missing(&self) -> Vec<Missing> {
         self.missing.lock().map(|missing| missing.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    fn jars_of(&self, artifact: &str, version: &str) -> Jars {
+        jars(&self.cache.join(artifact).join(version))
+    }
+
+    fn class_paths(&self) -> Arc<Vec<ClassPath>> {
+        static LAST: Mutex<Option<Recorded<Vec<ClassPath>>>> = Mutex::new(None);
+        from_record(&self.roots, &LAST, recorded_class_paths)
+    }
+
+    /// The source jars of the libraries that the project's code is compiled with, and where classes of each are taken
+    /// out to. Without a record of a build, those that the build files name.
+    pub(crate) fn used_sources(&self) -> Vec<(PathBuf, PathBuf)> {
+        let project = self.versions();
+        let class_paths = self.class_paths();
+        let mut artifacts: BTreeSet<&String> =
+            class_paths.iter().flat_map(|class_path| &class_path.jars).map(|(artifact, _)| artifact).collect();
+        if artifacts.is_empty() {
+            artifacts = project.pinned.keys().collect();
+        }
+        let mut found = Vec::new();
+        for artifact in artifacts {
+            let cached = names(&self.cache.join(artifact));
+            let choice = choose(artifact, &cached, project.used.get(artifact), project.pinned.get(artifact));
+            let (Some(choice), Some((group, name))) = (choice, artifact.split_once('/')) else { continue };
+            let folder = self.taken_out.join(group).join(format!("{name}-{}", choice.version));
+            let sources = self.jars_of(artifact, &choice.version).sources;
+            found.extend(sources.into_iter().map(|jar| (jar, folder.clone())));
+        }
+        found
+    }
+
+    /// The modules of repositories next to the project that its code is compiled with: the repository and the name.
+    pub(crate) fn used_modules(&self, modules: Vec<(PathBuf, String, String)>) -> Vec<(PathBuf, String)> {
+        modules_in(&self.class_paths(), modules)
+    }
+
+    /// The source jars that the class in `file` was taken out of.
+    pub(crate) fn sources_of(&self, file: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let Ok(relative) = file.strip_prefix(&self.taken_out) else { return Vec::new() };
+        let mut folders = relative.iter().filter_map(|folder| folder.to_str());
+        let (Some(group), Some(library)) = (folders.next(), folders.next()) else { return Vec::new() };
+        let folder = self.taken_out.join(group).join(library);
+        let artifacts = names(&self.cache.join(group)).into_iter().filter_map(|name| {
+            let version = library.strip_prefix(&name)?.strip_prefix('-')?;
+            Some(self.jars_of(&format!("{group}/{name}"), version).sources)
+        });
+        artifacts.flatten().map(|jar| (jar, folder.clone())).collect()
     }
 
     fn find(&self, relative: &str) -> Option<PathBuf> {
@@ -200,7 +304,7 @@ impl MavenSources {
             let Some(choice) = choose(artifact, &cached, used, pinned) else { continue };
             let folder = self.cache.join(artifact).join(&choice.version);
             let jars = jars(&folder);
-            let has_class = |jar: &PathBuf| directory(jar).is_some_and(|it| entries(&it).any(|entry| entry == class));
+            let has_class = |jar: &PathBuf| Archive::open(jar).is_some_and(|it| it.names().any(|entry| entry == class));
             // A version that isn't in the cache can't be looked into; the others have the package.
             if jars.classes.is_empty() || jars.classes.iter().any(has_class) {
                 having.push((known, artifact, choice, jars));
@@ -213,12 +317,23 @@ impl MavenSources {
         let mut unseen = Vec::new();
         for at in 0..having.len() {
             let (_, artifact, choice, jars) = &having[at];
+            let cached = names(&self.cache.join(artifact));
             let (group, name) = artifact.split_once('/')?;
             let library = format!("{name} {}", choice.version);
             let folder = self.taken_out.join(group).join(format!("{name}-{}", choice.version));
             let Some(file) = jars.sources.iter().find_map(|jar| take_out(jar, &folder, relative)) else {
-                let why = if jars.sources.is_empty() { "" } else { " (its sources have no such Java file)" };
-                unseen.push(format!("{library}{why}"));
+                let why = if jars.sources.is_empty() {
+                    let versions = cached.iter().filter(|version| !self.jars_of(artifact, version).sources.is_empty());
+                    let sizes = jars.classes.iter().filter_map(|jar| Some(jar.metadata().ok()?.len()));
+                    let size = sizes.sum::<u64>();
+                    WhyMissing::NotDownloaded {
+                        size: (size > 0).then(|| size_of_source(size)),
+                        others: versions.cloned().collect(),
+                    }
+                } else {
+                    WhyMissing::NotInSource
+                };
+                unseen.push(Missing { library, why });
                 continue;
             };
             let others = having.iter().enumerate().filter(|(other, _)| *other != at);
@@ -629,8 +744,8 @@ fn make_index(groups: &[PathBuf], stamp: u64) -> Index {
 fn packages(artifact: &Path) -> HashSet<Box<str>> {
     let mut packages = HashSet::new();
     for jar in files_in(artifact).iter().flat_map(|version| jars(version).classes) {
-        let directory = directory(&jar).unwrap_or_default();
-        for entry in entries(&directory).filter(|entry| entry.ends_with(".class")) {
+        let Some(archive) = Archive::open(&jar) else { continue };
+        for entry in archive.names().filter(|entry| entry.ends_with(".class")) {
             if let Some((package, _)) = entry.rsplit_once('/')
                 && !packages.contains(package)
             {
@@ -641,52 +756,8 @@ fn packages(artifact: &Path) -> HashSet<Box<str>> {
     packages
 }
 
-/// The central directory of a zip file, which lists its entries.
-fn directory(archive: &Path) -> Option<Vec<u8>> {
-    // The record at the end, and the longest comment that may follow it.
-    const END: usize = 22;
-    const LONGEST: usize = END + u16::MAX as usize;
-    let file = File::open(archive).ok()?;
-    let length = file.metadata().ok()?.len();
-    let mut tail = vec![0; LONGEST.min(length as usize)];
-    let start = length - tail.len() as u64;
-    file.read_exact_at(&mut tail, start).ok()?;
-    let end = (0..=tail.len().checked_sub(END)?).rev().find(|at| tail[*at..].starts_with(b"PK\x05\x06"))?;
-    let (size, start) = (number(&tail, end + 12, 4)?, number(&tail, end + 16, 4)?);
-    if (start + size) as u64 > length {
-        return None;
-    }
-    let mut directory = vec![0; size];
-    file.read_exact_at(&mut directory, start as u64).ok()?;
-    Some(directory)
-}
-
-fn entries(directory: &[u8]) -> impl Iterator<Item = &str> {
-    const NAME: usize = 46;
-    let mut rest = directory;
-    std::iter::from_fn(move || {
-        if !rest.starts_with(b"PK\x01\x02") {
-            return None;
-        }
-        let (name, extra, comment) = (number(rest, 28, 2)?, number(rest, 30, 2)?, number(rest, 32, 2)?);
-        let entry = rest.get(NAME..NAME + name)?;
-        rest = rest.get(NAME + name + extra + comment..)?;
-        Some(std::str::from_utf8(entry).unwrap_or_default())
-    })
-}
-
-fn number(bytes: &[u8], at: usize, length: usize) -> Option<usize> {
-    Some(bytes.get(at..at + length)?.iter().rev().fold(0, |number, byte| number << 8 | usize::from(*byte)))
-}
-
 const PUBLIC: usize = 0x0001;
 const ANNOTATION: usize = 0x2000;
-
-#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
-fn class_file(archive: &Path, entry: &str) -> Option<Vec<u8>> {
-    let output = std::process::Command::new("/usr/bin/unzip").arg("-p").arg(archive).arg(entry).output().ok()?;
-    output.status.success().then_some(output.stdout)
-}
 
 /// The access flags of a class file, which follow its constants.
 fn class_flags(class: &[u8]) -> Option<usize> {
@@ -714,18 +785,22 @@ fn class_flags(class: &[u8]) -> Option<usize> {
     number(at, 2)
 }
 
+fn modules_in(class_paths: &[ClassPath], modules: Vec<(PathBuf, String, String)>) -> Vec<(PathBuf, String)> {
+    let used = modules.into_iter().filter_map(|(source_root, repository, module)| {
+        let is_used = class_paths.iter().any(|class_path| class_path.has_module(&repository, &module));
+        let folder = source_root.ancestors().find(|folder| folder.ends_with(&repository))?.to_path_buf();
+        is_used.then_some((folder, module))
+    });
+    used.collect()
+}
+
 /// The file of `relative` in `folder`, taken out of `archive` the first time.
-#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
 fn take_out(archive: &Path, folder: &Path, relative: &str) -> Option<PathBuf> {
-    static TAKING_OUT: Mutex<()> = Mutex::new(());
-    let _taking_out = TAKING_OUT.lock().ok()?;
     let file = folder.join(relative);
     if !file.is_file() {
-        std::fs::create_dir_all(folder).ok()?;
-        let mut unzip = std::process::Command::new("/usr/bin/unzip");
-        unzip.args(["-n", "-q"]).arg(archive).arg(relative).arg("-d").arg(folder).output().ok()?;
+        write_file(&file, &Archive::open(archive)?.read_named(relative)?).ok()?;
     }
-    file.is_file().then_some(file)
+    Some(file)
 }
 
 #[cfg(test)]
@@ -776,6 +851,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_rounded() {
+        assert_eq!(size_of_source(10_000_000), 7_000_000);
+        let sizes = [1, 71_000, 940_000, 950_000, 4_040_000, 9_600_000, 34_400_000];
+        assert_eq!(sizes.map(rounded), ["10 KB", "80 KB", "940 KB", "0.9 MB", "4.0 MB", "10 MB", "34 MB"]);
+    }
+
+    #[test]
+    fn test_missing_says_why() {
+        let others = vec!["1.0".to_string(), "1.1".to_string()];
+        let missing =
+            Missing { library: "a 2.0".into(), why: WhyMissing::NotDownloaded { size: Some(2_000_000), others } };
+        let text = "The source of a 2.0 isn't on this Mac and has to be downloaded first (about 2.0 MB). \
+                    Only that of 1.0, 1.1 is there";
+        assert_eq!(missing.to_string(), text);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_used_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, project) = (dir.path().join("cache"), dir.path().join("project"));
+        let jar = add_jar(&cache, "org.a/a-core", "2.0", "-sources", &["org/a/A.java"]);
+        add_jar(&cache, "org.b/b", "3.1", "-sources", &["org/b/B.java"]);
+        std::fs::create_dir_all(project.join("gradle")).unwrap();
+        std::fs::write(project.join("gradle/libs.versions.toml"), "a = \"org.a:a-core:2.0\"\n").unwrap();
+        let maven = sources(dir.path());
+        let folder = dir.path().join("out/org.a/a-core-2.0");
+        assert_eq!(maven.used_sources(), [(jar.clone(), folder.clone())]);
+        assert_eq!(maven.sources_of(&folder.join("org/a/A.java")), [(jar, folder)]);
+        assert!(maven.sources_of(&dir.path().join("out/org.a/a-core-3.0/org/a/A.java")).is_empty());
+        assert!(maven.sources_of(&project.join("A.java")).is_empty());
+    }
+
+    #[test]
+    fn test_modules_in() {
+        let folders = ["/code/repository/one/src/main".to_string()];
+        let class_path = ClassPath { folders: folders.into_iter().collect(), ..ClassPath::default() };
+        let module =
+            |name: &str| (format!("/code/repository/{name}/src/main/java").into(), "repository".into(), name.into());
+        let found = modules_in(&[class_path], vec![module("one"), module("two")]);
+        assert_eq!(found, [(PathBuf::from("/code/repository"), "one".to_string())]);
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
     fn test_source_of_the_version_that_the_project_uses() {
         let dir = tempfile::tempdir().unwrap();
@@ -797,7 +916,10 @@ pub(crate) mod tests {
         assert!(maven.missing().is_empty());
         assert_eq!(maven.source("org/b/B.java"), None);
         assert_eq!(maven.source("org/a/Generated.java"), None);
-        assert_eq!(maven.missing(), ["a-core 2.0 (its sources have no such Java file)", "b 3.1"]);
+        let missing: Vec<_> = maven.missing().iter().map(ToString::to_string).collect();
+        assert!(missing[0].starts_with("The source of a-core 2.0 has no Java file for it"), "{missing:?}");
+        assert!(missing[1].starts_with("The source of b 3.1 isn't on this Mac"), "{missing:?}");
+        assert!(missing[1].contains("downloaded first (about 10 KB)"), "{missing:?}");
     }
 
     #[test]
@@ -811,7 +933,8 @@ pub(crate) mod tests {
         std::fs::write(project.join("gradle/libs.versions.toml"), "a = \"org.a:a:2.0\"\n").unwrap();
         let maven = sources(dir.path());
         assert_eq!(maven.source("org/a/A.java"), None);
-        assert_eq!(maven.missing(), ["a 2.0"]);
+        let why = WhyMissing::NotDownloaded { size: None, others: vec!["1.0".into()] };
+        assert_eq!(maven.missing(), [Missing { library: "a 2.0".into(), why }]);
     }
 
     #[test]
@@ -962,16 +1085,9 @@ jsoup = "org.jsoup:jsoup:1.20.1"
         let sources = add_jar(dir.path(), "org.a/a", "1", "-sources", &["org/a/A.java"]);
         add_jar(dir.path(), "org.a/a", "1", "-javadoc", &["index.html"]);
         let found = jars(&dir.path().join("org.a/a/1"));
-        assert_eq!((found.classes, found.sources), (vec![jar.clone()], vec![sources.clone()]));
+        assert_eq!((found.classes, found.sources), (vec![jar], vec![sources.clone()]));
         assert_eq!(names(&dir.path().join("org.a")), ["a"]);
         assert_eq!(files_in(&dir.path().join("org.a")), [dir.path().join("org.a/a")]);
-
-        assert_eq!(number(&[1, 2, 0], 0, 2), Some(513));
-        assert_eq!(number(&[1], 0, 2), None);
-        assert!(entries(&directory(&jar).unwrap()).any(|entry| entry == "org/a/A.class"));
-        let text = dir.path().join("text.jar");
-        std::fs::write(&text, "no archive, but long enough for its record").unwrap();
-        assert_eq!(directory(&text), None);
 
         let out = dir.path().join("out");
         assert_eq!(take_out(&sources, &out, "org/a/A.java"), Some(out.join("org/a/A.java")));

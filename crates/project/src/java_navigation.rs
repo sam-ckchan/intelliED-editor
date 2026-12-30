@@ -572,7 +572,7 @@ fn jdk_source(archive: &Path, sources: &Path, relative: &str) -> Option<PathBuf>
 }
 
 /// The JDK's `src.zip` and where its classes are taken out to.
-fn jdk() -> Option<&'static (PathBuf, PathBuf)> {
+pub(crate) fn jdk() -> Option<&'static (PathBuf, PathBuf)> {
     static JDK: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     JDK.get_or_init(|| {
         let home = find_jdk()?;

@@ -7,11 +7,16 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use tree_sitter::Node;
 use tree_sitter::Tree;
+
+use crate::java_libraries::Libraries;
+use crate::java_search::Effort;
 
 pub(crate) type TypeId = usize;
 pub(crate) type FileId = usize;
@@ -164,18 +169,24 @@ pub(crate) struct Sources {
     pub(crate) dependencies: HashMap<String, HashSet<String>>,
     /// The file of a library's or the JDK's `a/b/C.java`.
     pub(crate) library: Library,
+    /// Those that are read from their archives.
+    pub(crate) archived: Libraries,
 }
 
 /// A file's text with the line ends that buffers have.
 #[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
 pub(crate) fn read_source(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
+    std::fs::read_to_string(path).ok().map(with_unix_line_ends)
+}
+
+pub(crate) fn with_unix_line_ends(text: String) -> String {
+    if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text }
 }
 
 impl Sources {
     pub(crate) fn read(&self, path: &str) -> Option<String> {
-        self.unsaved.get(path).cloned().or_else(|| read_source(path.as_ref()))
+        let saved = || self.archived.read(path).or_else(|| read_source(path.as_ref()));
+        self.unsaved.get(path).cloned().or_else(saved)
     }
 
     /// The file of a package path that code in `from` sees: its own source set's, its module's or
@@ -243,6 +254,8 @@ pub(crate) struct Index<'a> {
     busy: HashSet<(u8, FileId, usize)>,
     guard_hits: Cell<usize>,
     parser: tree_sitter::Parser,
+    /// Files that were parsed before they are needed.
+    parsed: HashMap<String, (String, Tree)>,
     /// Names may mean declarations in libraries, not only `Res::Lib`.
     pub(crate) into_libraries: bool,
     /// How many `? extends A` were taken for an `A` so far.
@@ -407,10 +420,14 @@ pub(crate) fn constructor_call(name: Node<'_>) -> Option<(Node<'_>, Option<usize
     calls.then(|| (call, Some(field(call, "arguments").map_or(0, |arguments| kids(arguments).len()))))
 }
 
+fn java_parser() -> tree_sitter::Parser {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("the grammar matches the library");
+    parser
+}
+
 impl<'a> Index<'a> {
     pub(crate) fn new(src: &'a Sources) -> Self {
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("the grammar matches the library");
         Index {
             src,
             files: vec![],
@@ -424,7 +441,8 @@ impl<'a> Index<'a> {
             ambiguous: HashSet::default(),
             busy: HashSet::default(),
             guard_hits: Cell::new(0),
-            parser,
+            parser: java_parser(),
+            parsed: HashMap::default(),
             into_libraries: false,
             wildcards: 0,
         }
@@ -432,15 +450,49 @@ impl<'a> Index<'a> {
 
     // ---- files and declarations
 
+    pub(crate) fn is_loaded(&self, path: &str) -> bool {
+        self.by_path.contains_key(path)
+    }
+
+    /// Parses files that will be loaded next on several threads.
+    pub(crate) fn parse_ahead(&mut self, paths: Vec<String>, effort: &Effort) {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let (mut parser, mut parsed) = (java_parser(), Vec::new());
+            while !effort.is_stopped()
+                && let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                if let Some(text) = self.src.read(path)
+                    && let Some(tree) = parser.parse(&text, None)
+                {
+                    parsed.push((path.clone(), (text, tree)));
+                }
+            }
+            parsed
+        };
+        let workers = effort.workers().min(paths.len().div_ceil(8));
+        let parsed: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+        });
+        self.parsed.extend(parsed);
+    }
+
     pub(crate) fn load(&mut self, path: &str, project: bool) -> Option<FileId> {
         if let Some(id) = self.by_path.get(path) {
             return *id;
         }
-        let Some(text) = self.src.read(path) else {
-            self.by_path.insert(path.into(), None);
-            return None;
+        let (text, tree) = match self.parsed.remove(path) {
+            Some(parsed) => parsed,
+            None => {
+                let Some(text) = self.src.read(path) else {
+                    self.by_path.insert(path.into(), None);
+                    return None;
+                };
+                let tree = self.parser.parse(&text, None)?;
+                (text, tree)
+            }
         };
-        let tree = self.parser.parse(&text, None)?;
         let id = self.files.len();
         let mut file = File {
             path: path.into(),
@@ -707,7 +759,8 @@ impl<'a> Index<'a> {
             Visible::None => {}
         }
         if !self.lib_paths.contains_key(rel) {
-            let found = (src.library)(rel).map(|path| path.to_string_lossy().into_owned());
+            let found = src.archived.source(&self.files[from].path, rel).or_else(|| (src.library)(rel));
+            let found = found.map(|path| path.to_string_lossy().into_owned());
             self.lib_paths.insert(rel.into(), found);
         }
         let p = self.lib_paths[rel].clone()?;
@@ -1172,8 +1225,22 @@ impl<'a> Index<'a> {
     }
 
     /// Whether `id` names `of` as its supertype.
+    /// The simple names of what a type extends and implements, as it is written.
+    pub(crate) fn supertype_names(&self, id: TypeId) -> impl Iterator<Item = &str> {
+        let ty = &self.types[id];
+        let text = &self.files[ty.file].text;
+        ty.supers.iter().map(|span| {
+            let written = text[span.0..span.1].split('<').next().unwrap_or_default();
+            written.rsplit('.').next().unwrap_or_default().trim()
+        })
+    }
+
     pub(crate) fn extends(&mut self, id: TypeId, of: TypeId) -> bool {
-        self.supers(id).iter().any(|ty| matches!(ty, Ty::Class(found, _) if *found == of))
+        // Finding out what the names mean may lead to many files.
+        let name = &self.types[of].name;
+        let is_named = self.supertype_names(id).any(|written| written.ends_with(name.as_str()));
+        (is_named || self.types[id].supers.is_empty())
+            && self.supers(id).iter().any(|ty| matches!(ty, Ty::Class(found, _) if *found == of))
     }
 
     /// Whether code in the file met a package path that several modules have.
@@ -3170,6 +3237,42 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn test_parse_ahead() {
+        let directory = tempfile::tempdir().unwrap();
+        let write = |name: &str, source: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let source = "class A extends b.B<C.D> implements E {}\r\n";
+        let (first, none) =
+            (write("A.java", source), directory.path().join("None.java").to_string_lossy().into_owned());
+        let sources = Sources {
+            project: HashMap::default(),
+            unsaved: HashMap::default(),
+            dependencies: HashMap::default(),
+            library: std::sync::Arc::new(|_| None),
+            archived: Libraries::default(),
+        };
+        let mut index = Index::new(&sources);
+        index.parse_ahead(vec![first.clone(), none.clone()], &Effort::default());
+        assert!(!index.is_loaded(&first));
+        // Read before.
+        std::fs::remove_file(&first).unwrap();
+        let file = index.load(&first, true).unwrap();
+        assert!(index.is_loaded(&first) && index.load(&none, true).is_none());
+        assert_eq!(index.files[file].text, with_unix_line_ends(source.to_string()));
+        let ty = index.files[file].types[0];
+        assert_eq!(index.supertype_names(ty).collect::<Vec<_>>(), ["B", "E"]);
+    }
+
+    #[test]
+    fn test_with_unix_line_ends() {
+        assert_eq!(with_unix_line_ends("a\r\nb\rc\n".to_string()), "a\nb\nc\n");
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods, reason = "a test may block")]
     fn test_read_source_has_the_line_ends_of_buffers() {
         let directory = tempfile::tempdir().unwrap();
@@ -3196,6 +3299,7 @@ mod tests {
             .into_iter()
             .collect(),
             library: std::sync::Arc::new(|_| None),
+            archived: Libraries::default(),
         };
         let seen = |from: &str, relative: &str| match sources.visible_from(from, relative) {
             Visible::One(path) => module_of(path).to_string(),

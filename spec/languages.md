@@ -401,11 +401,18 @@
     from a class which doesn't know the interface. The way up goes to the nearest methods, also in libraries whose
     source is known. Lambdas and method references aren't looked for. What isn't certain is only counted in the
     tooltip and shown in a group of its own in the list; there is no icon if nothing is certain.
+  - Files of libraries have the icons too, without counts. They are found once, when the file is opened.
   - Rust (`lsp_store::rust_implementations`): traits and their methods, as rust-analyzer counts them, and the methods
     in an `impl` of a trait, not associated types and constants.
 - Go to implementation (`cmd-alt-b`, the context menu) in Java needs no language server and does the same as a click on
   the arrow down. It also works from a call or the name of a type; then the code that is named comes first if it has a
   body, as it may be what runs.
+  - What a library declares is also looked for in libraries: for a repository next to the project in that repository,
+    for the JDK and Maven libraries in all that the project is compiled with, and in the JDK for its own types.
+  - The libraries' archives are read in memory (`project::java_libraries`); only files with results are taken out, and
+    nothing is kept. That takes 0.2 s for a repository and 0.5 to 1 s for the rest, so 100 files of libraries are
+    looked into at most, those of the declaring library first. A toast says if there are more.
+  - Another search, Escape or closing the file stops it.
 - Go to definition (cmd-click, `cmd-b`) on the name of a declaration goes to its usages, in every language: one is
   jumped to, several show in a list at the caret, none says so. A plain click only places the caret.
   - No click ends in silence: whatever can't be looked up says why in a toast, also a click on something without a name.
@@ -489,8 +496,10 @@
       from its cache after a while. The record's format is Gradle's own, so only the jar paths in it are read; jars
       close to each other are taken for one class path.
     - Whenever a click opens a library whose version isn't certain by that, a toast names the version, the others and
-      why. If the version that is used has no source jar, none of another version is opened: a toast names the library.
-    - Only go to definition reads them. Usages, rename and inline treat Maven libraries as unknown, as before.
+      why. If the version that is used has no source jar, none of another version is opened: a toast names the library, that
+      its source has to be downloaded first, the versions that have it, and about how large it is, going by the jar
+      (0.7 of it, as for most libraries that have both). Whether it was published can't be known offline.
+    - Go to definition and go to implementation read them. Usages, rename and inline treat Maven libraries as unknown.
   - What changes code (rename, inline, extract, imports) works in files of the project only.
   - The declaration inside the file comes from its outline, so the cursor lands
     on the type or member name. Buffers opened for this are parsed at once

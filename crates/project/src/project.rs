@@ -11,6 +11,7 @@ pub mod buffer_store;
 pub mod color_extractor;
 pub mod git_store;
 pub mod image_store;
+mod java_archive;
 mod java_classes;
 pub mod java_counts;
 mod java_effects;
@@ -19,6 +20,7 @@ pub mod java_implementations;
 pub mod java_imports;
 mod java_index;
 pub mod java_inline;
+mod java_libraries;
 pub mod java_maven;
 pub mod java_navigation;
 mod java_reference;
@@ -774,6 +776,8 @@ pub struct References {
     pub called_by_library: bool,
     /// Its declaration, if that is known and isn't the place that was asked about.
     pub declaration: Option<Location>,
+    /// There may be more than were looked for.
+    pub is_cut_off: bool,
 }
 
 #[derive(Debug)]

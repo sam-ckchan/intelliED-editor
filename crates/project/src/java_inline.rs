@@ -41,6 +41,7 @@ use crate::java_index::has_unknown;
 use crate::java_index::kids;
 use crate::java_index::node_at;
 use crate::java_index::text;
+use crate::java_libraries::Libraries;
 use crate::java_search::Belongs;
 use crate::java_search::JavaQuery;
 use crate::java_search::NameAtCaret;
@@ -738,6 +739,7 @@ impl<'t> Inline<'_, '_, 't> {
             unsaved: sources.unsaved.clone(),
             dependencies: sources.dependencies.clone(),
             library: sources.library.clone(),
+            archived: Libraries::default(),
         };
         sources.unsaved.insert(path.clone(), changed);
         let mut after = Index::new(&sources);

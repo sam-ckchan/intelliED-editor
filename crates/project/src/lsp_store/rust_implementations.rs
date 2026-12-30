@@ -163,8 +163,9 @@ impl Project {
     /// Whether the implementations of what the file declares are shown beside it.
     pub fn shows_relations(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         let worktree = buffer.read(cx).file().and_then(|file| self.worktree_for_id(file.worktree_id(cx), cx));
-        worktree.is_some_and(|worktree| worktree.read(cx).is_visible())
-            && (Self::is_java(buffer, cx) || Self::is_rust(buffer, cx))
+        worktree.is_some_and(|worktree| {
+            Self::is_java(buffer, cx) || worktree.read(cx).is_visible() && Self::is_rust(buffer, cx)
+        })
     }
 }
 

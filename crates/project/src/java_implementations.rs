@@ -2,6 +2,7 @@
 //! overrides. Lambdas and method references aren't looked for.
 
 use std::ops::Range;
+use std::path::Path;
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -19,6 +20,7 @@ use text::Anchor;
 use crate::Project;
 use crate::References;
 use crate::Usage;
+use crate::java_counts::StopOnDrop;
 use crate::java_index::Index;
 use crate::java_index::Kind;
 use crate::java_index::MethodId;
@@ -26,6 +28,7 @@ use crate::java_index::Ty;
 use crate::java_index::TypeId;
 use crate::java_index::has_mod;
 use crate::java_index::node_at;
+use crate::java_search::Effort;
 use crate::java_search::JavaQuery;
 use crate::java_search::Scan;
 use crate::java_search::Scope;
@@ -34,7 +37,9 @@ use crate::java_search::name_at_caret;
 use crate::java_search::scan;
 use crate::java_search::with_deep_stack;
 use crate::java_usages::Heirs;
+use crate::java_usages::Undeclared;
 use crate::java_usages::by_file;
+use crate::java_usages::declarations;
 use crate::java_usages::declarations_at;
 use crate::java_usages::heirs_of;
 
@@ -62,6 +67,7 @@ pub struct Relation {
 pub(crate) struct Related<T> {
     pub(crate) certain: Vec<T>,
     pub(crate) unsure: Vec<T>,
+    is_cut_off: bool,
 }
 
 impl<T: PartialEq + Copy> Related<T> {
@@ -75,6 +81,8 @@ impl<T: PartialEq + Copy> Related<T> {
 
 struct Found {
     name: String,
+    in_library: bool,
+    is_cut_off: bool,
     certain: Vec<Place>,
     unsure: Vec<Place>,
 }
@@ -92,18 +100,31 @@ impl Project {
         direction: Direction,
         cx: &Context<Self>,
     ) -> Task<Result<References>> {
-        let Some(query) = self.java_query(buffer, position, Scope::Project, cx) else {
-            return Task::ready(Err(anyhow!("Implementations are only found for names in files of the project")));
+        let Some(query) = self.java_query(buffer, position, Scope::Everywhere, cx) else {
+            return Task::ready(Err(anyhow!("This text isn't in a file")));
         };
-        let found = cx.background_spawn(async move { with_deep_stack(|| find(&query(), direction)) });
+        let effort = Effort::default();
+        let stop = StopOnDrop(effort.stopped.clone());
+        let found =
+            cx.background_spawn(async move { with_deep_stack(|| find(JavaQuery { effort, ..query() }, direction)) });
         cx.spawn(async move |this, cx| {
-            let Found { name, certain, unsure } = found.await?;
+            let Found { name, in_library, is_cut_off, certain, unsure } = found.await?;
+            drop(stop);
             if certain.is_empty() && unsure.is_empty() {
                 match direction {
+                    Direction::Down if in_library => {
+                        bail!("{name} has no implementations in the project or the libraries that it uses")
+                    }
                     Direction::Down => bail!("{name} has no implementations in the project"),
                     Direction::Up => bail!("{name} implements and overrides nothing"),
                 }
             }
+            // Files of repositories open as libraries, which can't be changed.
+            this.update(cx, |project, cx| {
+                for (path, ..) in certain.iter().chain(&unsure) {
+                    project.register_java_library(Path::new(path), cx);
+                }
+            })?;
             let mut opened: [Vec<Usage>; 2] = Default::default();
             for (places, opened) in [certain, unsure].into_iter().zip(&mut opened) {
                 let names: Vec<String> = places.iter().map(|(.., name)| name.clone()).collect();
@@ -114,20 +135,33 @@ impl Project {
                 }
             }
             let [usages, unsure] = opened;
-            Ok(References { usages, unsure, ..References::default() })
+            Ok(References { usages, unsure, is_cut_off, ..References::default() })
         })
     }
 }
 
 /// Reads files, so not for the main thread.
-fn find(query: &JavaQuery, direction: Direction) -> Result<Found> {
-    let start = name_at_caret(query).context("There is no name at the caret")?;
-    let scan = scan(query, &HashSet::default());
+fn find(mut query: JavaQuery, direction: Direction) -> Result<Found> {
+    let start = name_at_caret(&query).context("There is no name at the caret")?;
+    let declared = declarations(&query);
+    let library = declared
+        .as_ref()
+        .ok()
+        .and_then(|(_, places)| places.iter().map(|(path, _)| path.clone()).find(|path| !query.is_in_project(path)));
+    let archived = library.as_ref().map(|library| query.add_library(library));
+    let mut scan = scan(&query, &HashSet::default());
+    scan.sources.archived = archived.unwrap_or_default();
     let mut index = Index::new(&scan.sources);
+    index.into_libraries = library.is_some();
     let file = index.load(&query.path.to_string_lossy(), true).context("This file can't be read")?;
+    let found_here = declarations_at(&mut index, file, start.range.start, &start.name);
+    // Why there is none is only known from looking into libraries.
+    let all =
+        found_here.map_err(|error| if error.is::<Undeclared>() { declared.err().unwrap_or(error) } else { error })?;
     let mut heirs = Heirs::default();
-    let mut found = Found { name: start.name.clone(), certain: Vec::new(), unsure: Vec::new() };
-    for (kind, (declared_in, at)) in declarations_at(&mut index, file, start.range.start, &start.name)? {
+    let (certain, unsure) = (Vec::new(), Vec::new());
+    let mut found = Found { name: start.name, in_library: library.is_some(), is_cut_off: false, certain, unsure };
+    for (kind, (declared_in, at)) in all {
         let is_here = (declared_in, at) == (file, start.range.start);
         let types = index.files[declared_in].types.clone();
         let method = types.iter().find_map(|id| {
@@ -173,6 +207,10 @@ fn find(query: &JavaQuery, direction: Direction) -> Result<Found> {
         }
     }
     found.unsure.retain(|place| !found.certain.contains(place));
+    found.is_cut_off = scan.is_cut_off();
+    for (path, ..) in found.certain.iter().chain(&found.unsure) {
+        scan.sources.archived.take_out(Path::new(path));
+    }
     Ok(found)
 }
 
@@ -212,7 +250,7 @@ fn is_abstract(index: &Index, id: TypeId) -> bool {
 
 /// The classes below a type, at any depth.
 pub(crate) fn subtypes(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: TypeId) -> Related<TypeId> {
-    let mut related = Related { certain: Vec::new(), unsure: Vec::new() };
+    let mut related = Related::default();
     if matches!(index.types[id].kind, Kind::Annotation | Kind::Enum | Kind::Record) {
         return related;
     }
@@ -228,6 +266,7 @@ pub(crate) fn subtypes(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: Ty
             related.add(heir, false);
         }
     }
+    related.is_cut_off = scan.is_cut_off();
     related
 }
 
@@ -236,19 +275,22 @@ fn unsure_heirs(index: &mut Index, scan: &Scan, types: &[TypeId]) -> Vec<TypeId>
     let mut found = Vec::new();
     for id in types {
         let name = index.types[*id].name.clone();
-        for path in scan.heirs.get(&name).into_iter().flatten() {
-            let Some(file) = index.load(path, true) else {
+        for path in scan.heirs(&name) {
+            // One that was too many before.
+            if !index.is_loaded(&path) && scan.sources.archived.has(&path) {
+                continue;
+            }
+            let Some(file) = index.load(&path, true) else {
                 continue;
             };
             for candidate in index.files[file].types.clone() {
+                if !index.supertype_names(candidate).any(|written| written == name) {
+                    continue;
+                }
                 let supers = index.supers(candidate);
                 let is_ambiguous = index.is_ambiguous(file);
-                let ty = &index.types[candidate];
-                let written = ty.supers.iter().map(|span| {
-                    let written = index.files[file].text[span.0..span.1].split('<').next().unwrap_or_default();
-                    written.rsplit('.').next().unwrap_or_default().trim()
-                });
-                let is_unsure = written
+                let is_unsure = index
+                    .supertype_names(candidate)
                     .zip(supers.iter())
                     .any(|(written, ty)| written == name && (*ty == Ty::Unknown || *ty == Ty::Lib && is_ambiguous));
                 if is_unsure && !types.contains(&candidate) && !found.contains(&candidate) {
@@ -268,7 +310,7 @@ fn can_be_overridden(index: &Index, (owner, method): MethodId) -> bool {
 /// The methods with code that run instead of `id` in types below, also where a class inherits
 /// one from a class that doesn't know the interface.
 pub(crate) fn overriding(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: MethodId) -> Related<MethodId> {
-    let mut related = Related { certain: Vec::new(), unsure: Vec::new() };
+    let mut related = Related::default();
     let owner = index.types[id.0].clone();
     if !can_be_overridden(index, id) || matches!(owner.kind, Kind::Annotation | Kind::Record | Kind::Anonymous) {
         return related;
@@ -303,7 +345,7 @@ pub(crate) fn overriding(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: 
         // The nearest class wins.
         if let Some(other) = inherited.first().copied()
             && !below.contains(&other.0)
-            && index.files[index.types[other.0].file].project
+            && (index.into_libraries || index.files[index.types[other.0].file].project)
             && index.types[other.0].methods[other.1].has_body
         {
             related.add(other, true);
@@ -318,6 +360,7 @@ pub(crate) fn overriding(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: 
             related.add((heir, number), false);
         }
     }
+    related.is_cut_off = scan.is_cut_off();
     related
 }
 
@@ -354,7 +397,7 @@ pub(crate) fn overridden(index: &mut Index, scan: &Scan, heirs: &mut Heirs, id: 
     }
     let all = found.clone();
     found.retain(|farther| !all.iter().any(|nearer| nearer != farther && index.overrides(*nearer, *farther)));
-    Related { certain: found, unsure: Vec::new() }
+    Related { certain: found, ..Related::default() }
 }
 
 fn type_name(index: &Index, id: TypeId) -> String {
@@ -367,8 +410,10 @@ fn type_name(index: &Index, id: TypeId) -> String {
     format!("an anonymous class in {}", outer.map_or("this file", |name| name.as_str()))
 }
 
-fn with_unsure(text: String, unsure: usize) -> String {
-    if unsure == 0 { text } else { format!("{text}, {unsure} uncertain") }
+/// `text` with what else there is or may be.
+fn with_unsure<T>(text: String, related: &Related<T>) -> String {
+    let text = if related.is_cut_off { format!("{text}, and maybe more") } else { text };
+    if related.unsure.is_empty() { text } else { format!("{text}, {} uncertain", related.unsure.len()) }
 }
 
 /// The icon of a type with classes below it.
@@ -381,7 +426,7 @@ pub(crate) fn subtypes_relation(index: &Index, id: TypeId, related: &Related<Typ
         all if is_implementation => format!("{} implementations", all.len()),
         all => format!("{} subclasses", all.len()),
     };
-    Some(Relation { direction: Direction::Down, is_implementation, text: with_unsure(text, related.unsure.len()) })
+    Some(Relation { direction: Direction::Down, is_implementation, text: with_unsure(text, related) })
 }
 
 /// The icon of a method that others implement or override.
@@ -396,7 +441,7 @@ pub(crate) fn overriding_relation(index: &Index, id: MethodId, related: &Related
         all if is_implementation => format!("{} implementations", all.len()),
         all => format!("Overridden in {} classes", all.len()),
     };
-    Some(Relation { direction: Direction::Down, is_implementation, text: with_unsure(text, related.unsure.len()) })
+    Some(Relation { direction: Direction::Down, is_implementation, text: with_unsure(text, related) })
 }
 
 /// The icon of a method that implements or overrides others.
@@ -414,11 +459,12 @@ pub(crate) fn overridden_relation(index: &Index, related: &Related<MethodId>) ->
 mod tests {
     use super::*;
     use crate::java_search::tests::project;
+    use crate::java_search::tests::project_with_library;
 
     /// `Type.name` by the line that a place is on: its text up to the brace, uncertain ones with a `?`.
     fn found(direction: Direction, files: &[(&str, &str)]) -> Vec<String> {
         let (_directory, query) = project(files).unwrap();
-        let found = find(&query, direction).unwrap();
+        let found = find(query, direction).unwrap();
         let line = |(path, range, name): &Place| {
             let source = files.iter().find(|(file, _)| path.ends_with(file)).unwrap().1.replacen('^', "", 1);
             assert_eq!(source[range.clone()], *name);
@@ -601,7 +647,51 @@ mod tests {
 
     #[test]
     fn test_with_unsure() {
-        assert_eq!(with_unsure("Implemented in A".into(), 0), "Implemented in A");
-        assert_eq!(with_unsure("Implemented in A".into(), 2), "Implemented in A, 2 uncertain");
+        let text = |unsure: Vec<i32>, is_cut_off| {
+            with_unsure("Implemented in A".into(), &Related { certain: vec![0], unsure, is_cut_off })
+        };
+        assert_eq!(text(vec![], false), "Implemented in A");
+        assert_eq!(text(vec![1, 2], false), "Implemented in A, 2 uncertain");
+        assert_eq!(text(vec![1], true), "Implemented in A, and maybe more, 1 uncertain");
+    }
+
+    const LIBRARY: [(&str, &str); 3] = [
+        ("org/a/Shape.java", "package org.a; public interface Shape { int area(); }"),
+        ("org/a/Dot.java", "package org.a; class Dot implements Shape { public int area() { return 0; } }"),
+        ("org/a/Other.java", "package org.a; class Other { int area() { return 0; } }"),
+    ];
+
+    /// The files of what is found from the caret in a file that uses the library, or up from a method in the library.
+    fn found_with_library(direction: Direction, source: &str) -> Vec<String> {
+        let (directory, mut query) = project_with_library(&[("src/main/java/b/B.java", source)], &LIBRARY).unwrap();
+        if direction == Direction::Up {
+            query.path = query.maven.source("org/a/Dot.java").unwrap();
+            query.offset = LIBRARY[1].1.find("area").unwrap();
+        }
+        let found = find(query, direction).unwrap();
+        assert!(found.unsure.is_empty() && !found.is_cut_off);
+        let file = |(path, range, name): &Place| {
+            // What isn't on disk couldn't be opened.
+            let source = crate::java_index::read_source(Path::new(path)).unwrap();
+            assert_eq!(source[range.clone()], *name);
+            let path = Path::new(path).strip_prefix(directory.path()).unwrap();
+            format!("{} {name}", path.display())
+        };
+        let mut files: Vec<_> = found.certain.iter().map(file).collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn test_implementations_of_a_library() {
+        let source = "package b; import org.a.Shape;
+            class B implements ^Shape { public int area() { return 1; } }";
+        let expected = ["project/src/main/java/b/B.java B", "taken/org.a/a-1.0/org/a/Dot.java Dot"];
+        assert_eq!(found_with_library(Direction::Down, source), expected);
+        let source = "package b; import org.a.Shape;
+            class B implements Shape { public int area() { return 1; } int twice(Shape s) { return s.^area(); } }";
+        let expected = ["project/src/main/java/b/B.java area", "taken/org.a/a-1.0/org/a/Dot.java area"];
+        assert_eq!(found_with_library(Direction::Down, source), expected);
+        assert_eq!(found_with_library(Direction::Up, "class ^B {}"), ["taken/org.a/a-1.0/org/a/Shape.java area"]);
     }
 }

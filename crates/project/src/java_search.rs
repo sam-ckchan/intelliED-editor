@@ -1,6 +1,7 @@
 //! Reads the project's Java files for a search and tells what a name means at every place in them.
 //! Rename and find usages build on it.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
@@ -40,9 +41,12 @@ use crate::java_index::field;
 use crate::java_index::kids;
 use crate::java_index::node_at;
 use crate::java_index::read_source;
+use crate::java_libraries::Libraries;
 use crate::java_maven::MavenSources;
+use crate::java_navigation::jdk;
 use crate::java_navigation::library_sources;
 use crate::java_navigation::modules_in;
+use crate::java_navigation::sibling_modules;
 use crate::java_navigation::sibling_repository;
 use crate::java_usage_kinds::usage_kind;
 
@@ -52,6 +56,8 @@ const STACK_SIZE: usize = 256 << 20;
 const MAX_WORKERS: usize = 8;
 /// How many files a worker keeps the syntax trees of.
 const MAX_LOADED_FILES: usize = 250;
+/// How many files of libraries are looked into for the types below one.
+const MOST_HEIRS: usize = 100;
 
 /// How much a search takes of the computer.
 #[derive(Clone, Default)]
@@ -63,11 +69,11 @@ pub(crate) struct Effort {
 }
 
 impl Effort {
-    const fn workers(&self) -> usize {
+    pub(crate) const fn workers(&self) -> usize {
         if self.in_background { MAX_WORKERS / 2 } else { MAX_WORKERS }
     }
 
-    fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
 }
@@ -110,6 +116,44 @@ impl JavaQuery {
         }
         self.roots.push(repository);
     }
+
+    pub(crate) fn is_in_project(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+    }
+
+    /// Adds what may implement the types of the library that `file` is in: its repository, or the libraries and
+    /// repositories that the project is compiled with.
+    pub(crate) fn add_library(&mut self, file: &Path) -> Libraries {
+        let mut libraries = Libraries::default();
+        if let Some(repository) = searched_repository(&self.roots, file) {
+            self.add_repository(repository);
+            return libraries;
+        }
+        // Its own jars come first, as other libraries may have copies of its classes.
+        for (jar, folder) in self.maven.sources_of(file) {
+            libraries.add_jar(&jar, folder);
+        }
+        let repositories = self.maven.used_modules(sibling_modules(&self.roots));
+        for (jar, folder) in self.maven.used_sources() {
+            let is_repository = |(_, module): &(PathBuf, String)| {
+                jar.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&format!("{module}-")))
+            };
+            if !repositories.iter().any(is_repository) {
+                libraries.add_jar(&jar, folder);
+            }
+        }
+        if let Some((archive, sources)) = jdk() {
+            libraries.add_jdk(archive, sources.clone(), file.starts_with(sources));
+        }
+        for (repository, _) in repositories {
+            if !self.roots.contains(&repository) {
+                self.add_repository(repository);
+            }
+        }
+        libraries.list();
+        libraries.look_for_supertypes(&self.effort);
+        libraries
+    }
 }
 
 /// The name at the caret.
@@ -130,13 +174,28 @@ pub(crate) struct Scan {
     pub(crate) sources: Sources,
     /// Files by the searched names that they contain.
     pub(crate) with: HashMap<String, Vec<String>>,
-    /// Files that extend, implement or instantiate a type, by its simple name.
-    pub(crate) heirs: HashMap<String, Vec<String>>,
+    /// Files with types that extend or implement one, by its simple name.
+    heirs: HashMap<String, Vec<String>>,
+    effort: Effort,
+    /// How many files of libraries may still be looked into for heirs. Some types have thousands of them.
+    left: Cell<usize>,
+    is_cut_off: Cell<bool>,
 }
 
 impl Scan {
     pub(crate) fn with(&self, name: &str) -> &[String] {
         self.with.get(name).map_or(&[], |files| &files[..])
+    }
+
+    /// The files with types that may extend or implement one with this simple name.
+    pub(crate) fn heirs(&self, name: &str) -> impl Iterator<Item = String> {
+        let found = self.heirs.get(name).into_iter().flatten().cloned();
+        found.chain(self.sources.archived.heirs(name))
+    }
+
+    /// Whether there may be more heirs than were looked at.
+    pub(crate) const fn is_cut_off(&self) -> bool {
+        self.is_cut_off.get()
     }
 }
 
@@ -259,7 +318,12 @@ impl Project {
     ) -> Result<Places> {
         let mut opened = Places::new();
         for (path, ranges) in found {
-            let buffer = this.update(cx, |project, cx| project.open_local_buffer(&path, cx))?.await?;
+            let mut buffer = this.update(cx, |project, cx| project.open_local_buffer(&path, cx))?.await;
+            if buffer.is_err() {
+                // The scan of a library's folder misses some of the files that were just taken out of its archive.
+                buffer = this.update(cx, |project, cx| project.open_local_buffer(&path, cx))?.await;
+            }
+            let buffer = buffer?;
             let ranges = buffer.read_with(cx, |buffer, _| {
                 let anchored = ranges.into_iter().map(|range| {
                     let end = range.end.min(buffer.len());
@@ -443,22 +507,109 @@ pub(crate) fn package_of(source: &str) -> &str {
     ""
 }
 
-/// The simple names after `extends`, `implements` and `new`: which types a file may inherit from.
+/// The simple names of what the types in a file extend and implement, with anonymous ones.
 pub(crate) fn inherited_names(source: &str) -> HashSet<&str> {
     let mut names = HashSet::default();
     for keyword in ["extends", "implements"] {
         for at in words(source, keyword) {
-            let list = &source[at + keyword.len()..];
-            let end = list.find(['{', ';', ')']).unwrap_or(list.len());
-            names.extend(list[..end].split(|c| !is_name_char(c)).filter(|name| !name.is_empty()));
+            // Not of a wildcard or a type parameter.
+            let before = source[..at].trim_end();
+            let before = before.trim_end_matches(is_name_char).trim_end();
+            if !before.ends_with(['?', '<', ',']) {
+                add_supertypes(&source[at + keyword.len()..], &mut names);
+            }
         }
     }
     for at in words(source, "new") {
-        let created = source[at + 3..].trim_start();
-        let end = created.find(|c| !is_name_char(c) && c != '.').unwrap_or(created.len());
-        names.extend(created[..end].rsplit('.').next());
+        names.extend(anonymous_supertype(&source[at + 3..]));
     }
     names
+}
+
+/// Those listed up to the body, without their type arguments.
+fn add_supertypes<'s>(mut rest: &'s str, names: &mut HashSet<&'s str>) {
+    let mut depth = 0;
+    loop {
+        rest = after_space(rest);
+        let name = &rest[..rest.find(|c| !is_name_char(c)).unwrap_or(rest.len())];
+        if !name.is_empty() {
+            if depth == 0 {
+                names.insert(name);
+            }
+            rest = &rest[name.len()..];
+            continue;
+        }
+        match rest.chars().next() {
+            None | Some('{' | ';' | ')') => return,
+            Some('<') => depth += 1,
+            Some('>') => depth -= 1,
+            _ => {}
+        }
+        rest = &rest[rest.chars().next().map_or(0, char::len_utf8)..];
+    }
+}
+
+/// Of a class with a body in `new Type(…) { … }`, from what follows `new`.
+fn anonymous_supertype(rest: &str) -> Option<&str> {
+    let rest = after_space(rest);
+    let end = rest.find(|c| !is_name_char(c) && c != '.')?;
+    let name = rest[..end].rsplit('.').next()?;
+    let mut rest = after_space(&rest[end..]);
+    if rest.starts_with('<') {
+        rest = after_space(after_brackets(rest, '<', '>')?);
+    }
+    let rest = rest.starts_with('(').then(|| after_brackets(rest, '(', ')'))??;
+    after_space(rest).starts_with('{').then_some(name)
+}
+
+/// Without the space and comments at the start.
+fn after_space(source: &str) -> &str {
+    let mut rest = source.trim_start();
+    loop {
+        rest = if rest.starts_with("//") {
+            rest.split_once('\n').map_or("", |(_, rest)| rest).trim_start()
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/").map_or("", |(_, rest)| rest).trim_start()
+        } else {
+            return rest;
+        };
+    }
+}
+
+/// What follows the closing bracket of the one at the start.
+fn after_brackets(source: &str, open: char, close: char) -> Option<&str> {
+    let (mut rest, mut depth) = (source, 0);
+    loop {
+        rest = after_space(rest);
+        let next = rest.chars().next()?;
+        if next == '"' || next == '\'' {
+            rest = after_literal(rest);
+            continue;
+        }
+        rest = &rest[next.len_utf8()..];
+        if next == open {
+            depth += 1;
+        } else if next == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(rest);
+            }
+        }
+    }
+}
+
+/// What follows the string or character at the start.
+fn after_literal(source: &str) -> &str {
+    let quote = ["\"\"\"", "\"", "'"].into_iter().find(|quote| source.starts_with(quote)).unwrap_or("'");
+    let mut rest = &source[quote.len()..];
+    while !rest.is_empty() && !rest.starts_with(quote) {
+        let mut chars = rest.chars();
+        if chars.next() == Some('\\') {
+            chars.next();
+        }
+        rest = chars.as_str();
+    }
+    rest.get(quote.len()..).unwrap_or_default()
 }
 
 /// The modules that each module's build file names, and theirs.
@@ -502,9 +653,13 @@ pub(crate) fn scan(query: &JavaQuery, names: &HashSet<&str>) -> Scan {
                 .collect(),
             dependencies: dependencies(query),
             library: query.library.clone(),
+            archived: Libraries::default(),
         },
         with: HashMap::default(),
         heirs: HashMap::default(),
+        effort: query.effort.clone(),
+        left: Cell::new(MOST_HEIRS),
+        is_cut_off: Cell::new(false),
     });
     std::thread::scope(|scope| {
         for _ in 0..query.effort.workers() {
@@ -535,6 +690,7 @@ pub(crate) fn scan(query: &JavaQuery, names: &HashSet<&str>) -> Scan {
     });
     let mut scan = scan.into_inner().unwrap_or_else(|error| error.into_inner());
     scan.sources.project.values_mut().for_each(|paths| paths.sort());
+    scan.heirs.values_mut().for_each(|paths| paths.sort());
     scan
 }
 
@@ -551,12 +707,30 @@ pub(crate) fn accessor(index: &Index, owner: TypeId, name: &str) -> Option<Metho
 /// `owner` and every project type below it.
 pub(crate) fn heirs(index: &mut Index, scan: &Scan, owner: TypeId) -> Vec<TypeId> {
     let mut found = vec![owner];
-    let mut next = 0;
+    let (mut next, mut ahead) = (0, 0);
     while let Some(id) = found.get(next).copied() {
+        if next == ahead {
+            let names: Vec<String> = found[ahead..].iter().map(|id| index.types[*id].name.clone()).collect();
+            let mut seen = HashSet::default();
+            let paths = names.iter().flat_map(|name| scan.heirs(name)).filter(|path| seen.insert(path.clone()));
+            index
+                .parse_ahead(paths.filter(|path| !index.is_loaded(path)).take(scan.left.get()).collect(), &scan.effort);
+            ahead = found.len();
+        }
         next += 1;
         let (name, own_file) = (index.types[id].name.clone(), file_of(index, id));
-        for path in scan.heirs.get(&name).into_iter().flatten().chain([&own_file]) {
-            let Some(file) = index.load(path, true) else {
+        if name.is_empty() {
+            continue;
+        }
+        for path in scan.heirs(&name).chain([own_file]) {
+            if !index.is_loaded(&path) && scan.sources.archived.has(&path) {
+                let Some(left) = scan.left.get().checked_sub(1) else {
+                    scan.is_cut_off.set(true);
+                    continue;
+                };
+                scan.left.set(left);
+            }
+            let Some(file) = index.load(&path, true) else {
                 continue;
             };
             for candidate in index.files[file].types.clone() {
@@ -731,6 +905,7 @@ pub(crate) fn belongs(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::java_maven::tests::add_jar_with;
 
     const LIBRARY: [(&str, &str); 11] = [
         (
@@ -797,7 +972,12 @@ pub(crate) mod tests {
             gradle_files: all("gradle"),
             roots: vec![root.clone()],
             unsaved: HashMap::default(),
-            maven: Arc::new(MavenSources::with_cache(root.join("gradle"), root.join("taken"), vec![root], Vec::new())),
+            maven: Arc::new(MavenSources::with_cache(
+                root.join("gradle"),
+                directory.path().join("taken"),
+                vec![root],
+                Vec::new(),
+            )),
             effort: Effort::default(),
             library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
         };
@@ -898,11 +1078,81 @@ pub(crate) mod tests {
 
     #[test]
     fn test_inherited_names() {
-        let names =
-            inherited_names("class A<T extends X> extends b.B<C> implements D, E { Object o = new f.F() {}; G g; }");
-        let mut names: Vec<_> = names.into_iter().collect();
-        names.sort_unstable();
-        assert_eq!(names, ["B", "C", "D", "E", "F", "X", "b", "extends", "implements"]);
+        let sorted = |source| {
+            let mut names: Vec<_> = inherited_names(source).into_iter().collect();
+            names.sort_unstable();
+            names.join(" ")
+        };
+        let source = "class A<T extends X, U extends Y> extends b.B<C> implements D<E, F<G>>, /* , { */ H {
+            List<? extends Z> list = new ArrayList<>(3);
+        }";
+        assert_eq!(sorted(source), "B D H b implements");
+        assert_eq!(sorted("Object o = new f.F<A>(\")\", g(1)) { }; new G(); new H[] { 1 };"), "F");
+        assert_eq!(sorted("interface A extends // {\n B {}"), "B");
+    }
+
+    /// A project that uses a library, asked about what `^` is in front of in a project file.
+    pub(crate) fn project_with_library(
+        in_project: &[(&str, &str)],
+        in_library: &[(&str, &str)],
+    ) -> Result<(tempfile::TempDir, JavaQuery)> {
+        let versions = ("gradle/libs.versions.toml", "a = \"org.a:a:1.0\"\n");
+        let (directory, query) = project(&[in_project, &[versions]].concat())?;
+        let cache = directory.path().join("project/gradle");
+        let classes: Vec<_> = in_library.iter().map(|(path, _)| path.replace(".java", ".class")).collect();
+        let classes: Vec<_> = classes.iter().map(|path| (path.as_str(), "")).collect();
+        add_jar_with(&cache, "org.a/a", "1.0", "", &classes);
+        add_jar_with(&cache, "org.a/a", "1.0", "-sources", in_library);
+        Ok((directory, query))
+    }
+
+    #[test]
+    fn test_only_so_many_files_of_libraries_are_looked_into() -> Result<()> {
+        let of_library = |count: usize| {
+            let name =
+                |at: usize| (format!("org/a/A{at}.java"), format!("package org.a; class A{at} implements Shape {{}}"));
+            let mut files: Vec<_> = (0..count).map(name).collect();
+            files.push(("org/a/Shape.java".to_string(), "package org.a; public interface Shape {}".to_string()));
+            files
+        };
+        for (count, is_cut_off) in [(MOST_HEIRS, false), (MOST_HEIRS + 1, true)] {
+            let files = of_library(count);
+            let files: Vec<_> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+            let in_project = [("src/main/java/B.java", "import org.a.Shape; class B implements ^Shape {}")];
+            let (_directory, mut query) = project_with_library(&in_project, &files)?;
+            let shape = query.maven.source("org/a/Shape.java").context("it is in the jar")?;
+            assert!(query.is_in_project(&query.path));
+            let archived = query.add_library(&shape);
+            let mut scan = scan(&query, &HashSet::default());
+            scan.sources.archived = archived;
+            let mut index = Index::new(&scan.sources);
+            index.into_libraries = true;
+            let file = index.load(&shape.to_string_lossy(), false).context("it was taken out")?;
+            let shape = index.files[file].types[0];
+            // With itself and the class of the project.
+            assert_eq!(heirs(&mut index, &scan, shape).len(), MOST_HEIRS + 2);
+            assert_eq!(scan.is_cut_off(), is_cut_off);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_anonymous_supertype() {
+        assert_eq!(anonymous_supertype(" a.B(')', \"\\\")\") { }"), Some("B"));
+        assert_eq!(anonymous_supertype(" B<C<D>>() /* it */ { }"), Some("B"));
+        assert_eq!(anonymous_supertype(" B()"), None);
+        assert_eq!(anonymous_supertype(" int[] { 1 }"), None);
+    }
+
+    #[test]
+    fn test_after() {
+        assert_eq!(after_space(" /* a */ // b\n c"), "c");
+        assert_eq!(after_space("/* a"), "");
+        assert_eq!(after_brackets("(a(b) /* ) */ ')') c", '(', ')'), Some(" c"));
+        assert_eq!(after_brackets("(a", '(', ')'), None);
+        assert_eq!(after_literal(r#""a\"b" c"#), " c");
+        assert_eq!(after_literal("\"\"\"\na \" b\"\"\" c"), " c");
+        assert_eq!(after_literal("\"a"), "");
     }
 
     #[test]

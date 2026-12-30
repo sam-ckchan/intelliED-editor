@@ -1295,6 +1295,7 @@ pub struct Editor {
     mouse_context_menu: Option<MouseContextMenu>,
     completion_tasks: Vec<(CompletionId, Task<()>)>,
     find_all_references_task_sources: Vec<Anchor>,
+    related_search: Option<Task<()>>,
     next_completion_id: CompletionId,
     code_actions_for_selection: CodeActionsForSelection,
     runnables_for_selection_toggle: Task<()>,
@@ -2199,6 +2200,7 @@ impl Editor {
             mouse_context_menu: None,
             completion_tasks: Vec::new(),
             find_all_references_task_sources: Vec::new(),
+            related_search: None,
             next_completion_id: 0,
             code_action_providers,
             code_actions_for_selection: CodeActionsForSelection::None,
@@ -2944,7 +2946,7 @@ impl Editor {
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.selection_mark_mode = false;
 
-        if self.end_naming(false, window, cx) {
+        if self.related_search.take().is_some() || self.end_naming(false, window, cx) {
             return;
         }
         if self.dismiss_menus_and_popups(true, window, cx) {

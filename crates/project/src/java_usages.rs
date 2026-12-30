@@ -36,6 +36,8 @@ use crate::java_index::TypeId;
 use crate::java_index::constructor_call;
 use crate::java_index::field;
 use crate::java_index::node_at;
+use crate::java_libraries::Libraries;
+use crate::java_maven::Missing;
 use crate::java_search::Belongs;
 use crate::java_search::Effort;
 use crate::java_search::JavaQuery;
@@ -75,7 +77,7 @@ pub struct Undeclared {
     name: String,
     in_library: bool,
     /// Libraries without source that were in the way.
-    missing: Vec<String>,
+    missing: Vec<Missing>,
 }
 
 impl Undeclared {
@@ -86,11 +88,12 @@ impl Undeclared {
     /// Why a click on the name goes nowhere.
     pub fn why_no_definition(&self) -> String {
         let name = &self.name;
-        let missing = self.missing.join(", ");
+        let missing: Vec<_> = self.missing.iter().map(ToString::to_string).collect();
+        let missing = missing.join(". ");
         if !missing.is_empty() && self.in_library {
-            format!("The source of {name} is missing: Gradle's cache has no source of {missing}")
+            format!("{name} can't be shown. {missing}")
         } else if !missing.is_empty() {
-            format!("It isn't certain what {name} means here: Gradle's cache has no source of {missing}")
+            format!("It isn't certain what {name} means here. {missing}")
         } else if self.in_library {
             format!("The source of {name} wasn't found in the project, the JDK or a library")
         } else {
@@ -102,7 +105,9 @@ impl Undeclared {
 impl fmt::Display for Undeclared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = &self.name;
-        if self.in_library {
+        if !self.missing.is_empty() {
+            f.write_str(&self.why_no_definition())
+        } else if self.in_library {
             write!(f, "{name} is declared in a library. Only names of the project can be looked up")
         } else {
             write!(f, "It isn't certain what {name} means here. Try it at its declaration")
@@ -204,6 +209,7 @@ impl Project {
                 locations.into_iter().zip(kinds).map(|(location, kind)| Usage { location, kind: Some(kind) }).collect()
             };
             Ok(Some(References {
+                is_cut_off: false,
                 usages: with_kinds(used, usages.1),
                 unsure: with_kinds(maybe_used, unsure.1),
                 initial_value: initial_value.into_iter().next(),
@@ -223,7 +229,7 @@ fn not_searched(name: &str) -> String {
 }
 
 /// The declarations that the name at the caret certainly means, also in libraries.
-fn declarations(query: &JavaQuery) -> Result<(String, Ranges)> {
+pub(crate) fn declarations(query: &JavaQuery) -> Result<(String, Ranges)> {
     let name = name_at_caret(query).context("There is no name at the caret")?;
     let places = with_libraries(query, |index, file| {
         let found = declarations_at(index, file, name.range.start, &name.name)?;
@@ -249,6 +255,7 @@ pub(crate) fn with_libraries<T>(query: &JavaQuery, look_up: impl FnOnce(&mut Ind
         unsaved: query.unsaved.iter().map(|(path, source)| (text(path), source.clone())).collect(),
         dependencies: dependencies(query),
         library: Arc::new(move |relative| library(relative).or_else(|| maven.source(relative))),
+        archived: Libraries::default(),
     };
     let mut index = Index::new(&sources);
     let file = index.load(&text(&query.path), true).context("This file can't be read")?;
@@ -571,6 +578,7 @@ pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_maven::WhyMissing;
     use crate::java_maven::tests::add_jar_with;
     use crate::java_search::short;
     use crate::java_search::tests::project;
@@ -1033,9 +1041,9 @@ interface ThrowingConsumer<I> extends Consumer<I> {
 
         assert_eq!(
             declared("gone.^go();").unwrap_err(),
-            "The source of go is missing: Gradle's cache has no source of gone 2.0"
+            "go can't be shown. The source of gone 2.0 isn't on this Mac and has to be downloaded first (about 10 KB)"
         );
-        assert!(declared("that(gone.go()).^any();").unwrap_err().contains("no source of gone 2.0"));
+        assert!(declared("that(gone.go()).^any();").unwrap_err().contains("The source of gone 2.0"));
     }
 
     #[test]
@@ -1043,9 +1051,13 @@ interface ThrowingConsumer<I> extends Consumer<I> {
         let undeclared = |in_library| Undeclared { name: "at".into(), in_library, missing: Vec::new() };
         assert!(undeclared(true).why_no_definition().starts_with("The source of at wasn't found"));
         assert!(undeclared(false).why_no_definition().starts_with("It isn't certain what at means"));
-        let without = |in_library| Undeclared { missing: vec!["a 1".into(), "b 2".into()], ..undeclared(in_library) };
-        assert!(without(true).why_no_definition().ends_with("is missing: Gradle's cache has no source of a 1, b 2"));
-        assert!(without(false).why_no_definition().starts_with("It isn't certain what at means here: Gradle's cache"));
+        let missing = |library: &str| Missing { library: library.into(), why: WhyMissing::NotInSource };
+        let without =
+            |in_library| Undeclared { missing: vec![missing("a 1"), missing("b 2")], ..undeclared(in_library) };
+        let why = without(true).why_no_definition();
+        assert!(why.starts_with("at can't be shown. The source of a 1 has") && why.contains(". The source of b 2 has"));
+        assert_eq!(without(true).to_string(), why);
+        assert!(without(false).why_no_definition().starts_with("It isn't certain what at means here. The source of a"));
         assert!(undeclared(true).to_string().contains("declared in a library"));
         assert!(undeclared(false).to_string().contains("It isn't certain"));
     }

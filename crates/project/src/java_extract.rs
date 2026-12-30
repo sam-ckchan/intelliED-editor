@@ -56,6 +56,7 @@ use crate::java_inline::meaning;
 use crate::java_inline::member_around;
 use crate::java_inline::names_in;
 use crate::java_inline::peeled;
+use crate::java_libraries::Libraries;
 use crate::java_search::JavaQuery;
 use crate::java_search::Scope;
 use crate::java_search::check_name;
@@ -1316,6 +1317,7 @@ impl<'t> Extract<'_, '_, 't> {
             unsaved: HashMap::default(),
             dependencies: self.sources.dependencies.clone(),
             library: self.sources.library.clone(),
+            archived: Libraries::default(),
         };
         sources.unsaved.extend(self.sources.unsaved.iter().map(|(path, text)| (path.clone(), text.clone())));
         sources.unsaved.insert(self.parsed.path.clone(), changed);

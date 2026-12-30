@@ -3056,6 +3056,7 @@ dependencies = [
  "encoding_rs",
  "fancy-regex",
  "file_content",
+ "flate2",
  "fs",
  "futures",
  "fuzzy",

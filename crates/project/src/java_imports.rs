@@ -29,6 +29,7 @@ use crate::java_index::child;
 use crate::java_index::field;
 use crate::java_index::kids;
 use crate::java_index::text;
+use crate::java_libraries::Libraries;
 use crate::java_navigation::is_in_java_lang;
 use crate::java_navigation::look_into_jdk;
 use crate::java_search::Scope;
@@ -173,6 +174,7 @@ pub(crate) fn with_index<T: Send>(source: &str, read: impl FnOnce(&mut Index, Fi
         unsaved: HashMap::from_iter([(PATH.to_string(), source.to_string())]),
         dependencies: HashMap::default(),
         library: std::sync::Arc::new(|_| None),
+        archived: Libraries::default(),
     };
     with_deep_stack(|| {
         let mut index = Index::new(&sources);

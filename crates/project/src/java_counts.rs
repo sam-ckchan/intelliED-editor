@@ -33,6 +33,7 @@ use crate::java_index::Ty;
 use crate::java_index::Type;
 use crate::java_index::TypeId;
 use crate::java_index::node_at;
+use crate::java_libraries::Libraries;
 use crate::java_search::Effort;
 use crate::java_search::JavaQuery;
 use crate::java_search::Place;
@@ -91,7 +92,7 @@ impl Count {
 }
 
 /// Stops a search when nothing waits for its result any more.
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -100,8 +101,8 @@ impl Drop for StopOnDrop {
 }
 
 impl Project {
-    /// The usages and relations of the classes, methods and fields in a Java file of the project, `None`
-    /// for other files. Dropping the task stops the search.
+    /// The usages and relations of the classes, methods and fields in a Java file, `None` for other files. In a
+    /// library only the relations. Dropping the task stops the search.
     pub fn java_declaration_marks(
         &self,
         buffer: &Entity<Buffer>,
@@ -118,7 +119,7 @@ impl Project {
             let (query, snapshot) = this.read_with(cx, |project, cx| {
                 let snapshot = buffer.read(cx).snapshot();
                 (
-                    project.java_query(&buffer, Anchor::min_for_buffer(snapshot.buffer_id()), Scope::Project, cx),
+                    project.java_query(&buffer, Anchor::min_for_buffer(snapshot.buffer_id()), Scope::Everywhere, cx),
                     snapshot,
                 )
             })?;
@@ -129,7 +130,12 @@ impl Project {
             let _stop = StopOnDrop(effort.stopped.clone());
             cx.background_spawn(async move {
                 with_deep_stack(|| {
-                    let (counts, relations) = marks(&JavaQuery { effort, ..query() }).unwrap_or_default();
+                    let query = JavaQuery { effort, ..query() };
+                    let (counts, relations) = if query.is_in_project(&query.path) {
+                        marks(&query).unwrap_or_default()
+                    } else {
+                        (Vec::new(), library_marks(query).unwrap_or_default())
+                    };
                     let anchored =
                         |name: Range<usize>| snapshot.anchor_after(name.start)..snapshot.anchor_before(name.end);
                     let count = |count: Count| UsageCount { text: count.text(), name: anchored(count.name) };
@@ -159,7 +165,9 @@ enum DeclaredKind {
     Field,
 }
 
-type Marks = (Vec<Count>, Vec<(Range<usize>, Relation)>);
+type Icons = Vec<(Range<usize>, Relation)>;
+
+type Marks = (Vec<Count>, Icons);
 
 fn marks(query: &JavaQuery) -> Option<Marks> {
     let path = query.path.to_string_lossy().into_owned();
@@ -168,6 +176,7 @@ fn marks(query: &JavaQuery) -> Option<Marks> {
         unsaved: read(query, &query.path).map(|source| (path.clone(), source)).into_iter().collect(),
         dependencies: HashMap::default(),
         library: query.library.clone(),
+        archived: Libraries::default(),
     };
     let mut index = Index::new(&alone);
     let file = index.load(&path, true)?;
@@ -199,8 +208,20 @@ fn marks(query: &JavaQuery) -> Option<Marks> {
     Some((counts.collect(), relations))
 }
 
+/// The relations of a library's file, to the project and the libraries that it uses.
+fn library_marks(mut query: JavaQuery) -> Option<Icons> {
+    let path = query.path.clone();
+    let archived = query.add_library(&path);
+    let mut scan = scan(&query, &HashSet::default());
+    scan.sources.archived = archived;
+    let mut index = Index::new(&scan.sources);
+    index.into_libraries = true;
+    let file = index.load(&path.to_string_lossy(), true)?;
+    Some(relations(&mut index, &scan, &mut Heirs::default(), file))
+}
+
 /// Of the types and methods of `file`, also those in anonymous classes.
-fn relations(index: &mut Index, scan: &Scan, heirs: &mut Heirs, file: FileId) -> Vec<(Range<usize>, Relation)> {
+fn relations(index: &mut Index, scan: &Scan, heirs: &mut Heirs, file: FileId) -> Icons {
     let mut found = Vec::new();
     for owner in index.files[file].types.clone() {
         let ty = index.types[owner].clone();
@@ -310,6 +331,7 @@ fn has_library_supertype(index: &mut Index, id: TypeId) -> bool {
 mod tests {
     use super::*;
     use crate::java_search::tests::project;
+    use crate::java_search::tests::project_with_library;
 
     /// `name text` for every declaration in the file with a `^`; `-` stands for no text.
     fn texts(files: &[(&str, &str)]) -> Vec<String> {
@@ -317,6 +339,29 @@ mod tests {
         let source = read(&query, &query.path).unwrap();
         let line = |count: &Count| format!("{} {}", &source[count.name.clone()], count.text().unwrap_or("-".into()));
         marks(&query).unwrap().0.iter().map(line).collect()
+    }
+
+    #[test]
+    fn test_icons_of_a_library() {
+        let in_project = [("src/main/java/b/B.java", "package b; class ^B implements org.a.Shape { }")];
+        let shape = "package org.a; public interface Shape { int area(); }";
+        let dot = "package org.a; class Dot implements Shape { public int area() { return 0; } }";
+        let files = [("org/a/Shape.java", shape), ("org/a/Dot.java", dot)];
+        for (path, source, expected) in [
+            (files[0].0, shape, ["Shape: 2 implementations", "area: Implemented in Dot"]),
+            (files[1].0, dot, ["area: Implements area in Shape"].repeat(2).try_into().unwrap()),
+        ] {
+            let (_directory, mut query) = project_with_library(&in_project, &files).unwrap();
+            query.path = query.maven.source(path).unwrap();
+            assert!(!query.is_in_project(&query.path));
+            let line =
+                |(name, relation): &(Range<usize>, Relation)| format!("{}: {}", &source[name.clone()], relation.text);
+            let mut found: Vec<_> = library_marks(query).unwrap().iter().map(line).collect();
+            found.dedup();
+            let mut expected = expected.to_vec();
+            expected.dedup();
+            assert_eq!(found, expected);
+        }
     }
 
     /// The texts of the icons in the file with a `^`, with the names that they are beside.

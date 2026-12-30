@@ -7,13 +7,16 @@ use std::ops::Range;
 use anyhow::Result;
 use gpui::AnyElement;
 use gpui::Task;
-use gpui::TaskExt as _;
+use gpui::WeakEntity;
 use multi_buffer::MultiBufferSnapshot;
+use project::References;
 use project::java_implementations::Direction;
 use project::java_implementations::Relation;
 use ui::ButtonLike;
 use ui::Tooltip;
 use ui::prelude::*;
+use util::ResultExt as _;
+use workspace::Workspace;
 
 use crate::Anchor;
 use crate::DisplayPoint;
@@ -117,47 +120,72 @@ impl Editor {
             .tooltip(Tooltip::text(relation.text.clone()))
             .on_click(cx.listener(move |editor, _, window, cx| {
                 window.focus(&editor.focus_handle, cx);
-                if let Some(opened) = editor.go_to_related(position, direction, window, cx) {
-                    opened.detach_and_log_err(cx);
-                }
+                editor.go_to_related(position, direction, window, cx);
             }))
             .into_any_element()
     }
 
     /// Goes to what implements or overrides the name at `position`, or to what it implements or
-    /// overrides. `None` where that isn't shown.
+    /// overrides. Another search, Escape or closing the editor stops it. `false` where that isn't shown.
     pub(crate) fn go_to_related(
-        &self,
+        &mut self,
         position: Anchor,
         direction: Direction,
         window: &Window,
         cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((buffer, position)) = self.semantics_position(position, cx) else {
+            return false;
+        };
+        let related = self.semantics_provider.as_ref().and_then(|it| it.related(&buffer, position, direction, cx));
+        let Some((related, workspace)) = related.zip(self.workspace()) else {
+            return false;
+        };
+        let workspace = workspace.downgrade();
+        self.related_search = Some(cx.spawn_in(window, async move |editor, cx| {
+            let found = related.await;
+            let opened = editor
+                .update_in(cx, |editor, window, cx| editor.show_related(found, direction, &workspace, window, cx));
+            if let Ok(Some(opened)) = opened {
+                opened.await.log_err();
+            }
+            editor.update(cx, |editor, _| editor.related_search = None).ok();
+        }));
+        true
+    }
+
+    fn show_related(
+        &mut self,
+        found: Result<References>,
+        direction: Direction,
+        workspace: &WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Task<Result<Navigated>>> {
-        let (buffer, position) = self.semantics_position(position, cx)?;
-        let related = self.semantics_provider.as_ref()?.related(&buffer, position, direction, cx)?;
-        let workspace = self.workspace()?.downgrade();
-        Some(cx.spawn_in(window, async move |editor, cx| {
-            let mut found = match related.await {
-                Ok(found) => found,
-                Err(error) => {
-                    cx.update(|_, cx| show_message(error.to_string(), &workspace, cx))?;
-                    return Ok(Navigated::No);
-                }
-            };
-            let only = if found.unsure.is_empty() && found.usages.len() == 1 { found.usages.pop() } else { None };
-            let opened = editor.update_in(cx, |editor, window, cx| match only {
-                Some(only) => editor.open_location(only.location, false, window, cx),
-                None => {
-                    let kind = match direction {
-                        Direction::Down => ListKind::Implementations,
-                        Direction::Up => ListKind::Overridden,
-                    };
-                    Self::open_list(found, kind, window, cx);
-                    Task::ready(Ok(Navigated::Yes))
-                }
-            })?;
-            opened.await
-        }))
+        let mut found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                show_message(error.to_string(), workspace, cx);
+                return None;
+            }
+        };
+        if found.is_cut_off {
+            let count = found.usages.len() + found.unsure.len();
+            show_message(
+                format!("There are more than these {count}. Not all libraries were looked through"),
+                workspace,
+                cx,
+            );
+        }
+        if found.unsure.is_empty() && found.usages.len() == 1 {
+            return found.usages.pop().map(|only| self.open_location(only.location, false, window, cx));
+        }
+        let kind = match direction {
+            Direction::Down => ListKind::Implementations,
+            Direction::Up => ListKind::Overridden,
+        };
+        Self::open_list(found, kind, window, cx);
+        None
     }
 }
 

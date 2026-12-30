@@ -934,9 +934,9 @@ impl Editor {
         let position = self.selections.newest_anchor().head();
         let buffer = self.semantics_position(position, cx).map(|(buffer, _)| buffer);
         if buffer.is_some_and(|buffer| Project::is_java(&buffer, cx))
-            && let Some(related) = self.go_to_related(position, RelationDirection::Down, window, cx)
+            && self.go_to_related(position, RelationDirection::Down, window, cx)
         {
-            return related;
+            return Task::ready(Ok(Navigated::Yes));
         }
         self.go_to_definition_of_kind(GotoDefinitionKind::Implementation, false, window, cx)
     }

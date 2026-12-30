@@ -186,6 +186,12 @@ impl Editor {
         let Some(file) = buffer.and_then(|buffer| buffer.read(cx).file().cloned()) else {
             return;
         };
+        // The icons of a library take a search through all libraries, so they wait until it is opened again.
+        let worktree_of_file =
+            self.project.as_ref().and_then(|it| it.read(cx).worktree_for_id(file.worktree_id(cx), cx));
+        if worktree_of_file.is_some_and(|it| !it.read(cx).is_visible()) {
+            return;
+        }
         // This file is counted from what the editor shows, which has its own event.
         let is_own = |path: &RelPath| file.worktree_id(cx) == worktree && file.path().as_ref() == path;
         if changes.iter().any(|(path, _, change)| may_change_counts(path, *change) && !is_own(path)) {
