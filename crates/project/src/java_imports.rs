@@ -31,6 +31,7 @@ use crate::java_index::kids;
 use crate::java_index::text;
 use crate::java_navigation::is_in_java_lang;
 use crate::java_navigation::look_into_jdk;
+use crate::java_search::Scope;
 use crate::java_search::package_of;
 use crate::java_search::with_deep_stack;
 
@@ -323,7 +324,7 @@ impl Project {
         position: Anchor,
         cx: &App,
     ) -> Task<Result<Vec<FoundClass>>> {
-        let query = self.java_source(buffer, cx).and_then(|_| self.java_query(buffer, position, false, cx));
+        let query = self.java_source(buffer, cx).and_then(|_| self.java_query(buffer, position, Scope::Project, cx));
         cx.background_spawn(async move {
             let Some(query) = query else { return Ok(Vec::new()) };
             look_into_jdk();

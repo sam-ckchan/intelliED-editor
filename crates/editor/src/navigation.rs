@@ -141,6 +141,7 @@ use super::find_url_from_range;
 use super::future;
 use super::hover_links;
 use super::movement;
+use super::references::NOTHING_HERE;
 use super::references::PlacesApart;
 use super::references::by_buffer;
 use super::references::show_message;
@@ -1196,22 +1197,18 @@ impl Editor {
         let head_anchor = multi_buffer_snapshot
             .anchor_at(head, if head < selection_offset.tail() { Bias::Right } else { Bias::Left });
 
-        match self
-            .find_all_references_task_sources
-            .binary_search_by(|anchor| anchor.cmp(&head_anchor, &multi_buffer_snapshot))
-        {
-            Ok(_) => {
-                log::info!("Ignoring repeated FindAllReferences invocation with the position of already running task");
-                return None;
-            }
-            Err(i) => {
-                self.find_all_references_task_sources.insert(i, head_anchor);
-            }
-        }
-
-        let (buffer, head) = self.semantics_position(head, cx)?;
+        let sources = &self.find_all_references_task_sources;
+        let Err(place) = sources.binary_search_by(|anchor| anchor.cmp(&head_anchor, &multi_buffer_snapshot)) else {
+            log::info!("Ignoring repeated FindAllReferences invocation with the position of already running task");
+            return None;
+        };
         let workspace = self.workspace()?;
-        let references = self.semantics_provider.clone()?.references(&buffer, head, cx)?;
+        let Some((buffer, head, references)) = self.references_at(head, cx) else {
+            show_message(NOTHING_HERE.to_string(), &workspace.downgrade(), cx);
+            return None;
+        };
+        self.find_all_references_task_sources.insert(place, head_anchor);
+
         Some(cx.spawn_in(window, async move |editor, cx| {
             let _cleanup = cx.on_drop(&editor, move |editor, cx| {
                 let multi_buffer_snapshot = editor.buffer.read(cx).snapshot(cx);
@@ -1225,7 +1222,10 @@ impl Editor {
 
             let found = match references.await {
                 Ok(Some(references)) => references,
-                Ok(None) => return anyhow::Ok(Navigated::No),
+                Ok(None) => {
+                    cx.update(|_, cx| show_message(NOTHING_HERE.to_string(), &workspace.downgrade(), cx))?;
+                    return anyhow::Ok(Navigated::No);
+                }
                 Err(error) => {
                     cx.update(|_, cx| show_message(error.to_string(), &workspace.downgrade(), cx))?;
                     return Err(error);

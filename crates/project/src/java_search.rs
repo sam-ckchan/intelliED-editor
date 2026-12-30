@@ -42,6 +42,8 @@ use crate::java_index::node_at;
 use crate::java_index::read_source;
 use crate::java_maven::MavenSources;
 use crate::java_navigation::library_sources;
+use crate::java_navigation::modules_in;
+use crate::java_navigation::sibling_repository;
 use crate::java_usage_kinds::usage_kind;
 
 /// The resolver follows an expression's structure, which nests deeply in long call chains. The
@@ -72,6 +74,16 @@ impl Effort {
 
 const BUILD_FOLDERS: [&str; 4] = ["build", "out", "target", "node_modules"];
 
+/// The files that names are asked about in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Project,
+    /// Also those of a repository next to the project. It is searched together with the project then.
+    Repositories,
+    /// Also those of the JDK and of libraries, which aren't searched.
+    Everywhere,
+}
+
 /// What a search reads.
 pub(crate) struct JavaQuery {
     pub(crate) path: PathBuf,
@@ -87,6 +99,17 @@ pub(crate) struct JavaQuery {
     /// Only for going to definitions: reading libraries as well would slow a search down.
     pub(crate) maven: Arc<MavenSources>,
     pub(crate) effort: Effort,
+}
+
+impl JavaQuery {
+    fn add_repository(&mut self, repository: PathBuf) {
+        for folder in modules_in(&repository) {
+            self.files.extend(files_below(&folder.join("src")).into_iter().filter(|path| has_extension(path, "java")));
+            let build_files = ["build.gradle", "build.gradle.kts"].map(|name| folder.join(name));
+            self.gradle_files.extend(build_files.into_iter().filter(|path| path.is_file()));
+        }
+        self.roots.push(repository);
+    }
 }
 
 /// The name at the caret.
@@ -164,13 +187,13 @@ impl Project {
         buffer.read(cx).language().is_some_and(|language| language.name().as_ref() == "Java")
     }
 
-    /// `None` for a file outside the project's folders. The query is made on the thread that uses it, as
+    /// `None` for a file outside of `scope`. The query is made on the thread that uses it, as
     /// going through all files takes a while.
     pub(crate) fn java_query(
         &self,
         buffer: &Entity<Buffer>,
         position: Anchor,
-        in_libraries: bool,
+        scope: Scope,
         cx: &App,
     ) -> Option<impl FnOnce() -> JavaQuery + Send + use<>> {
         let path_of = |buffer: &Buffer| {
@@ -179,14 +202,17 @@ impl Project {
         };
         let worktrees: Vec<_> = self.visible_worktrees(cx).map(|worktree| worktree.read(cx).snapshot()).collect();
         let roots: Vec<PathBuf> = worktrees.iter().map(|worktree| worktree.abs_path().to_path_buf()).collect();
-        let is_searched = |path: &PathBuf| in_libraries || roots.iter().any(|root| path.starts_with(root));
-        let path = path_of(buffer.read(cx)).filter(is_searched)?;
+        let path = path_of(buffer.read(cx))?;
+        let repository = if scope == Scope::Repositories { searched_repository(&roots, &path) } else { None };
+        if scope != Scope::Everywhere && repository.is_none() && !roots.iter().any(|root| path.starts_with(root)) {
+            return None;
+        }
         let offset = position.to_offset(&buffer.read(cx).snapshot());
         let open = self.buffer_store.read(cx).buffers();
         let unsaved = open.filter(|open| open == buffer || open.read(cx).is_dirty() || open.read(cx).has_conflict());
         let unsaved = unsaved.map(|open| open.read(cx));
         let unsaved = unsaved.filter_map(|open| Some((path_of(open)?, open.text())));
-        let unsaved = unsaved.filter(|(path, _)| path.extension().is_some_and(|extension| extension == "java"));
+        let unsaved = unsaved.filter(|(path, _)| has_extension(path, "java"));
         let unsaved = unsaved.collect();
         Some(move || {
             let mut files = Vec::new();
@@ -209,13 +235,18 @@ impl Project {
                     }
                 }
             }
-            if !files.contains(&path) {
+            if repository.is_none() && !files.contains(&path) {
                 files.push(path.clone());
             }
             let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
-            let library = library_sources(parents, roots.clone());
+            let library = library_sources(parents, roots.iter().chain(&repository).cloned().collect());
             let maven = Arc::new(MavenSources::new(roots.clone(), gradle_files.clone()));
-            JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, maven, effort: Effort::default() }
+            let effort = Effort::default();
+            let mut query = JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, maven, effort };
+            if let Some(repository) = repository {
+                query.add_repository(repository);
+            }
+            query
         })
     }
 
@@ -364,6 +395,17 @@ pub(crate) fn directory(path: &str) -> &str {
 }
 
 // ---- reading the project
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension().is_some_and(|it| it == extension)
+}
+
+/// The repository next to one of `roots` that `file` is a source of, if it is where libraries are looked for.
+fn searched_repository(roots: &[PathBuf], file: &Path) -> Option<PathBuf> {
+    let repository = sibling_repository(roots, file)?;
+    let mut folders = file.strip_prefix(&repository).ok()?.components().take(2);
+    folders.any(|folder| folder.as_os_str() == "src").then_some(repository)
+}
 
 /// The files in a folder that the project hasn't looked into yet: a deep one, outside of git.
 #[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
@@ -775,6 +817,62 @@ pub(crate) mod tests {
         found.sort();
         assert_eq!(found, ["a/B.java", "a/b/A.java"].map(|path| directory.path().join(path)));
         Ok(())
+    }
+
+    /// A project next to a repository, asked about what `^` in the repository is in front of.
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    pub(crate) fn project_and_repository(
+        in_project: &[(&str, &str)],
+        in_repository: &[(&str, &str)],
+    ) -> Result<(tempfile::TempDir, JavaQuery)> {
+        let (directory, mut query) =
+            project(&[in_project, &[("src/main/java/Caret.java", "class ^Caret {}")]].concat())?;
+        let repository = directory.path().join("repository");
+        for (path, source) in in_repository {
+            let path = repository.join(path);
+            std::fs::create_dir_all(path.parent().context("it has one")?)?;
+            std::fs::write(&path, source.replacen('^', "", 1))?;
+            if let Some(at) = source.find('^') {
+                (query.path, query.offset) = (path, at);
+            }
+        }
+        query.add_repository(repository);
+        Ok((directory, query))
+    }
+
+    #[test]
+    fn test_add_repository() -> Result<()> {
+        let files = [
+            ("src/main/java/A.java", "class ^A {}"),
+            ("one/src/test/java/B.java", ""),
+            ("one/src/main/resources/b.txt", ""),
+            ("one/build.gradle.kts", ""),
+            ("one/build/C.java", ""),
+            ("one/two/src/main/java/D.java", ""),
+            (".git/src/E.java", ""),
+        ];
+        let (directory, query) = project_and_repository(&[], &files)?;
+        let repository = directory.path().join("repository");
+        let of_repository = |paths: &[PathBuf]| {
+            let paths = paths.iter().filter_map(|path| path.strip_prefix(&repository).ok());
+            paths.map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(of_repository(&query.files), ["src/main/java/A.java", "one/src/test/java/B.java"]);
+        assert_eq!(of_repository(&query.gradle_files), ["one/build.gradle.kts"]);
+        assert_eq!(query.roots, [directory.path().join("project"), repository.clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_searched_repository() {
+        let roots = [PathBuf::from("/a/project")];
+        let repository = |file: &str| searched_repository(&roots, Path::new(file));
+        assert_eq!(repository("/a/core/src/main/java/A.java"), Some("/a/core".into()));
+        assert_eq!(repository("/a/core/module/src/test/java/A.java"), Some("/a/core".into()));
+        assert_eq!(repository("/a/project/src/main/java/A.java"), None);
+        // Not where the sources of libraries are looked for, so it may be any large folder.
+        assert_eq!(repository("/a/downloads/x/y/src/A.java"), None);
+        assert_eq!(repository("/b/core/src/main/java/A.java"), None);
     }
 
     #[test]

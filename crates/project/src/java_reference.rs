@@ -30,6 +30,7 @@ use crate::java_index::field;
 use crate::java_index::node_at;
 use crate::java_index::text;
 use crate::java_search::JavaQuery;
+use crate::java_search::Scope;
 use crate::java_search::name_at_caret;
 use crate::java_search::with_deep_stack;
 use crate::java_usages::Undeclared;
@@ -54,7 +55,8 @@ impl Project {
         position: Anchor,
         cx: &Context<Self>,
     ) -> Task<Result<Option<String>>> {
-        let query = Self::is_java(buffer, cx).then(|| self.java_query(buffer, position, true, cx)).flatten();
+        let query =
+            Self::is_java(buffer, cx).then(|| self.java_query(buffer, position, Scope::Everywhere, cx)).flatten();
         match query {
             Some(query) => cx.background_spawn(async move { with_deep_stack(|| reference(&query())) }),
             None => Task::ready(Ok(None)),

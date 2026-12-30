@@ -46,6 +46,7 @@ use crate::java_search::JavaQuery;
 use crate::java_search::NameAtCaret;
 use crate::java_search::Role;
 use crate::java_search::Scan;
+use crate::java_search::Scope;
 use crate::java_search::SymbolKind;
 use crate::java_search::belongs;
 use crate::java_search::name_at;
@@ -92,7 +93,7 @@ impl Project {
         only_here: bool,
         cx: &Context<Self>,
     ) -> Task<Result<()>> {
-        let Some(query) = self.java_query(&buffer, position, false, cx) else {
+        let Some(query) = self.java_query(&buffer, position, Scope::Project, cx) else {
             return Task::ready(Err(anyhow!("Only files of the project can be changed")));
         };
         let version = buffer.read(cx).version();

@@ -42,6 +42,7 @@ use crate::java_search::JavaQuery;
 use crate::java_search::Place;
 use crate::java_search::Role;
 use crate::java_search::Scan;
+use crate::java_search::Scope;
 use crate::java_search::SymbolKind;
 use crate::java_search::accessor;
 use crate::java_search::belongs;
@@ -133,7 +134,7 @@ impl Project {
         cx: &Context<Self>,
     ) -> Task<Option<Vec<Location>>> {
         let position = buffer.read(cx).anchor_before(position);
-        let Some(query) = self.java_query(buffer, position, true, cx) else {
+        let Some(query) = self.java_query(buffer, position, Scope::Everywhere, cx) else {
             return Task::ready(None);
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| declarations(&query())) });
@@ -162,13 +163,12 @@ impl Project {
         cx: &Context<Self>,
     ) -> Task<Result<Option<References>>> {
         let position = buffer.read(cx).anchor_before(position);
-        let Some(query) = self.java_query(buffer, position, false, cx) else {
-            let query = self.java_query(buffer, position, true, cx);
+        let Some(query) = self.java_query(buffer, position, Scope::Repositories, cx) else {
+            let query = self.java_query(buffer, position, Scope::Everywhere, cx);
             return cx.background_spawn(async move {
-                if let Some(query) = query {
-                    with_deep_stack(|| declarations(&query()))?;
-                }
-                bail!("Usages are only found for names in files of the project")
+                let query = query.context("This text isn't in a file")?;
+                let (name, _) = with_deep_stack(|| declarations(&query()))?;
+                bail!(not_searched(&name))
             });
         };
         let found = cx.background_spawn(async move {
@@ -188,6 +188,12 @@ impl Project {
             };
             let mut opened: [Vec<Location>; 4] = Default::default();
             let places = [declared(declaration), declared(initial_value), usages.0, unsure.0];
+            // Files of the repository open as a library, which can't be changed.
+            this.update(cx, |project, cx| {
+                for (path, _) in places.iter().flatten() {
+                    project.register_java_library(path, cx);
+                }
+            })?;
             for (places, opened) in places.into_iter().zip(&mut opened) {
                 for (buffer, ranges) in Self::open_java_places(&this, places, &names, cx).await? {
                     opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }));
@@ -206,6 +212,14 @@ impl Project {
             }))
         })
     }
+}
+
+/// Why the usages of a name in the JDK, a Maven library or any other file aren't found.
+fn not_searched(name: &str) -> String {
+    format!(
+        "Usages of {name} can't be looked up here. That works in files of the project and of repositories next to it, \
+         not in the JDK or Maven libraries"
+    )
 }
 
 /// The declarations that the name at the caret certainly means, also in libraries.
@@ -560,6 +574,7 @@ mod tests {
     use crate::java_maven::tests::add_jar_with;
     use crate::java_search::short;
     use crate::java_search::tests::project;
+    use crate::java_search::tests::project_and_repository;
 
     struct Lines {
         /// `File.java:line`, once for every usage.
@@ -569,9 +584,13 @@ mod tests {
     }
 
     /// Finds the usages of what `^` is in front of.
-    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
     fn usages(files: &[(&str, &str)]) -> Result<Lines> {
         let (_directory, query) = project(files)?;
+        usages_of(&query)
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    fn usages_of(query: &JavaQuery) -> Result<Lines> {
         let line = |path: &str, at: usize| {
             let source = std::fs::read_to_string(path).unwrap();
             format!("{}:{}", short(path), source[..at].matches('\n').count() + 1)
@@ -580,7 +599,7 @@ mod tests {
             let all = found.iter().flat_map(|(path, ranges)| ranges.iter().map(move |range| (path, range.start)));
             all.map(|(path, at)| line(&path.to_string_lossy(), at)).collect()
         };
-        let found = find(&query)?;
+        let found = find(query)?;
         Ok(Lines {
             usages: lines(found.usages.0),
             unsure: lines(found.unsure.0),
@@ -593,6 +612,52 @@ mod tests {
         let found = usages(&[("src/main/java/A.java", source)]).unwrap();
         assert!(found.unsure.is_empty());
         found.usages.iter().map(|line| line.split(':').nth(1).unwrap().parse().unwrap()).collect()
+    }
+
+    const LIBRARY: [(&str, &str); 2] = [
+        (
+            "core/src/main/java/core/QueryImpl.java",
+            "package core;\nclass QueryImpl<T> implements Query<T> {\n  public Query<T> skip(int n) { return this; }\n  void run() { skip(1); }\n}",
+        ),
+        (
+            "core/src/test/java/core/QueryTest.java",
+            "package core;\nclass QueryTest {\n  void test(Query<String> q) { q.skip(2); }\n}",
+        ),
+    ];
+
+    #[test]
+    fn test_usages_from_a_repository_next_to_the_project() -> Result<()> {
+        let query = (
+            "core/src/main/java/core/Query.java",
+            "package core;\npublic interface Query<T> {\n  Query<T> ^skip(int n);\n}",
+        );
+        let user = (
+            "app/src/main/java/app/User.java",
+            "package app;\nimport core.Query;\nclass User {\n  void a(Query<User> q) { q.skip(3).skip(4); }\n  int skip(int n) { return skip(n); }\n}",
+        );
+        let (_directory, query) = project_and_repository(&[user], &[&LIBRARY[..], &[query]].concat())?;
+        let found = usages_of(&query)?;
+        assert_eq!(found.usages, ["User.java:4", "User.java:4", "QueryTest.java:3"]);
+        assert!(found.unsure.is_empty());
+        assert_eq!(found.declaration, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_usages_from_a_usage_in_a_repository() -> Result<()> {
+        let query = (
+            "core/src/main/java/core/Query.java",
+            "package core;\npublic interface Query<T> { Query<T> skip(int n); }",
+        );
+        let caret = ("core/src/main/java/core/All.java", "package core;\nclass All { ^Query<String> all; }");
+        let (_directory, query) = project_and_repository(&[], &[&LIBRARY[..], &[query, caret]].concat())?;
+        assert_eq!(usages_of(&query)?.declaration.as_deref(), Some("Query.java:2"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_not_searched() {
+        assert!(not_searched("size").starts_with("Usages of size can't be looked up here"));
     }
 
     fn error(files: &[(&str, &str)]) -> String {

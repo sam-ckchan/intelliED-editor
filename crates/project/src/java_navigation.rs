@@ -36,6 +36,7 @@ use crate::java_index::Library;
 use crate::java_index::is_declared_name;
 use crate::java_maven::MavenSources;
 use crate::java_maven::maven_library;
+use crate::java_search::Scope;
 
 /// What a click on a name in Java source refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -741,17 +742,24 @@ fn find_in_siblings(parents: &[PathBuf], skip: &[PathBuf], relative: &str) -> Ve
     found
 }
 
+#[allow(clippy::disallowed_methods, reason = "running on a background thread, so blocking is fine")]
+fn visible_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok().into_iter().flatten().flatten();
+    let visible = entries.filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'));
+    let mut visible: Vec<_> = visible.map(|entry| entry.path()).collect();
+    visible.sort();
+    visible
+}
+
+/// Where a repository can have a `src` folder: in its own folder and in those of its modules.
+pub(crate) fn modules_in(repository: &Path) -> Vec<PathBuf> {
+    [vec![repository.to_path_buf()], visible_in(repository)].concat()
+}
+
 /// `src/main/java` of every module of the repositories in `parents`.
 fn sibling_source_roots(parents: &[PathBuf], skip: &[PathBuf]) -> Vec<PathBuf> {
-    let folders = |parent: &PathBuf| {
-        let entries = std::fs::read_dir(parent).ok().into_iter().flatten().flatten();
-        let visible = entries.filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'));
-        let mut folders: Vec<_> = visible.map(|entry| entry.path()).collect();
-        folders.sort();
-        folders
-    };
-    let siblings = parents.iter().flat_map(folders).filter(|sibling| !skip.contains(sibling));
-    let modules = siblings.flat_map(|sibling| [vec![sibling.clone()], folders(&sibling)].concat());
+    let siblings = parents.iter().flat_map(|parent| visible_in(parent)).filter(|sibling| !skip.contains(sibling));
+    let modules = siblings.flat_map(|sibling| modules_in(&sibling));
     modules.map(|module| module.join("src/main/java")).filter(|root| root.is_dir()).collect()
 }
 
@@ -833,10 +841,7 @@ impl Project {
     pub(crate) fn register_java_library(&self, file: &Path, cx: &Context<Self>) {
         let roots: Vec<PathBuf> =
             self.visible_worktrees(cx).map(|worktree| worktree.read(cx).abs_path().to_path_buf()).collect();
-        if !file.starts_with(jdk_sources_dir())
-            && maven_library(file).is_none()
-            && let Some(repo) = sibling_repository(&roots, file)
-        {
+        if let Some(repo) = sibling_repository(&roots, file) {
             let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
             register_library(&repo, file, &catalogs, cx);
         }
@@ -913,7 +918,7 @@ impl Project {
         let parents: Vec<PathBuf> = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
         let catalogs: Vec<PathBuf> = roots.iter().map(|root| root.join("gradle/libs.versions.toml")).collect();
 
-        let query = self.java_query(buffer, snapshot.anchor_before(position), true, cx);
+        let query = self.java_query(buffer, snapshot.anchor_before(position), Scope::Everywhere, cx);
 
         cx.spawn(async move |this, cx| {
             let maven = cx.background_spawn(async move { query.map(|query| query().maven) }).await;
@@ -1075,9 +1080,11 @@ fn register_library(repo: &Path, file: &Path, catalogs: &[PathBuf], cx: &Context
     check_version(repo, file, catalogs, cx);
 }
 
-/// The folder next to one of `roots` that has `file`, if that isn't one of them itself.
-fn sibling_repository(roots: &[PathBuf], file: &Path) -> Option<PathBuf> {
-    if roots.iter().any(|root| file.starts_with(root)) {
+/// The folder next to one of `roots` that has `file`, if that isn't one of them itself. Classes taken out of
+/// libraries aren't in any.
+pub(crate) fn sibling_repository(roots: &[PathBuf], file: &Path) -> Option<PathBuf> {
+    let is_taken_out = file.starts_with(jdk_sources_dir()) || maven_library(file).is_some();
+    if is_taken_out || roots.iter().any(|root| file.starts_with(root)) {
         return None;
     }
     roots.iter().filter_map(|root| root.parent()).find_map(|parent| {

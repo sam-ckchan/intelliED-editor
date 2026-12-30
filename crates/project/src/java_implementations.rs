@@ -28,6 +28,7 @@ use crate::java_index::has_mod;
 use crate::java_index::node_at;
 use crate::java_search::JavaQuery;
 use crate::java_search::Scan;
+use crate::java_search::Scope;
 use crate::java_search::SymbolKind;
 use crate::java_search::name_at_caret;
 use crate::java_search::scan;
@@ -91,7 +92,7 @@ impl Project {
         direction: Direction,
         cx: &Context<Self>,
     ) -> Task<Result<References>> {
-        let Some(query) = self.java_query(buffer, position, false, cx) else {
+        let Some(query) = self.java_query(buffer, position, Scope::Project, cx) else {
             return Task::ready(Err(anyhow!("Implementations are only found for names in files of the project")));
         };
         let found = cx.background_spawn(async move { with_deep_stack(|| find(&query(), direction)) });

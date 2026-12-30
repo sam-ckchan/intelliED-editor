@@ -57,6 +57,7 @@ use crate::java_inline::member_around;
 use crate::java_inline::names_in;
 use crate::java_inline::peeled;
 use crate::java_search::JavaQuery;
+use crate::java_search::Scope;
 use crate::java_search::check_name;
 use crate::java_search::scan;
 use crate::java_search::with_deep_stack;
@@ -125,7 +126,8 @@ impl Project {
         cx: &Context<Self>,
     ) -> Task<Result<(TransactionId, Vec<Range<Anchor>>)>> {
         use language::ToOffset as _;
-        let Some(query) = self.java_source(&buffer, cx).and_then(|_| self.java_query(&buffer, range.start, false, cx))
+        let Some(query) =
+            self.java_source(&buffer, cx).and_then(|_| self.java_query(&buffer, range.start, Scope::Project, cx))
         else {
             return Task::ready(Err(anyhow!("Only files of the project can be changed")));
         };

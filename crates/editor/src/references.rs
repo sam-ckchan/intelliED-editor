@@ -117,15 +117,32 @@ fn contains(range: &Range<text::Anchor>, position: text::Anchor, buffer: &Buffer
 pub(crate) fn reference_to_copy(name: Result<Option<String>>, line: Option<String>) -> Result<String, String> {
     match name {
         Ok(name) => name.or(line).ok_or_else(|| "Not copied: this text isn't in a file".to_string()),
-        Err(error) => {
-            let why =
-                error.downcast_ref::<Undeclared>().map_or_else(|| error.to_string(), Undeclared::why_no_definition);
-            Err(format!("Not copied. {why}"))
-        }
+        Err(error) => Err(format!("Not copied. {}", why_nowhere(&error))),
     }
 }
 
+/// For a click or a search on something that isn't a name, or that nothing is known about.
+pub(crate) const NOTHING_HERE: &str = "There is nothing to go to here";
+
+/// Why a click on a name goes nowhere.
+fn why_nowhere(error: &anyhow::Error) -> String {
+    error.downcast_ref::<Undeclared>().map_or_else(|| error.to_string(), Undeclared::why_no_definition)
+}
+
+type Search = Task<Result<Option<References>>>;
+
 impl Editor {
+    /// Starts to look for the usages of the name at `position`, unless that isn't possible there.
+    pub(crate) fn references_at<T: multi_buffer::ToOffset + Copy>(
+        &self,
+        position: T,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<Buffer>, text::Anchor, Search)> {
+        let (buffer, position) = self.semantics_position(position, cx)?;
+        let references = self.semantics_provider.as_ref()?.references(&buffer, position, cx)?;
+        Some((buffer, position, references))
+    }
+
     /// Goes to the usages of what is declared at `position`.
     pub(crate) fn go_to_usages(
         &self,
@@ -133,26 +150,21 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Navigated>> {
-        let Some((buffer, position)) = self.semantics_position(position, cx) else {
+        let Some(workspace) = self.workspace().map(|workspace| workspace.downgrade()) else {
             return Task::ready(Ok(Navigated::No));
         };
-        let references = self.semantics_provider.as_ref().and_then(|it| it.references(&buffer, position, cx));
-        let (Some(references), Some(workspace)) = (references, self.workspace()) else {
+        let Some((buffer, position, references)) = self.references_at(position, cx) else {
+            show_message(NOTHING_HERE.to_string(), &workspace, cx);
             return Task::ready(Ok(Navigated::No));
         };
-        let workspace = workspace.downgrade();
         cx.spawn_in(window, async move |editor, cx| {
-            let references = references.await;
-            if let Err(error) = &references
-                && let Some(undeclared) = error.downcast_ref::<Undeclared>()
-            {
-                let message = undeclared.why_no_definition();
-                cx.update(|_, cx| show_message(message, &workspace, cx))?;
-                return Ok(Navigated::No);
-            }
-            // Anything else that can't be looked up is no reason to disturb: it was only clicked.
-            let Some(mut found) = references.log_err().flatten() else {
-                return Ok(Navigated::No);
+            let mut found = match references.await {
+                Ok(Some(found)) => found,
+                failed => {
+                    let why = failed.err().map_or_else(|| NOTHING_HERE.to_string(), |error| why_nowhere(&error));
+                    cx.update(|_, cx| show_message(why, &workspace, cx))?;
+                    return Ok(Navigated::No);
+                }
             };
             let opened = editor.update_in(cx, |editor, window, cx| {
                 // Language servers list the declaration too.
@@ -171,6 +183,8 @@ impl Editor {
                     Next::Nothing => {
                         if known {
                             show_no_usages(&buffer, position, found.called_by_library, &workspace, cx);
+                        } else {
+                            show_message(NOTHING_HERE.to_string(), &workspace, cx);
                         }
                         None
                     }
@@ -216,12 +230,18 @@ pub(crate) fn show_no_usages(
     let snapshot = buffer.read(cx).snapshot();
     let (range, _) = snapshot.surrounding_word(position, None);
     let name: String = snapshot.text_for_range(range).collect();
-    show_message(no_usages(&name, called_by_library), workspace, cx);
+    let library = workspace.upgrade().zip(snapshot.file()).and_then(|(workspace, file)| {
+        let worktree = workspace.read(cx).project().read(cx).worktree_for_id(file.worktree_id(cx), cx)?;
+        worktree.read(cx).library_name().cloned()
+    });
+    show_message(no_usages(&name, library.as_deref(), called_by_library), workspace, cx);
 }
 
-fn no_usages(name: &str, called_by_library: bool) -> String {
+/// `library`: the one that the name is in.
+fn no_usages(name: &str, library: Option<&str>, called_by_library: bool) -> String {
+    let library = library.map(|library| format!(" or in {library}")).unwrap_or_default();
     let more = if called_by_library { ". It overrides a method of a library, which may call it" } else { "" };
-    format!("{name} has no usages in the project{more}")
+    format!("{name} has no usages in the project{library}{more}")
 }
 
 pub(crate) fn show_message(message: String, workspace: &WeakEntity<Workspace>, cx: &mut App) {
@@ -249,8 +269,9 @@ mod tests {
 
     #[test]
     fn test_no_usages() {
-        assert_eq!(no_usages("a", false), "a has no usages in the project");
-        assert!(no_usages("run", true).ends_with("a library, which may call it"));
+        assert_eq!(no_usages("a", None, false), "a has no usages in the project");
+        assert_eq!(no_usages("a", Some("core"), false), "a has no usages in the project or in core");
+        assert!(no_usages("run", None, true).ends_with("a library, which may call it"));
     }
 
     #[test]

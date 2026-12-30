@@ -371,6 +371,9 @@
   - No usages is said in a toast, which adds when the method overrides a library's, as the library may call it.
   - Folders outside git that the project hasn't looked into yet are searched too, without build output. Files that git
     ignores are not.
+  - In a file of a repository next to the project (a local clone of a dependency) the `src` folders of that repository
+    and its modules are searched together with the project. They are only read, and nothing is kept. From a file of the
+    project, that repository isn't searched. Files of the JDK and Maven libraries have no usages; that is said.
 - Usage counts: "5 usages" in the style of an inlay hint at the end of the line that declares something, in the files
   of the project (`editor::usage_counts`). A click on it, plain or with cmd, does what cmd-click on the name does and
   leaves the caret alone. A number that may be wrong isn't shown:
@@ -405,6 +408,7 @@
   body, as it may be what runs.
 - Go to definition (cmd-click, `cmd-b`) on the name of a declaration goes to its usages, in every language: one is
   jumped to, several show in a list at the caret, none says so. A plain click only places the caret.
+  - No click ends in silence: whatever can't be looked up says why in a toast, also a click on something without a name.
 - External library sources (e.g. dependency crates) open as library worktrees,
   see "External libraries" in `project-panel.md`. Each language recognizes its
   own library paths through a `LibraryProvider` registered by the `languages`
@@ -487,6 +491,7 @@
     - Whenever a click opens a library whose version isn't certain by that, a toast names the version, the others and
       why. If the version that is used has no source jar, none of another version is opened: a toast names the library.
     - Only go to definition reads them. Usages, rename and inline treat Maven libraries as unknown, as before.
+  - What changes code (rename, inline, extract, imports) works in files of the project only.
   - The declaration inside the file comes from its outline, so the cursor lands
     on the type or member name. Buffers opened for this are parsed at once
     (they would otherwise defer parsing until shown).
