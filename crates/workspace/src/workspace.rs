@@ -1043,6 +1043,10 @@ impl Workspace {
                         this.update_history(cx);
                     }
                 }
+                project::Event::WorktreeOrderChanged => {
+                    this.update_window_title(window, cx);
+                    this.update_history(cx);
+                }
                 project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
                     this.remove_deleted_navigation_history(*worktree_id, changes, cx);
                     this.update_window_title(window, cx);
@@ -1282,6 +1286,10 @@ impl Workspace {
                 }
             }
 
+            if let Some(store) = cx.update(|cx| ProjectsStore::try_global(cx)) {
+                paths_to_open = store.in_known_order(paths_to_open);
+            }
+
             // Get project paths for all of the abs_paths
             let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> = Vec::with_capacity(paths_to_open.len());
 
@@ -1296,6 +1304,16 @@ impl Workspace {
                     project_paths.push((path, None));
                 }
             }
+
+            // The window opens on its first folder, whichever repository loads first.
+            cx.update(|cx| {
+                let project = project_handle.read(cx);
+                let git_store = project.git_store().clone();
+                let first = project.visible_worktrees(cx).next().map(|worktree| worktree.read(cx).id());
+                if let Some(first) = first {
+                    git_store.update(cx, |git_store, cx| git_store.set_active_worktree(first, cx));
+                }
+            });
 
             let window_to_replace = match open_mode {
                 OpenMode::NewWindow => None,
@@ -4272,12 +4290,63 @@ impl Workspace {
         cx.notify();
     }
 
-    fn update_history(&mut self, cx: &App) {
+    /// The folder marked as the main project, while the window has others too.
+    pub fn main_folder(&self, cx: &App) -> Option<PathBuf> {
+        let location = self.project_location(cx).filter(|location| location.paths.len() > 1)?;
+        ProjectsStore::try_global(cx)?.main_folder(&location).filter(|main| location.paths.contains(main))
+    }
+
+    /// Marks `folder` as the main project, for this set of folders: it is listed
+    /// first and is the active folder, now and whenever the window opens.
+    /// `None` removes the mark and leaves the order as it is.
+    pub fn set_main_folder(&mut self, folder: Option<WorktreeId>, cx: &mut Context<Self>) {
+        let (Some(location), Some(store)) = (self.project_location(cx), ProjectsStore::try_global(cx)) else {
+            return;
+        };
+        let project = self.project.read(cx);
+        let path = folder
+            .and_then(|folder| project.worktree_for_id(folder, cx))
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        let git_store = project.git_store().clone();
+        store.set_main_folder(&location, path, cx);
+        self.list_main_folder_first(cx);
+        if let Some(folder) = folder {
+            git_store.update(cx, |git_store, cx| git_store.set_active_worktree(folder, cx));
+        }
+        cx.notify();
+    }
+
+    fn list_main_folder_first(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main_folder(cx) else {
+            return;
+        };
+        self.project.update(cx, |project, cx| {
+            let folders: Vec<_> = project
+                .visible_worktrees(cx)
+                .map(|worktree| (worktree.read(cx).id(), *worktree.read(cx).abs_path() == *main))
+                .collect();
+            if let [(first, false), ..] = folders[..]
+                && let Some((main, _)) = folders.iter().find(|(_, is_main)| *is_main)
+            {
+                project.move_worktree(*main, first, cx).log_err();
+            }
+        });
+    }
+
+    fn update_history(&mut self, cx: &mut Context<Self>) {
         let Some(location) = self.project_location(cx) else {
             return;
         };
         if let Some(store) = ProjectsStore::try_global(cx) {
             store.record_recent(location.clone(), cx);
+            // Adding or removing another folder keeps the mark.
+            if let Some(previous) = self.recent_files_location.as_ref().filter(|previous| **previous != location)
+                && store.main_folder(&location).is_none()
+                && let Some(main) = store.main_folder(previous).filter(|main| location.paths.contains(main))
+            {
+                store.set_main_folder(&location, Some(main), cx);
+            }
+            self.list_main_folder_first(cx);
             if self.recent_files_location.as_ref() != Some(&location) {
                 append_recent_files(&mut self.recent_navigation_paths, store.recent_files(&location));
                 self.recent_files_location = Some(location);

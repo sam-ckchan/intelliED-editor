@@ -136,7 +136,7 @@ enum ProjectPickerStyle {
     Popover,
 }
 
-/// The open folders, each followed by the repositories nested in it. Empty
+/// The open folders in the window's order, each followed by the repositories nested in it. Empty
 /// when there is nothing to switch between.
 fn get_open_folders(workspace: &Workspace, cx: &App) -> Vec<OpenFolderEntry> {
     let project = workspace.project().read(cx);
@@ -152,7 +152,7 @@ fn get_open_folders(workspace: &Workspace, cx: &App) -> Vec<OpenFolderEntry> {
         disambiguate::compute_disambiguation_details(&all_paths, |path, detail| project::path_suffix(path, detail));
     let path_detail_map: HashMap<PathBuf, usize> = all_paths.into_iter().zip(path_details).collect();
 
-    let mut folders: Vec<(OpenFolderEntry, Vec<OpenFolderEntry>)> = visible_worktrees
+    let folders: Vec<(OpenFolderEntry, Vec<OpenFolderEntry>)> = visible_worktrees
         .into_iter()
         .map(|worktree| {
             let worktree_ref = worktree.read(cx);
@@ -194,7 +194,6 @@ fn get_open_folders(workspace: &Workspace, cx: &App) -> Vec<OpenFolderEntry> {
         })
         .collect();
 
-    folders.sort_by_key(|(folder, _)| folder.name.to_lowercase());
     let entries: Vec<OpenFolderEntry> =
         folders.into_iter().flat_map(|(folder, nested)| iter::once(folder).chain(nested)).collect();
     if entries.len() <= 1 { Vec::new() } else { entries }
@@ -403,7 +402,7 @@ impl RecentProjects {
             if let Some(ProjectPickerEntry::RecentProject(hit)) = picker.delegate.filtered_entries.get(ix)
                 && let Some(workspace) = picker.delegate.workspaces.get(hit.candidate_id)
             {
-                let paths_to_add = workspace.paths.paths().to_vec();
+                let paths_to_add = workspace.paths.ordered_paths().cloned().collect();
                 picker.delegate.add_paths_to_project(paths_to_add, window, cx);
             }
         });
@@ -751,7 +750,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
                 let raw_paths = &workspace.paths;
                 let identity_paths = &workspace.identity_paths;
-                let paths_to_add = raw_paths.paths().to_vec();
+                let paths_to_add = raw_paths.ordered_paths().cloned().collect::<Vec<_>>();
                 let ordered_paths: Vec<_> =
                     identity_paths.ordered_paths().map(|p| p.compact().to_string_lossy().to_string()).collect();
                 let tooltip_path: SharedString = ordered_paths.join("\n").into();
@@ -1148,7 +1147,7 @@ impl RecentProjectsDelegate {
             if workspace.project_location(cx).as_ref() == Some(&candidate_project_location) {
                 return;
             }
-            let paths = candidate_workspace_paths.paths().to_vec();
+            let paths = candidate_workspace_paths.ordered_paths().cloned().collect();
             if replace_current_window {
                 if let Some(handle) = window.window_handle().downcast::<Workspace>() {
                     cx.defer(move |cx| {

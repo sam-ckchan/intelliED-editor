@@ -23,6 +23,7 @@
   Drag and drop is internal only: files cannot be dragged out to Finder or
   other apps, nor dropped in from them. Exchange files with Finder through
   Copy / Cut / Paste (see Clipboard).
+- A folder marked as the main project (`git.md`) has "main project" in grey after its name.
 - "Hide Gitignored" and "Hide Hidden" toggles are per-panel session state
   (both off at start), not persisted.
 

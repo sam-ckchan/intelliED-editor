@@ -93,6 +93,13 @@ repository's `$PATH`; if none is found, the repository is not opened.
   `folder/path/to/repo`.
 - Focusing a file makes its folder and innermost repository active (none for
   a file outside any repository).
+- A window opens on its first folder, whichever repository is found first. Folders keep the order in which they were
+  opened, or were dragged to in the Project window, also when the window comes back from the recent projects.
+- With more than one folder, one can be marked as the main project (Project window, right click, Mark as Main Project).
+  It is listed first and is the active folder when the window opens, and stays first when others are dragged. The mark
+  belongs to that set of folders and lives in `projects.json`, never in a project. It stays when another folder is added
+  or removed. Opening a file of another folder still makes that one active, so the header, the branch picker and the Git
+  window always show the same repository.
 - When the active repository is removed, the active folder's own repository
   takes over (or none); when the active folder is removed, any remaining
   repository does.

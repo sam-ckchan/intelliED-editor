@@ -91,7 +91,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   on the frame, with no divider. Left to right: room for the three macOS traffic
   lights (on the toolbar's centre line, at (13, 13); the first control starts
   83px in, as in WebStorm 2026.3), the project badge (the
-  project's initials on its colour gradient, IntelliJ's `AvatarUtils.initials`),
+  active folder's initials on its colour gradient, IntelliJ's `AvatarUtils.initials`),
   the project name (the active folder, see `git.md`) and the branch picker
   (only for a project in a git repository), each with a dropdown arrow; at
   the right end, Search Everywhere (the file finder) and Find
@@ -100,7 +100,7 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   up to. Tab bars are not titlebar space. Fullscreen hides the traffic lights
   and the toolbar's content starts at its left padding.
   The project colour (one of IntelliJ's nine, chosen by a Java string hash of
-  the first folder's name, `theme::built_in::project_color_index`) also washes
+  the first folder's name, so the main project's, `theme::built_in::project_color_index`) also washes
   the toolbar from its left edge: 22% strength fading out over 600px, so each
   project's window is recognisable.
   The worktree picker shows before the branch (`worktree / branch`) only in a

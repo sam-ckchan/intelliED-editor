@@ -431,6 +431,7 @@ struct EntryDetails {
     git_status: GitSummary,
     worktree_id: WorktreeId,
     canonical_path: Option<Arc<Path>>,
+    is_main_project: bool,
 }
 
 /// The glyph a row's diagnostic mark decorates, and the shape of that mark.
@@ -504,6 +505,8 @@ actions!(
         RevealInFileManager,
         /// Removes the selected folder from the project.
         RemoveFromProject,
+        /// Marks the selected folder as the window's main project, or removes the mark.
+        ToggleMainProject,
         /// Cuts the selected file or directory.
         Cut,
         /// Pastes the previously cut or copied item.
@@ -1107,6 +1110,9 @@ impl ProjectPanel {
                 (has_git_repo, has_history)
             };
 
+            let main_project_label = (is_root && is_dir && !is_library && project.visible_worktrees(cx).count() > 1)
+                .then(|| main_project_label(self.is_main_project(worktree_id, cx)));
+
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
@@ -1178,6 +1184,9 @@ impl ProjectPanel {
                             .when(!is_root, |menu| menu.action("Delete", Box::new(Delete { skip_prompt: false })))
                             .when(is_root, |menu| {
                                 menu.separator()
+                                    .when_some(main_project_label, |menu, label| {
+                                        menu.action(label, Box::new(ToggleMainProject))
+                                    })
                                     .action("Add Folders to Project…", Box::new(workspace::AddFolderToProject))
                                     .action("Remove from Project", Box::new(RemoveFromProject))
                             })
@@ -1621,6 +1630,7 @@ impl ProjectPanel {
             git_status: GitSummary::default(),
             worktree_id: LIBRARIES_WORKTREE_ID,
             canonical_path: None,
+            is_main_project: false,
         }
     }
 
@@ -3284,6 +3294,15 @@ impl ProjectPanel {
         }
     }
 
+    fn toggle_main_project(&mut self, _: &ToggleMainProject, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(worktree_id) = self.selection.map(|selection| selection.worktree_id) else {
+            return;
+        };
+        let main = (!self.is_main_project(worktree_id, cx)).then_some(worktree_id);
+        self.workspace.update(cx, |workspace, cx| workspace.set_main_folder(main, cx)).ok();
+        cx.notify();
+    }
+
     fn file_abs_paths_to_diff(&self, cx: &Context<Self>) -> Option<(PathBuf, PathBuf)> {
         let mut selections_abs_path = self
             .marked_entries
@@ -4894,6 +4913,7 @@ impl ProjectPanel {
         let item_colors = get_item_color(is_sticky, cx);
 
         let canonical_path = details.canonical_path.clone();
+        let is_main_project = details.is_main_project;
         let path = details.path.clone();
 
         let depth = details.depth;
@@ -5313,24 +5333,31 @@ impl ProjectPanel {
                     .child(if show_editor {
                         h_flex().h_6().w_full().child(self.filename_editor.clone())
                     } else {
-                        h_flex().h_6().map(|this| match self.state.ancestors.get(&entry_id) {
-                            Some(folded_ancestors) => this.children(self.render_folder_elements(
-                                folded_ancestors,
-                                entry_id,
-                                file_name,
-                                is_sticky,
-                                kind.is_file(),
-                                is_active || is_marked,
-                                item_colors.drag_over,
-                                folded_directory_drag_target,
-                                filename_text_color,
-                                cx,
-                            )),
+                        h_flex()
+                            .h_6()
+                            .map(|this| match self.state.ancestors.get(&entry_id) {
+                                Some(folded_ancestors) => this.children(self.render_folder_elements(
+                                    folded_ancestors,
+                                    entry_id,
+                                    file_name,
+                                    is_sticky,
+                                    kind.is_file(),
+                                    is_active || is_marked,
+                                    item_colors.drag_over,
+                                    folded_directory_drag_target,
+                                    filename_text_color,
+                                    cx,
+                                )),
 
-                            None => this.child(
-                                Label::new(file_name).single_line().color(filename_text_color).into_any_element(),
-                            ),
-                        })
+                                None => this.child(
+                                    Label::new(file_name).single_line().color(filename_text_color).into_any_element(),
+                                ),
+                            })
+                            .when(is_main_project, |this| {
+                                this.gap_2().child(
+                                    Label::new("main project").single_line().size(LabelSize::Small).color(Color::Muted),
+                                )
+                            })
                     })
                     .on_secondary_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         // Stop propagation to prevent the catch-all context menu for the project
@@ -5645,7 +5672,17 @@ impl ProjectPanel {
             git_status,
             worktree_id,
             canonical_path: entry.canonical_path.clone(),
+            is_main_project: entry.path.is_empty() && self.is_main_project(worktree_id, cx),
         }
+    }
+
+    fn is_main_project(&self, worktree_id: WorktreeId, cx: &App) -> bool {
+        self.workspace.upgrade().and_then(|workspace| workspace.read(cx).main_folder(cx)).is_some_and(|main| {
+            self.project
+                .read(cx)
+                .worktree_for_id(worktree_id, cx)
+                .is_some_and(|worktree| *worktree.read(cx).abs_path() == *main)
+        })
     }
 
     fn dispatch_context(&self, window: &Window, cx: &Context<Self>) -> KeyContext {
@@ -6007,6 +6044,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::unfold_directory))
                 .on_action(cx.listener(Self::fold_directory))
                 .on_action(cx.listener(Self::remove_from_project))
+                .on_action(cx.listener(Self::toggle_main_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
                 .map(|el| {
@@ -6518,6 +6556,11 @@ fn context_menu_placement(entry_bounds: Bounds<Pixels>, viewport_size: gpui::Siz
     }
 }
 
+/// The context menu entry of a top-level folder that marks it as the main project, or undoes that.
+const fn main_project_label(is_main: bool) -> &'static str {
+    if is_main { "Unmark as Main Project" } else { "Mark as Main Project" }
+}
+
 fn explain_move_error(err: anyhow::Error, names: Option<&(String, String)>) -> anyhow::Error {
     match names {
         Some((from, to)) if already_exists_error(&err) => {
@@ -6564,12 +6607,19 @@ mod tests {
     use super::context_menu_placement;
     use super::last_entry_in_subtree;
     use super::libraries_header_entry;
+    use super::main_project_label;
     use super::par_sort_worktree_entries;
     use super::point;
     use super::px;
     use super::size;
     use super::sort_worktree_entries;
     use super::strongest_diagnostic_severity;
+
+    #[test]
+    fn test_main_project_label() {
+        assert_eq!(main_project_label(false), "Mark as Main Project");
+        assert_eq!(main_project_label(true), "Unmark as Main Project");
+    }
 
     #[test]
     fn test_last_entry_in_subtree() {

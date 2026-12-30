@@ -33,11 +33,20 @@ use crate::path_list::PathList;
 const PROJECTS_FILE_NAME: &str = "projects.json";
 const MAX_RECENT_PROJECTS: usize = 100;
 
-/// Where a project lives: its root folders, in the order they were opened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a project lives: its root folders, in the order the window lists them.
+/// The same folders in another order are the same project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectLocation {
     pub paths: Vec<PathBuf>,
 }
+
+impl PartialEq for ProjectLocation {
+    fn eq(&self, other: &ProjectLocation) -> bool {
+        self.path_list() == other.path_list()
+    }
+}
+
+impl Eq for ProjectLocation {}
 
 impl ProjectLocation {
     pub fn new(paths: &PathList) -> ProjectLocation {
@@ -63,6 +72,9 @@ pub struct RecentProject {
     /// Files last active in the project, most recent first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PathBuf>,
+    /// The folder marked as the main project: listed first, and active when the window opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<PathBuf>,
 }
 
 /// Contents of `projects.json`.
@@ -83,30 +95,44 @@ impl ProjectsFile {
             recent: Vec<serde_json::Value>,
         }
         let raw: Raw = serde_json::from_str(text).unwrap_or_default();
-        let recent = raw
-            .recent
-            .into_iter()
-            .filter(|project| project.get("remote").is_none_or(serde_json::Value::is_null))
-            .filter_map(|project| serde_json::from_value(project).ok())
-            .collect();
-        ProjectsFile { recent }
+        let mut file = ProjectsFile::default();
+        for project in raw.recent {
+            if project.get("remote").is_none_or(serde_json::Value::is_null)
+                && let Ok(project) = serde_json::from_value(project)
+            {
+                file.add_older(project);
+            }
+        }
+        file
+    }
+
+    /// Older versions listed the same folders once per order, and sorted them by
+    /// name when reopening, so the oldest entry has the order they were opened in.
+    fn add_older(&mut self, project: RecentProject) {
+        match self.recent.iter_mut().find(|newer| newer.location == project.location) {
+            Some(newer) => newer.location = project.location,
+            None => self.recent.push(project),
+        }
     }
 
     /// Moves `location` to the front of the recent list, keeping its open
-    /// flag. Returns whether the list order changed, which is when the file
-    /// needs rewriting.
+    /// flag. Returns whether the order of the list or of the project's folders
+    /// changed, which is when the file needs rewriting.
     pub fn record_recent(&mut self, location: ProjectLocation, now: i64) -> bool {
         if location.paths.is_empty() {
             return false;
         }
         let existing = self.recent.iter().position(|project| project.location == location);
         if existing == Some(0) {
-            self.recent[0].opened_at = now;
-            return false;
+            let project = &mut self.recent[0];
+            project.opened_at = now;
+            let reordered = project.location.paths != location.paths;
+            project.location = location;
+            return reordered;
         }
         let mut project = match existing {
-            Some(index) => self.recent.remove(index),
-            None => RecentProject { location, opened_at: 0, open: false, files: Vec::new() },
+            Some(index) => RecentProject { location, ..self.recent.remove(index) },
+            None => RecentProject { location, opened_at: 0, open: false, files: Vec::new(), main: None },
         };
         project.opened_at = now;
         self.recent.insert(0, project);
@@ -148,6 +174,33 @@ impl ProjectsFile {
 
     pub fn files(&self, location: &ProjectLocation) -> &[PathBuf] {
         self.recent.iter().find(|project| project.location == *location).map_or(&[], |project| &project.files)
+    }
+
+    /// The project's main folder, when one is marked.
+    pub fn main_folder(&self, location: &ProjectLocation) -> Option<&PathBuf> {
+        self.recent.iter().find(|project| project.location == *location)?.main.as_ref()
+    }
+
+    /// Returns whether the main folder of the project changed.
+    pub fn set_main_folder(&mut self, location: &ProjectLocation, main: Option<PathBuf>) -> bool {
+        let Some(project) = self.recent.iter_mut().find(|project| project.location == *location) else {
+            return false;
+        };
+        let changed = project.main != main;
+        project.main = main;
+        changed
+    }
+
+    /// `paths` in the order the project with these folders was last listed in,
+    /// its main folder first. Unknown projects keep the order given.
+    pub fn in_known_order(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let location = ProjectLocation { paths };
+        let Some(project) = self.recent.iter().find(|project| project.location == location) else {
+            return location.paths;
+        };
+        let mut paths = project.location.paths.clone();
+        paths.sort_by_key(|path| project.main.as_ref() != Some(path));
+        paths
     }
 
     /// Locations of the projects marked open, most recent first.
@@ -220,6 +273,20 @@ impl ProjectsStore {
         if self.state.lock().set_files(location, files) {
             self.save(cx).detach();
         }
+    }
+
+    pub fn main_folder(&self, location: &ProjectLocation) -> Option<PathBuf> {
+        self.state.lock().main_folder(location).cloned()
+    }
+
+    pub fn set_main_folder(&self, location: &ProjectLocation, main: Option<PathBuf>, cx: &App) {
+        if self.state.lock().set_main_folder(location, main) {
+            self.save(cx).detach();
+        }
+    }
+
+    pub fn in_known_order(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        self.state.lock().in_known_order(paths)
     }
 
     fn set_open(&self, open: &[ProjectLocation], cx: &App) -> Task<()> {
@@ -372,7 +439,7 @@ fn same_group(left: &RecentWorkspace, right: &RecentWorkspace) -> bool {
 }
 
 async fn resolve_local_workspace_identity(fs: &dyn Fs, paths: &PathList) -> Option<PathList> {
-    let raw_paths = paths.paths();
+    let raw_paths: Vec<&PathBuf> = paths.ordered_paths().collect();
     let resolved_paths =
         future::join_all(raw_paths.iter().map(|path| git_store::resolve_git_worktree_to_main_repo(fs, path))).await;
 
@@ -383,7 +450,7 @@ async fn resolve_local_workspace_identity(fs: &dyn Fs, paths: &PathList) -> Opti
     let resolved_paths: Vec<PathBuf> = raw_paths
         .iter()
         .zip(resolved_paths.iter())
-        .map(|(original, resolved)| resolved.as_ref().cloned().unwrap_or_else(|| original.clone()))
+        .map(|(original, resolved)| resolved.as_ref().cloned().unwrap_or_else(|| (*original).clone()))
         .collect();
     let resolved_path_refs: Vec<&Path> = resolved_paths.iter().map(PathBuf::as_path).collect();
     Some(PathList::new(&resolved_path_refs))
@@ -428,8 +495,9 @@ mod tests {
                     opened_at: 7,
                     open: true,
                     files: vec![PathBuf::from("/a/x.rs")],
+                    main: Some(PathBuf::from("/b")),
                 },
-                RecentProject { location: local(&["/srv"]), opened_at: 3, open: false, files: Vec::new() },
+                RecentProject { location: local(&["/srv"]), opened_at: 3, open: false, files: Vec::new(), main: None },
             ],
         };
         let json = serde_json::to_string(&file).unwrap();
@@ -448,8 +516,8 @@ mod tests {
         assert_eq!(
             file.recent,
             [
-                RecentProject { location: local(&["/a"]), opened_at: 4, open: false, files: Vec::new() },
-                RecentProject { location: local(&["/b"]), opened_at: 3, open: false, files: Vec::new() }
+                RecentProject { location: local(&["/a"]), opened_at: 4, open: false, files: Vec::new(), main: None },
+                RecentProject { location: local(&["/b"]), opened_at: 3, open: false, files: Vec::new(), main: None }
             ]
         );
     }
@@ -462,7 +530,7 @@ mod tests {
         ]}"#;
         assert_eq!(
             ProjectsFile::parse(json).recent,
-            [RecentProject { location: local(&["/a"]), opened_at: 1, open: false, files: Vec::new() }]
+            [RecentProject { location: local(&["/a"]), opened_at: 1, open: false, files: Vec::new(), main: None }]
         );
     }
 
@@ -495,7 +563,7 @@ mod tests {
         assert!(file.record_recent(local(&["/a"]), 3));
         assert_eq!(
             file.recent[0],
-            RecentProject { location: local(&["/a"]), opened_at: 3, open: true, files: Vec::new() }
+            RecentProject { location: local(&["/a"]), opened_at: 3, open: true, files: Vec::new(), main: None }
         );
     }
 
@@ -552,6 +620,69 @@ mod tests {
         let location = ProjectLocation::new(&paths);
         assert_eq!(location.paths, [PathBuf::from("/b"), PathBuf::from("/a")]);
         assert_eq!(location.path_list(), paths);
+    }
+
+    #[test]
+    fn test_project_location_ignores_order() {
+        assert_eq!(local(&["/b", "/a"]), local(&["/a", "/b"]));
+        assert_ne!(local(&["/b", "/a"]), local(&["/a"]));
+    }
+
+    #[test]
+    fn test_projects_file_parse_merges_orders() {
+        let json = r#"{"recent": [
+            {"paths": ["/core", "/ub"], "opened_at": 9, "open": true, "files": ["/ub/x"]},
+            {"paths": ["/other"], "opened_at": 8},
+            {"paths": ["/ub", "/core"], "opened_at": 7}
+        ]}"#;
+        let file = ProjectsFile::parse(json);
+        assert_eq!(file.recent.len(), 2);
+        assert_eq!(file.recent[0].location.paths, local(&["/ub", "/core"]).paths);
+        assert_eq!((file.recent[0].opened_at, file.recent[0].open), (9, true));
+        assert_eq!(file.recent[0].files, [PathBuf::from("/ub/x")]);
+    }
+
+    #[test]
+    fn test_record_recent_keeps_the_order_of_folders() {
+        let mut file = ProjectsFile::default();
+        file.record_recent(local(&["/a", "/b"]), 1);
+        assert!(!file.record_recent(local(&["/a", "/b"]), 2));
+        // Moved in the Project window.
+        assert!(file.record_recent(local(&["/b", "/a"]), 3));
+        file.record_recent(local(&["/c"]), 4);
+        file.record_recent(local(&["/a", "/b"]), 5);
+        assert_eq!(file.recent.len(), 2);
+        assert_eq!(file.recent[0].location.paths, local(&["/a", "/b"]).paths);
+    }
+
+    #[test]
+    fn test_main_folder_is_kept_per_project() {
+        let main = PathBuf::from("/ub");
+        let both = local(&["/core", "/ub"]);
+        let mut file = ProjectsFile::default();
+        assert!(!file.set_main_folder(&both, Some(main.clone())));
+        file.record_recent(both.clone(), 1);
+        file.record_recent(local(&["/ub"]), 2);
+        assert!(file.set_main_folder(&both, Some(main.clone())));
+        assert!(!file.set_main_folder(&both, Some(main.clone())));
+        assert_eq!(file.main_folder(&local(&["/ub", "/core"])), Some(&main));
+        assert_eq!(file.main_folder(&local(&["/ub"])), None);
+        assert_eq!(ProjectsFile::parse(&serde_json::to_string(&file).unwrap()).main_folder(&both), Some(&main));
+        assert!(file.set_main_folder(&both, None));
+        assert_eq!(file.main_folder(&both), None);
+    }
+
+    #[test]
+    fn test_in_known_order() {
+        let paths = |paths: &[&str]| local(paths).paths;
+        let mut file = ProjectsFile::default();
+        assert_eq!(file.in_known_order(paths(&["/core", "/ub"])), paths(&["/core", "/ub"]));
+        file.record_recent(local(&["/lib", "/ub", "/core"]), 1);
+        assert_eq!(file.in_known_order(paths(&["/core", "/lib", "/ub"])), paths(&["/lib", "/ub", "/core"]));
+        file.set_main_folder(&local(&["/lib", "/ub", "/core"]), Some(PathBuf::from("/ub")));
+        assert_eq!(file.in_known_order(paths(&["/core", "/lib", "/ub"])), paths(&["/ub", "/lib", "/core"]));
+        // Another set of folders.
+        assert_eq!(file.in_known_order(paths(&["/core", "/ub"])), paths(&["/core", "/ub"]));
     }
 
     #[test]

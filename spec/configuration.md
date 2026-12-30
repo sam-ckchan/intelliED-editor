@@ -17,8 +17,9 @@ migrator, or Vim/Helix mode.
 
 - There is no database (no SQLite, key-value store, or `db`/`sqlez`/`session`
   crates). App state lives in one JSON file, outside every project:
-  `~/.local/share/intelliED/projects.json`: recent projects (local root folders in open
-  order), most recent first and
+  `~/.local/share/intelliED/projects.json`: recent projects (local root folders in the
+  window's order, and which of them is marked as the main project; the same folders in another order are the same
+  project), most recent first and
   capped at 100, each flagged `open` while it has a window (the open list
   is the recents, not a separate list) and with the files last active in it, for the file finder's
   history (`file-finder.md`). Window bounds are not saved. It is

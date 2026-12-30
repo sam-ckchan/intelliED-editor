@@ -231,9 +231,9 @@ fn visible_worktrees_in_repository(project: &Entity<Project>, repository: &Repos
 }
 
 impl TitleBar {
-    /// The project's initials on its colour, before its name, as in IntelliJ's project widget.
+    /// The active folder's initials on its colour, before its name, as in IntelliJ's project widget.
     fn render_project_badge(&self, cx: &App) -> Option<impl IntoElement> {
-        let worktree = self.project.read(cx).visible_worktrees(cx).next()?;
+        let worktree = self.project.read(cx).git_store().read(cx).active_worktree(cx)?;
         let name = worktree.read(cx).root_name().as_std_path().to_string_lossy().into_owned();
         let (start, end) = theme::built_in::project_colors(&name);
         Some(
