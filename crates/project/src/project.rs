@@ -20,6 +20,7 @@ pub mod java_implementations;
 pub mod java_imports;
 mod java_index;
 pub mod java_inline;
+mod java_jars;
 mod java_libraries;
 pub mod java_maven;
 pub mod java_navigation;

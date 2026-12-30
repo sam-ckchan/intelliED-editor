@@ -1318,6 +1318,7 @@ impl<'t> Extract<'_, '_, 't> {
             dependencies: self.sources.dependencies.clone(),
             library: self.sources.library.clone(),
             archived: Libraries::default(),
+            jars: self.sources.jars.clone(),
         };
         sources.unsaved.extend(self.sources.unsaved.iter().map(|(path, text)| (path.clone(), text.clone())));
         sources.unsaved.insert(self.parsed.path.clone(), changed);

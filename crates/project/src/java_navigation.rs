@@ -34,9 +34,12 @@ use crate::Project;
 use crate::ProjectPath;
 use crate::java_index::Library;
 use crate::java_index::is_declared_name;
+use crate::java_index::module_of;
 use crate::java_maven::MavenSources;
 use crate::java_maven::maven_library;
+use crate::java_search::JavaQuery;
 use crate::java_search::Scope;
+use crate::java_search::dependencies;
 
 /// What a click on a name in Java source refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -688,6 +691,26 @@ fn maven_target(maven: &MavenSources, types: &[String]) -> Option<(Target, Vec<S
     files.find_map(|target| target)
 }
 
+/// The first of `types` that a jar declares which the module of `from` keeps, unless the module or one that it depends on
+/// has it as well. Empty if the jar's source is missing.
+fn jar_targets(query: &JavaQuery, from: &Path, types: &[String]) -> Option<Vec<(Target, Vec<String>)>> {
+    let from = from.to_string_lossy();
+    let dependencies = dependencies(query);
+    let candidates = types.iter().flat_map(|fqcn| file_candidates(fqcn));
+    let mut jar_files = candidates.filter(|(relative, _)| query.jars.has(&from, relative, &dependencies));
+    let (relative, nested) = jar_files.next()?;
+    let is_own = |path: &PathBuf| {
+        let (path, module) = (path.to_string_lossy(), module_of(&from));
+        let is_seen = |other| other == module || dependencies.get(module).is_some_and(|all| all.contains(other));
+        path.ends_with(&format!("/{relative}")) && is_seen(module_of(&path))
+    };
+    if query.files.iter().any(is_own) {
+        return None;
+    }
+    let file = query.jars.source(&from, &relative, &dependencies);
+    Some(file.into_iter().map(|file| (Target::External(file), nested.clone())).collect())
+}
+
 /// Sibling repositories' source roots that resolved a class: files under them open as a
 /// read-only library named after the repository.
 static LIBRARY_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -892,8 +915,7 @@ impl Project {
         // Every type inherits `Object`'s members; tried last.
         let member = in_file.as_ref().map(|(_, member)| member.clone());
         let member = member.or_else(|| pending.front().and_then(|lookup| lookup.member.clone()));
-        let mut object =
-            member.map(|member| Lookup { types: vec!["java.lang.Object".to_string()], member: Some(member) });
+        let object = member.map(|member| Lookup { types: vec!["java.lang.Object".to_string()], member: Some(member) });
 
         // The project's `src/<set>/java` folders, from the worktrees. Files under them are checked
         // on disk: folders deep outside a git repository are only scanned once expanded.
@@ -921,7 +943,11 @@ impl Project {
         let query = self.java_query(buffer, snapshot.anchor_before(position), Scope::Everywhere, cx);
 
         cx.spawn(async move |this, cx| {
-            let maven = cx.background_spawn(async move { query.map(|query| query().maven) }).await;
+            let query = cx.background_spawn(async move { query.map(|query| Arc::new(query())) }).await;
+            // With the file that each is looked up from.
+            let from = query.as_ref().map(|query| query.path.clone()).unwrap_or_default();
+            let mut pending: VecDeque<_> = pending.into_iter().map(|lookup| (from.clone(), lookup)).collect();
+            let mut object = object.map(|lookup| (from, lookup));
             let mut visited = HashSet::new();
             let mut links = Vec::new();
             let mut lookups = 0;
@@ -930,21 +956,28 @@ impl Project {
                 let (buffers, member, in_file) = match in_file.take() {
                     Some((buffer, member)) => (vec![(buffer, Vec::new())], Some(member), true),
                     None => {
-                        let Some(Lookup { types, member }) = pending.pop_front().or_else(|| object.take()) else {
+                        let Some((from, Lookup { types, member })) = pending.pop_front().or_else(|| object.take())
+                        else {
                             break;
                         };
-                        let targets = {
-                            let (source_roots, types) = (source_roots.clone(), types.clone());
-                            cx.background_spawn(async move { project_targets(&source_roots, &types) }).await
+                        let (targets, is_in_jar) = {
+                            let (source_roots, types, query) = (source_roots.clone(), types.clone(), query.clone());
+                            cx.background_spawn(async move {
+                                let in_jar = query.and_then(|query| jar_targets(&query, &from, &types));
+                                let is_in_jar = in_jar.is_some();
+                                (in_jar.unwrap_or_else(|| project_targets(&source_roots, &types)), is_in_jar)
+                            })
+                            .await
                         };
-                        let targets = if targets.is_empty() {
+                        let targets = if targets.is_empty() && !is_in_jar {
                             sibling_targets(&types, &parents, &roots, &catalogs, &this, cx).await
                         } else {
                             targets
                         };
-                        let targets = if targets.is_empty() {
-                            let maven = maven.clone();
-                            let target = move || jdk_target(&types).or_else(|| maven_target(maven.as_deref()?, &types));
+                        let targets = if targets.is_empty() && !is_in_jar {
+                            let query = query.clone();
+                            let target =
+                                move || jdk_target(&types).or_else(|| maven_target(&query.as_ref()?.maven, &types));
                             cx.background_spawn(async move { target() }).await.into_iter().collect()
                         } else {
                             targets
@@ -992,10 +1025,14 @@ impl Project {
                         Some(name) => name.clone(),
                         None => declared_types(&text).first().map(|name| name.to_string()).unwrap_or_default(),
                     };
+                    let path = target.read_with(cx, |buffer, cx| {
+                        let file = buffer.file().and_then(|file| file.as_local());
+                        file.map(|file| file.abs_path(cx)).unwrap_or_default()
+                    });
                     for supertype in supertypes(&text, &type_name) {
                         let types = resolve_type_name(&header, &text, &supertype);
                         if visited.insert(types.clone()) {
-                            pending.push_back(Lookup { types, member: Some(member.clone()) });
+                            pending.push_back((path.clone(), Lookup { types, member: Some(member.clone()) }));
                         }
                     }
                 }
@@ -1217,6 +1254,8 @@ fn check_version(repo: &Path, file: &Path, catalogs: &[PathBuf], cx: &Context<Pr
 mod tests {
     use super::*;
     use crate::java_maven::tests::add_jar_with;
+    use crate::java_maven::tests::write_jar;
+    use crate::java_search::tests::project;
 
     const SOURCE: &str = "package app.order.web;\n\nimport app.order.api.OrderWebService;\nimport \
                           core.framework.inject.Inject;\nimport app.sync.SyncOrderLog.OrderStatus;\nimport \
@@ -1697,6 +1736,33 @@ mod tests {
         assert!(matches!(target, Target::External(path) if path.ends_with("org.a/a-1.0/org/a/A.java")));
         assert_eq!(nested, ["Inner"]);
         assert!(maven_target(&maven, &["org.a.B".into()]).is_none());
+    }
+
+    #[test]
+    fn test_jar_targets() {
+        let build = ("pay/build.gradle", "dependencies { implementation files('lib/one-1.0.jar') }");
+        let own = ("pay/src/main/java/a/Own.java", "package a; class Own {}");
+        let files = [build, own, ("pay/src/main/java/A.java", "class ^A {}")];
+        let (directory, query) = project(&files).unwrap();
+        let lib = directory.path().join("project/pay/lib");
+        let classes = [("a/Dot.class", ""), ("a/Own.class", ""), ("a/Made.class", "")];
+        write_jar(&lib.join("one-1.0.jar"), &classes);
+        let sources = [("a/Dot.java", "class Dot {}"), ("a/Own.java", "class Own {}")];
+        write_jar(&lib.join("one-1.0-sources.jar"), &sources);
+        let targets = |from: &Path, name: &str| {
+            let found = jar_targets(&query, from, &["b.None".to_string(), name.to_string()])?;
+            let found = found.into_iter().map(|(target, nested)| match target {
+                Target::External(path) => (path.ends_with("one-1.0/a/Dot.java"), nested),
+                Target::Project(_) => (false, nested),
+            });
+            Some(found.collect::<Vec<_>>())
+        };
+        assert_eq!(targets(&query.path, "a.Dot.Inner"), Some(vec![(true, vec!["Inner".to_string()])]));
+        assert_eq!(targets(&directory.path().join("project/other/src/main/java/A.java"), "a.Dot"), None);
+        assert_eq!(targets(&query.path, "a.Own"), None);
+        // Its source has no such file.
+        assert_eq!(targets(&query.path, "a.Made"), Some(Vec::new()));
+        assert_eq!(query.missing().len(), 1);
     }
 
     #[test]

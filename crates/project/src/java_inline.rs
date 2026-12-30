@@ -740,6 +740,7 @@ impl<'t> Inline<'_, '_, 't> {
             dependencies: sources.dependencies.clone(),
             library: sources.library.clone(),
             archived: Libraries::default(),
+            jars: sources.jars.clone(),
         };
         sources.unsaved.insert(path.clone(), changed);
         let mut after = Index::new(&sources);

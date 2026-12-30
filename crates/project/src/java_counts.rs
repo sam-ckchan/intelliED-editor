@@ -177,6 +177,7 @@ fn marks(query: &JavaQuery) -> Option<Marks> {
         dependencies: HashMap::default(),
         library: query.library.clone(),
         archived: Libraries::default(),
+        jars: query.jars.clone(),
     };
     let mut index = Index::new(&alone);
     let file = index.load(&path, true)?;

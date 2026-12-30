@@ -175,6 +175,7 @@ pub(crate) fn with_index<T: Send>(source: &str, read: impl FnOnce(&mut Index, Fi
         dependencies: HashMap::default(),
         library: std::sync::Arc::new(|_| None),
         archived: Libraries::default(),
+        jars: std::sync::Arc::default(),
     };
     with_deep_stack(|| {
         let mut index = Index::new(&sources);

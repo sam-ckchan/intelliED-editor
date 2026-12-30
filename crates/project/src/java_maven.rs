@@ -68,6 +68,8 @@ pub(crate) enum WhyMissing {
     },
     /// The library's source has no such Java file.
     NotInSource,
+    /// The project keeps the library's jar, but without its source.
+    NoSourceJar,
 }
 
 impl fmt::Display for Missing {
@@ -80,6 +82,12 @@ impl fmt::Display for Missing {
                     write!(f, " (about {})", rounded(*size))?;
                 }
                 if others.is_empty() { Ok(()) } else { write!(f, ". Only that of {} is there", others.join(", ")) }
+            }
+            WhyMissing::NoSourceJar => {
+                write!(
+                    f,
+                    "The source of {library} is missing: the project has its jar, but no {library}-sources.jar next to it"
+                )
             }
             WhyMissing::NotInSource => {
                 write!(f, "The source of {library} has no Java file for it. It may be generated or in another language")
@@ -214,21 +222,8 @@ impl MavenSources {
             });
             chosen.collect()
         });
-        let class = format!("/{name}.class");
-        let mut found = Vec::new();
-        for (artifact, version) in used {
-            for jar in jars(&self.cache.join(artifact).join(version)).classes {
-                let Some(archive) = Archive::open(&jar) else { continue };
-                let entries = archive.names().filter(|entry| entry.ends_with(&class) && !entry.contains('-'));
-                for entry in entries {
-                    let flags = archive.read_named(entry).and_then(|bytes| class_flags(&bytes)).unwrap_or_default();
-                    if flags & PUBLIC != 0 {
-                        let class = entry.trim_end_matches(".class").replace('/', ".");
-                        found.push((class, flags & ANNOTATION != 0));
-                    }
-                }
-            }
-        }
+        let jars = used.into_iter().flat_map(|(artifact, version)| self.jars_of(&artifact, &version).classes);
+        let mut found: Vec<_> = jars.flat_map(|jar| public_classes(&jar, name)).collect();
         found.sort();
         found.dedup();
         found
@@ -356,6 +351,18 @@ impl MavenSources {
         }
         None
     }
+}
+
+/// The full names of those with this simple name in a jar, and whether each is an annotation.
+pub(crate) fn public_classes(jar: &Path, name: &str) -> Vec<(String, bool)> {
+    let Some(archive) = Archive::open(jar) else { return Vec::new() };
+    let class = format!("/{name}.class");
+    let entries = archive.names().filter(|entry| entry.ends_with(&class) && !entry.contains('-'));
+    let found = entries.filter_map(|entry| {
+        let flags = class_flags(&archive.read_named(entry)?)?;
+        (flags & PUBLIC != 0).then(|| (entry.trim_end_matches(".class").replace('/', "."), flags & ANNOTATION != 0))
+    });
+    found.collect()
 }
 
 /// The version of `artifact` that the project uses: the one on most class paths of the last builds, as a pinned one
@@ -795,7 +802,7 @@ fn modules_in(class_paths: &[ClassPath], modules: Vec<(PathBuf, String, String)>
 }
 
 /// The file of `relative` in `folder`, taken out of `archive` the first time.
-fn take_out(archive: &Path, folder: &Path, relative: &str) -> Option<PathBuf> {
+pub(crate) fn take_out(archive: &Path, folder: &Path, relative: &str) -> Option<PathBuf> {
     let file = folder.join(relative);
     if !file.is_file() {
         write_file(&file, &Archive::open(archive)?.read_named(relative)?).ok()?;
@@ -828,16 +835,21 @@ pub(crate) mod tests {
     ) -> PathBuf {
         let name = artifact.rsplit('/').next().unwrap();
         let folder = cache.join(artifact).join(version).join(format!("hash{kind}"));
-        let content = folder.join("content");
+        let jar = folder.join(format!("{name}-{version}{kind}.jar"));
+        write_jar(&jar, files);
+        jar
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "a test on a few small files")]
+    pub(crate) fn write_jar(jar: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
+        let content = jar.with_file_name("content");
         for (file, text) in files {
             std::fs::create_dir_all(content.join(file).parent().unwrap()).unwrap();
             std::fs::write(content.join(file), text).unwrap();
         }
-        let jar = folder.join(format!("{name}-{version}{kind}.jar"));
-        let output = Command::new("/usr/bin/zip").args(["-q", "-r"]).arg(&jar).arg(".").current_dir(&content).output();
+        let output = Command::new("/usr/bin/zip").args(["-q", "-r"]).arg(jar).arg(".").current_dir(&content).output();
         assert!(output.unwrap().status.success());
         std::fs::remove_dir_all(content).unwrap();
-        jar
     }
 
     fn add_jar(cache: &Path, artifact: &str, version: &str, kind: &str, files: &[&str]) -> PathBuf {
@@ -1131,6 +1143,15 @@ jsoup = "org.jsoup:jsoup:1.20.1"
         assert_eq!(class_flags(&class), Some(PUBLIC | ANNOTATION));
         assert_eq!(class_flags(&class[..12]), None);
         assert_eq!(class_flags(b"no class"), None);
+        // Without the bit for public ones.
+        let mut hidden = class.clone();
+        *hidden.last_mut().unwrap() = 0;
+        let directory = tempfile::tempdir().unwrap();
+        let jar = directory.path().join("lib/a.jar");
+        let files = [("a/Mark.class", &class), ("b/Mark.class", &hidden), ("a/Bookmark.class", &class)];
+        write_jar(&jar, &files);
+        assert_eq!(public_classes(&jar, "Mark"), [("a.Mark".to_string(), true)]);
+        assert!(public_classes(&directory.path().join("none.jar"), "Mark").is_empty());
     }
 
     #[test]

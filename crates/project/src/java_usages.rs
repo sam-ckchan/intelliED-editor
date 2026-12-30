@@ -224,7 +224,7 @@ impl Project {
 fn not_searched(name: &str) -> String {
     format!(
         "Usages of {name} can't be looked up here. That works in files of the project and of repositories next to it, \
-         not in the JDK or Maven libraries"
+         not in the JDK or in jars of libraries"
     )
 }
 
@@ -256,12 +256,13 @@ pub(crate) fn with_libraries<T>(query: &JavaQuery, look_up: impl FnOnce(&mut Ind
         dependencies: dependencies(query),
         library: Arc::new(move |relative| library(relative).or_else(|| maven.source(relative))),
         archived: Libraries::default(),
+        jars: query.jars.clone(),
     };
     let mut index = Index::new(&sources);
     let file = index.load(&text(&query.path), true).context("This file can't be read")?;
     index.into_libraries = true;
     look_up(&mut index, file).map_err(|error| match error.downcast::<Undeclared>() {
-        Ok(undeclared) => Undeclared { missing: query.maven.missing(), ..undeclared }.into(),
+        Ok(undeclared) => Undeclared { missing: query.missing(), ..undeclared }.into(),
         Err(error) => error,
     })
 }
@@ -580,6 +581,7 @@ mod tests {
     use super::*;
     use crate::java_maven::WhyMissing;
     use crate::java_maven::tests::add_jar_with;
+    use crate::java_maven::tests::write_jar;
     use crate::java_search::short;
     use crate::java_search::tests::project;
     use crate::java_search::tests::project_and_repository;
@@ -1044,6 +1046,49 @@ interface ThrowingConsumer<I> extends Consumer<I> {
             "go can't be shown. The source of gone 2.0 isn't on this Mac and has to be downloaded first (about 10 KB)"
         );
         assert!(declared("that(gone.go()).^any();").unwrap_err().contains("The source of gone 2.0"));
+    }
+
+    /// The jar `lib/one-1.0.jar` that the module `pay` keeps has `a.Shape` and `a.Dot`.
+    fn declared_with_jar(files: &[(&str, &str)], sources: bool) -> Result<Vec<String>, String> {
+        let build = ("pay/build.gradle", "dependencies { implementation files('lib/one-1.0.jar') }");
+        let (directory, query) = project(&[files, &[build]].concat()).unwrap();
+        let lib = directory.path().join("project/pay/lib");
+        write_jar(&lib.join("one-1.0.jar"), &[("a/Shape.class", ""), ("a/Dot.class", "")]);
+        if sources {
+            let shape = ("a/Shape.java", "package a; public interface Shape { int size(); }");
+            let dot =
+                ("a/Dot.java", "package a; public class Dot implements Shape { public int size() { return 1; } }");
+            write_jar(&lib.join("one-1.0-sources.jar"), &[shape, dot]);
+        }
+        let (_, places) = declarations(&query).map_err(|error| error.to_string())?;
+        let places = places.iter().map(|(path, _)| {
+            let path = path.to_str().unwrap();
+            path.rsplit_once("project/").map_or_else(|| path.split("one-1.0/").nth(1), |(_, path)| Some(path))
+        });
+        Ok(places.map(|path| path.unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn test_declarations_in_a_jar_of_the_module() {
+        let declared = |files: &[(&str, &str)]| declared_with_jar(files, true).unwrap_or_default();
+        let source = "import a.Dot; class A { int b = new Dot().^size(); }";
+        let (pay, other) = (("pay/src/main/java/A.java", source), ("other/src/main/java/A.java", source));
+        assert_eq!(declared(&[pay]), ["a/Dot.java"]);
+        // Another module doesn't see it.
+        assert!(declared(&[other]).is_empty());
+        let same = "package a; public class Dot { public int size() { return 2; } }";
+        // A class of the project is only meant where the module can see it.
+        let in_other = ("other/src/main/java/a/Dot.java", same);
+        assert_eq!(declared(&[pay, in_other]), ["a/Dot.java"]);
+        assert_eq!(declared(&[other, in_other]), ["other/src/main/java/a/Dot.java"]);
+        let in_pay = ("pay/src/main/java/a/Dot.java", same);
+        assert_eq!(declared(&[pay, in_pay]), ["pay/src/main/java/a/Dot.java"]);
+        assert_eq!(declared(&[pay, in_pay, in_other]), ["pay/src/main/java/a/Dot.java"]);
+
+        let why = declared_with_jar(&[pay], false).unwrap_err();
+        assert!(why.contains("The source of one-1.0 is missing"), "{why}");
+        // Nor is that of another module shown instead.
+        declared_with_jar(&[pay, in_other], false).unwrap_err();
     }
 
     #[test]

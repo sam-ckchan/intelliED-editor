@@ -458,6 +458,7 @@ pub(crate) fn overridden_relation(index: &Index, related: &Related<MethodId>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_maven::tests::write_jar;
     use crate::java_search::tests::project;
     use crate::java_search::tests::project_with_library;
 
@@ -693,5 +694,22 @@ mod tests {
         let expected = ["project/src/main/java/b/B.java area", "taken/org.a/a-1.0/org/a/Dot.java area"];
         assert_eq!(found_with_library(Direction::Down, source), expected);
         assert_eq!(found_with_library(Direction::Up, "class ^B {}"), ["taken/org.a/a-1.0/org/a/Shape.java area"]);
+    }
+
+    #[test]
+    fn test_implementations_of_a_jar_in_the_project() {
+        let source = "import org.a.Shape; class B implements ^Shape { public int area() { return 1; } }";
+        let build = ("pay/build.gradle", "dependencies { implementation files('lib/a-1.0.jar') }");
+        let other = ("other/src/main/java/C.java", "import org.a.Shape; class C implements Shape {}");
+        let (directory, query) = project(&[("pay/src/main/java/B.java", source), build, other]).unwrap();
+        let lib = directory.path().join("project/pay/lib");
+        write_jar(&lib.join("a-1.0.jar"), &[("org/a/Shape.class", "")]);
+        write_jar(&lib.join("a-1.0-sources.jar"), &LIBRARY);
+        let found = find(query, Direction::Down).unwrap();
+        let mut names: Vec<_> =
+            found.certain.iter().map(|(path, _, name)| (Path::new(path).is_file(), name.as_str())).collect();
+        names.sort_unstable();
+        // The other module doesn't see the jar, so its `Shape` is an unknown one.
+        assert_eq!(names, [(true, "B"), (true, "Dot")]);
     }
 }

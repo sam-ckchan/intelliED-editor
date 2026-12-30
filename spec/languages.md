@@ -504,6 +504,15 @@
       its source has to be downloaded first, the versions that have it, and about how large it is, going by the jar
       (0.7 of it, as for most libraries that have both). Whether it was published can't be known offline.
     - Go to definition and go to implementation read them. Usages, rename and inline treat Maven libraries as unknown.
+  - Jars that the project keeps itself are libraries too (`project::java_jars`): those that a module's build file names
+    as a dependency with `files("lib/a-1.0.jar")`, or in a folder with `fileTree("lib")`, with `a-1.0-sources.jar` next
+    to them. They open and are searched like Maven libraries.
+    - Who sees one decides, as several libraries and modules may have a class of the same name: the module itself, and
+      those that depend on it if it is an `api` dependency. The classes of the module and of the modules that it depends
+      on come first, then its own jars, then everything else.
+    - Without a source jar, a toast says that it is missing. The class of another library with the same name isn't shown
+      instead, and nothing is decompiled.
+    - Only paths written as text are read, relative to the module: no variables and no `rootProject.files(…)`.
   - What changes code (rename, inline, extract, imports) works in files of the project only.
   - The declaration inside the file comes from its outline, so the cursor lands
     on the type or member name. Buffers opened for this are parsed at once

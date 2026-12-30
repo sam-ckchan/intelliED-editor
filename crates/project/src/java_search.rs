@@ -41,8 +41,11 @@ use crate::java_index::field;
 use crate::java_index::kids;
 use crate::java_index::node_at;
 use crate::java_index::read_source;
+use crate::java_jars::ProjectJars;
 use crate::java_libraries::Libraries;
 use crate::java_maven::MavenSources;
+use crate::java_maven::Missing;
+use crate::java_maven::maven_sources_dir;
 use crate::java_navigation::jdk;
 use crate::java_navigation::library_sources;
 use crate::java_navigation::modules_in;
@@ -104,6 +107,8 @@ pub(crate) struct JavaQuery {
     pub(crate) library: Library,
     /// Only for going to definitions: reading libraries as well would slow a search down.
     pub(crate) maven: Arc<MavenSources>,
+    /// Those that modules of the project keep themselves.
+    pub(crate) jars: Arc<ProjectJars>,
     pub(crate) effort: Effort,
 }
 
@@ -115,6 +120,11 @@ impl JavaQuery {
             self.gradle_files.extend(build_files.into_iter().filter(|path| path.is_file()));
         }
         self.roots.push(repository);
+    }
+
+    /// The libraries that a source was asked from in vain.
+    pub(crate) fn missing(&self) -> Vec<Missing> {
+        self.jars.missing().into_iter().chain(self.maven.missing()).collect()
     }
 
     pub(crate) fn is_in_project(&self, path: &Path) -> bool {
@@ -130,7 +140,9 @@ impl JavaQuery {
             return libraries;
         }
         // Its own jars come first, as other libraries may have copies of its classes.
-        for (jar, folder) in self.maven.sources_of(file) {
+        let (own_jars, other_jars): (Vec<_>, Vec<_>) =
+            self.jars.sources().into_iter().partition(|(_, folder)| file.starts_with(folder));
+        for (jar, folder) in self.maven.sources_of(file).into_iter().chain(own_jars) {
             libraries.add_jar(&jar, folder);
         }
         let repositories = self.maven.used_modules(sibling_modules(&self.roots));
@@ -141,6 +153,9 @@ impl JavaQuery {
             if !repositories.iter().any(is_repository) {
                 libraries.add_jar(&jar, folder);
             }
+        }
+        for (jar, folder) in other_jars {
+            libraries.add_jar(&jar, folder);
         }
         if let Some((archive, sources)) = jdk() {
             libraries.add_jdk(archive, sources.clone(), file.starts_with(sources));
@@ -300,8 +315,10 @@ impl Project {
             let parents = roots.iter().filter_map(|root| root.parent().map(Path::to_path_buf)).collect();
             let library = library_sources(parents, roots.iter().chain(&repository).cloned().collect());
             let maven = Arc::new(MavenSources::new(roots.clone(), gradle_files.clone()));
+            let jars = Arc::new(ProjectJars::new(gradle_files.clone(), maven_sources_dir()));
             let effort = Effort::default();
-            let mut query = JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, maven, effort };
+            let mut query =
+                JavaQuery { path, offset, files, gradle_files, roots, unsaved, library, maven, jars, effort };
             if let Some(repository) = repository {
                 query.add_repository(repository);
             }
@@ -654,6 +671,7 @@ pub(crate) fn scan(query: &JavaQuery, names: &HashSet<&str>) -> Scan {
             dependencies: dependencies(query),
             library: query.library.clone(),
             archived: Libraries::default(),
+            jars: query.jars.clone(),
         },
         with: HashMap::default(),
         heirs: HashMap::default(),
@@ -975,9 +993,10 @@ pub(crate) mod tests {
             maven: Arc::new(MavenSources::with_cache(
                 root.join("gradle"),
                 directory.path().join("taken"),
-                vec![root],
+                vec![root.clone()],
                 Vec::new(),
             )),
+            jars: Arc::new(ProjectJars::new(all("gradle"), directory.path().join("taken"))),
             effort: Effort::default(),
             library: std::sync::Arc::new(move |relative| Some(library.join(relative)).filter(|path| path.is_file())),
         };

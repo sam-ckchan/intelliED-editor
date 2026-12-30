@@ -15,6 +15,7 @@ use rustc_hash::FxHashSet as HashSet;
 use tree_sitter::Node;
 use tree_sitter::Tree;
 
+use crate::java_jars::ProjectJars;
 use crate::java_libraries::Libraries;
 use crate::java_search::Effort;
 
@@ -171,6 +172,8 @@ pub(crate) struct Sources {
     pub(crate) library: Library,
     /// Those that are read from their archives.
     pub(crate) archived: Libraries,
+    /// Those that modules keep themselves.
+    pub(crate) jars: Arc<ProjectJars>,
 }
 
 /// A file's text with the line ends that buffers have.
@@ -208,6 +211,18 @@ impl Sources {
             [path] => Visible::One(path),
             _ => Visible::Ambiguous,
         }
+    }
+
+    /// Whether the module of `from` or one that it depends on has a file with this package path.
+    pub(crate) fn is_own(&self, from: &str, relative: &str) -> bool {
+        let module = module_of(from);
+        let is_seen = |other| other == module || self.dependencies.get(module).is_some_and(|all| all.contains(other));
+        self.project.get(relative).is_some_and(|paths| paths.iter().any(|path| is_seen(module_of(path))))
+    }
+
+    /// Whether code in `from` means a class of a jar that its module keeps.
+    fn is_in_jar(&self, from: &str, relative: &str) -> bool {
+        self.jars.has(from, relative, &self.dependencies) && !self.is_own(from, relative)
     }
 }
 
@@ -750,6 +765,10 @@ impl<'a> Index<'a> {
 
     fn find_file(&mut self, from: FileId, rel: &str) -> Option<FileId> {
         let src = self.src;
+        if src.is_in_jar(&self.files[from].path, rel) {
+            let path = src.jars.source(&self.files[from].path, rel, &src.dependencies)?;
+            return self.load(&path.to_string_lossy(), false);
+        }
         match src.visible_from(&self.files[from].path, rel) {
             Visible::One(path) => return self.load(path, true),
             Visible::Ambiguous => {
@@ -759,7 +778,8 @@ impl<'a> Index<'a> {
             Visible::None => {}
         }
         if !self.lib_paths.contains_key(rel) {
-            let found = src.archived.source(&self.files[from].path, rel).or_else(|| (src.library)(rel));
+            let found = src.archived.source(&self.files[from].path, rel).filter(|path| !src.jars.is_in_jar(path));
+            let found = found.or_else(|| (src.library)(rel));
             let found = found.map(|path| path.to_string_lossy().into_owned());
             self.lib_paths.insert(rel.into(), found);
         }
@@ -3252,8 +3272,9 @@ mod tests {
             project: HashMap::default(),
             unsaved: HashMap::default(),
             dependencies: HashMap::default(),
-            library: std::sync::Arc::new(|_| None),
+            library: Arc::new(|_| None),
             archived: Libraries::default(),
+            jars: Arc::default(),
         };
         let mut index = Index::new(&sources);
         index.parse_ahead(vec![first.clone(), none.clone()], &Effort::default());
@@ -3298,8 +3319,9 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            library: std::sync::Arc::new(|_| None),
+            library: Arc::new(|_| None),
             archived: Libraries::default(),
+            jars: Arc::default(),
         };
         let seen = |from: &str, relative: &str| match sources.visible_from(from, relative) {
             Visible::One(path) => module_of(path).to_string(),

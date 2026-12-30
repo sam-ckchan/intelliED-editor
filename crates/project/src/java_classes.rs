@@ -25,6 +25,7 @@ use crate::java_index::kids;
 use crate::java_index::module_of;
 use crate::java_index::node_at;
 use crate::java_maven::ClassPath;
+use crate::java_maven::public_classes;
 use crate::java_navigation::jdk_classes_named;
 use crate::java_navigation::sibling_modules;
 use crate::java_search::JavaQuery;
@@ -135,7 +136,7 @@ pub(crate) fn find_classes(query: &JavaQuery) -> Result<Vec<FoundClass>> {
         let class_path = search.class_path();
         search.siblings(class_path.as_ref());
         search.jdk();
-        search.libraries(class_path.as_ref());
+        search.libraries(class_path.as_ref(), &scan.sources.dependencies);
         search.nested(&used);
         let mut found = search.found;
         // A wildcard import would already give it.
@@ -327,8 +328,11 @@ impl Search<'_, '_> {
         }
     }
 
-    fn libraries(&mut self, class_path: Option<&ClassPath>) {
-        for (class, is_annotation) in self.query.maven.classes_named(&self.unknown.name, class_path) {
+    fn libraries(&mut self, class_path: Option<&ClassPath>, dependencies: &HashMap<String, HashSet<String>>) {
+        let name = &self.unknown.name;
+        let jars = self.query.jars.jars(self.path, dependencies);
+        let in_jars = jars.iter().flat_map(|jar| public_classes(jar, name));
+        for (class, is_annotation) in in_jars.chain(self.query.maven.classes_named(name, class_path)) {
             if is_annotation || !self.unknown.is_annotation {
                 self.found.push(class);
             }
