@@ -33,8 +33,8 @@ Metal, so the OS sees no UI structure; the app reports what it painted itself.
 
 - `edctl launch` runs the app in the background by default (`ED_BACKGROUND`):
   no Dock icon, never frontmost, and its window is fully transparent, behind
-  every other window and ignores the mouse, so automated runs don't interrupt
-  whoever is using the desktop. Copy and paste use a private clipboard, not the
+  every other window, ignores the mouse and is left out of Mission Control and
+  Cmd+`, so automated runs don't interrupt whoever is using the desktop. Copy and paste use a private clipboard, not the
   user's. The window still lays out and draws, so
   `tree`, `state` and `screenshot` work as usual. `--foreground` shows it
   and brings it forward: needed for checks that depend on the window being

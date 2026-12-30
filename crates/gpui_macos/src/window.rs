@@ -811,10 +811,19 @@ fn in_window_prompts() -> bool {
     IN_WINDOW_PROMPTS.load(Ordering::Acquire)
 }
 
+/// `behavior` for a window that Mission Control and the window switcher leave out.
+fn left_out_of_mission_control(behavior: NSWindowCollectionBehavior) -> NSWindowCollectionBehavior {
+    // Only one of these three may be set.
+    let others = NSWindowCollectionBehavior::Managed | NSWindowCollectionBehavior::Stationary;
+    behavior.difference(others) | NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle
+}
+
 /// Shows `native_window` for automation only: fully transparent, ignoring
-/// the mouse, behind every other window, and not key.
+/// the mouse, behind every other window, not key, and not in Mission Control.
 unsafe fn show_in_background(native_window: id) {
     unsafe {
+        let behavior: NSWindowCollectionBehavior = msg_send![native_window, collectionBehavior];
+        let _: () = msg_send![native_window, setCollectionBehavior: left_out_of_mission_control(behavior)];
         let _: () = msg_send![native_window, setAlphaValue: 0.0_f64];
         let _: () = msg_send![native_window, setIgnoresMouseEvents: true];
         let _: () = msg_send![native_window, orderBack: nil];
@@ -3220,6 +3229,7 @@ fn add_titlebar_accessory_view_controller(this: &AnyObject, view_controller: id)
 mod tests {
     use gpui::Keystroke;
 
+    use super::NSWindowCollectionBehavior as Behavior;
     use super::should_send_key_to_ime_first;
 
     #[test]
@@ -3229,6 +3239,15 @@ mod tests {
         assert!(super::in_window_prompts());
         super::set_in_window_prompts(false);
         assert!(!super::in_window_prompts());
+    }
+
+    #[test]
+    fn a_background_window_is_left_out_of_mission_control() {
+        let kept = Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary;
+        let left_out = Behavior::Transient | Behavior::IgnoresCycle;
+        assert_eq!(super::left_out_of_mission_control(Behavior::empty()), left_out);
+        assert_eq!(super::left_out_of_mission_control(kept | Behavior::Managed), kept | left_out);
+        assert_eq!(super::left_out_of_mission_control(kept | Behavior::Stationary), kept | left_out);
     }
 
     #[test]
