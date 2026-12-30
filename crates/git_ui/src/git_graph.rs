@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
@@ -1417,6 +1418,8 @@ pub struct GitGraph {
     selected_entry_idx: Option<usize>,
     /// The other end of a range selection; `selected_entry_idx` is the end that moves.
     range_anchor_idx: Option<usize>,
+    /// The rows picked one by one with cmd, at least two; `range_anchor_idx` is then another one of them.
+    picked_rows: Option<BTreeSet<usize>>,
     /// The rows a range's combined diff sums up: its two ends until it has loaded.
     range_rows: Rc<FxHashSet<usize>>,
     hovered_entry_idx: Option<usize>,
@@ -1480,6 +1483,7 @@ impl GitGraph {
         self.selected_entry_idx = None;
         // Rows shift on a reload: a range collapses to the commit last picked.
         self.range_anchor_idx = None;
+        self.picked_rows = None;
         self.range_rows = Rc::default();
         self.invalidate_state(cx);
     }
@@ -1788,6 +1792,7 @@ impl GitGraph {
             column_visibility,
             selected_entry_idx: None,
             range_anchor_idx: None,
+            picked_rows: None,
             range_rows: Rc::default(),
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
@@ -2357,6 +2362,7 @@ impl GitGraph {
             return;
         }
         self.range_anchor_idx = None;
+        self.picked_rows = None;
         self.move_selection(idx, scroll_strategy, cx);
     }
 
@@ -2366,9 +2372,52 @@ impl GitGraph {
         if idx >= self.graph_data.commits.len() {
             return;
         }
-        let anchor = self.range_anchor_idx.or(self.selected_entry_idx).unwrap_or(idx);
+        // From the row picked last, or on from the range's other end.
+        let anchor = self.range_anchor_idx.filter(|_| self.picked_rows.is_none());
+        let anchor = anchor.or(self.selected_entry_idx).unwrap_or(idx);
+        self.picked_rows = None;
         self.range_anchor_idx = (anchor != idx).then_some(anchor);
         self.move_selection(idx, scroll_strategy, cx);
+    }
+
+    /// Adds the row at `idx` to the selected ones, or takes it out.
+    fn toggle_selection(&mut self, idx: usize, scroll_strategy: ScrollStrategy, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_entry_idx.filter(|_| idx < self.graph_data.commits.len()) else {
+            self.select_entry(idx, scroll_strategy, cx);
+            return;
+        };
+        let rows = match (&self.picked_rows, self.range_ends()) {
+            (Some(rows), _) => rows.clone(),
+            // Until it has loaded, the rows of a range are only its ends.
+            (None, Some((newer, older))) if !self.is_range_loaded(cx) => (newer..=older).collect(),
+            (None, Some(_)) => self.range_rows.iter().copied().collect(),
+            (None, None) => BTreeSet::from([selected]),
+        };
+        let (rows, selected) = toggled_rows(rows, idx);
+        let Some(anchor) = rows.iter().copied().find(|row| *row != selected) else {
+            self.select_entry(selected, scroll_strategy, cx);
+            return;
+        };
+        self.range_anchor_idx = Some(anchor);
+        self.picked_rows = Some(rows);
+        self.move_selection(selected, scroll_strategy, cx);
+    }
+
+    fn is_range_loaded(&self, cx: &App) -> bool {
+        self.commit_details.read(cx).range().is_some_and(|range| !range.commits.is_empty())
+    }
+
+    /// The upper and the lower end of the selected rows; `None` for a single commit.
+    fn range_ends(&self) -> Option<(usize, usize)> {
+        match &self.picked_rows {
+            Some(rows) => Some((*rows.first()?, *rows.last()?)),
+            None => range_ends(self.range_anchor_idx, self.selected_entry_idx),
+        }
+    }
+
+    /// The rows that the changes shown are limited to; `None` for all from the older end to the newer one.
+    fn limiting_rows(&self) -> Option<Vec<usize>> {
+        limiting_rows(self.range_ends()?, self.picked_rows.as_ref(), hides_commits(&self.data_source()))
     }
 
     fn extend_selection_up(&mut self, _: &ExtendSelectionUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -2385,10 +2434,14 @@ impl GitGraph {
 
     /// The rows of the range's ends until it has loaded, then of every commit it sums up.
     fn sync_range_rows(&mut self, cx: &App) {
-        let Some((newer, older)) = range_ends(self.range_anchor_idx, self.selected_entry_idx) else {
+        let Some((newer, older)) = self.range_ends() else {
             self.range_rows = Rc::default();
             return;
         };
+        if let Some(rows) = self.limiting_rows() {
+            self.range_rows = Rc::new(rows.into_iter().collect());
+            return;
+        }
         let commits = self.commit_details.read(cx).range().map(|range| Arc::clone(&range.commits));
         let repository = self.get_repository(cx);
         let graph_data =
@@ -2418,12 +2471,15 @@ impl GitGraph {
         let sha = commit.data.sha;
         let ref_names = commit.data.ref_names.clone();
         let history_path = history_reveal_path(&self.log_source);
-        let range = range_ends(self.range_anchor_idx, Some(idx)).and_then(|(newer, older)| {
+        let picked = self.limiting_rows().unwrap_or_default();
+        let picked = picked.into_iter().filter_map(|row| Some(self.graph_data.commits.get(row)?.data.sha)).collect();
+        let range = self.range_ends().and_then(|(newer, older)| {
             let (newer, older) = (self.graph_data.commits.get(newer)?, self.graph_data.commits.get(older)?);
             let refs = |commit: &CommitEntry| RangeEndRefs { names: commit.data.ref_names.clone(), nearest: None };
             let range = CommitRange {
                 older_refs: refs(older),
                 newer_refs: refs(newer),
+                picked,
                 ..CommitRange::unloaded(older.data.sha)
             };
             Some((newer.data.sha, range))
@@ -3629,10 +3685,15 @@ impl GitGraph {
             focus_handle.focus(window, cx);
         }
 
-        // Shift or cmd picks the other end of a range.
+        // Shift picks the other end of a range, cmd a single row more or less.
         let modifiers = event.modifiers();
-        if modifiers.shift || modifiers.platform {
+        if modifiers.shift {
             self.extend_selection(entry_idx, scroll_strategy, cx);
+        } else if modifiers.platform {
+            // The second click of a double click opens the diff, and takes nothing out again.
+            if event.click_count() == 1 {
+                self.toggle_selection(entry_idx, scroll_strategy, cx);
+            }
         } else {
             self.select_entry(entry_idx, scroll_strategy, cx);
         }
@@ -4172,6 +4233,39 @@ fn range_ends(anchor: Option<usize>, selected: Option<usize>) -> Option<(usize, 
     (anchor != selected).then(|| (anchor.min(selected), anchor.max(selected)))
 }
 
+/// `rows` with the one at `idx` put in or taken out, but never the last one, and the row that then
+/// counts as selected last: `idx`, or the closest one left.
+fn toggled_rows(mut rows: BTreeSet<usize>, idx: usize) -> (BTreeSet<usize>, usize) {
+    if !rows.remove(&idx) || rows.is_empty() {
+        rows.insert(idx);
+    }
+    let selected = rows.iter().copied().min_by_key(|row| row.abs_diff(idx)).unwrap_or(idx);
+    (rows, selected)
+}
+
+/// Whether a log of `source` can leave out commits between two that it shows. One of a branch has
+/// everything that its commits follow from.
+const fn hides_commits(source: &LogSource) -> bool {
+    match source {
+        LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => false,
+        LogSource::Range { .. } | LogSource::Path(_) | LogSource::ByAuthors { .. } => true,
+    }
+}
+
+/// The rows to limit a selection's changes to, from the top: every one that is selected when the log
+/// hides commits or a row between the ends isn't.
+fn limiting_rows(
+    (newer, older): (usize, usize),
+    picked: Option<&BTreeSet<usize>>,
+    hides_commits: bool,
+) -> Option<Vec<usize>> {
+    match picked {
+        Some(rows) if hides_commits || rows.len() != older - newer + 1 => Some(rows.iter().copied().collect()),
+        None if hides_commits => Some((newer..=older).collect()),
+        _ => None,
+    }
+}
+
 /// The rows highlighted for a range: its ends and the loaded `commits` that have a row.
 fn range_row_set(
     newer: usize,
@@ -4566,6 +4660,41 @@ mod tests {
         assert_eq!(range_ends(Some(3), Some(3)), None);
         assert_eq!(range_ends(None, Some(3)), None);
         assert_eq!(range_ends(Some(3), None), None);
+    }
+
+    #[test]
+    fn test_toggled_rows() {
+        let toggled = |rows: &[usize], idx| {
+            let (rows, selected) = super::toggled_rows(rows.iter().copied().collect(), idx);
+            (rows.into_iter().collect::<Vec<_>>(), selected)
+        };
+        assert_eq!(toggled(&[2], 5), (vec![2, 5], 5));
+        assert_eq!(toggled(&[2, 5, 9], 5), (vec![2, 9], 2));
+        assert_eq!(toggled(&[2, 5], 2), (vec![5], 5));
+        // Something stays selected.
+        assert_eq!(toggled(&[2], 2), (vec![2], 2));
+    }
+
+    #[test]
+    fn test_limiting_rows() {
+        let picked = |rows: &[usize]| Some(rows.iter().copied().collect::<std::collections::BTreeSet<_>>());
+        // A whole range of a log that hides nothing is git's own range.
+        assert_eq!(super::limiting_rows((2, 5), None, false), None);
+        assert_eq!(super::limiting_rows((2, 4), picked(&[2, 3, 4]).as_ref(), false), None);
+        assert_eq!(super::limiting_rows((2, 4), picked(&[2, 4]).as_ref(), false), Some(vec![2, 4]));
+        assert_eq!(super::limiting_rows((2, 5), None, true), Some(vec![2, 3, 4, 5]));
+        assert_eq!(super::limiting_rows((2, 5), picked(&[2, 3, 5]).as_ref(), true), Some(vec![2, 3, 5]));
+    }
+
+    #[test]
+    fn test_hides_commits() {
+        let oid = "1".repeat(40).parse::<Oid>().unwrap();
+        assert!(!super::hides_commits(&LogSource::All));
+        assert!(!super::hides_commits(&LogSource::Branch("refs/heads/main".into())));
+        assert!(super::hides_commits(&LogSource::Range { older: oid, newer: oid }));
+        assert!(super::hides_commits(&LogSource::Path(RepoPath::new("a.rs").unwrap())));
+        let by_authors = LogSource::ByAuthors { source: Arc::new(LogSource::All), authors: Vec::new() };
+        assert!(super::hides_commits(&by_authors));
     }
 
     #[test]

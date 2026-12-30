@@ -60,7 +60,11 @@ use crate::authors::CommitAuthors;
 use crate::blame::Blame;
 use crate::commit::CommitDiffObject;
 use crate::commit::CommitDiffObjectKind;
+use crate::commit::FileChange;
 use crate::commit::parse_git_diff_raw;
+use crate::picked_commits::FileVersions;
+use crate::picked_commits::join_picked_changes;
+use crate::picked_commits::load_picked_changes;
 use crate::stash::GitStash;
 use crate::status;
 use crate::status::DiffTreeType;
@@ -486,13 +490,16 @@ pub struct CommitDiff {
     pub is_shallow_boundary: bool,
 }
 
-/// The combined diff of the commits between two picked in the history.
+/// The combined diff of the commits between two picked in the history, or of only some of them.
 #[derive(Debug)]
 pub struct CommitRangeDiff {
     /// The commits the diff sums up, newest first: only the two picked for `is_compare`.
     pub commits: Vec<Oid>,
     /// The older commit is not an ancestor of the newer: the diff compares their trees.
     pub is_compare: bool,
+    /// Commits between the two are left out: every file has its own `versions`, and one that such a
+    /// commit changed in between is there more than once.
+    pub has_gaps: bool,
     pub diff: CommitDiff,
 }
 
@@ -514,6 +521,8 @@ pub struct CommitFile {
     pub old_content: Option<Vec<u8>>,
     pub new_content: Option<Vec<u8>>,
     pub is_binary: bool,
+    /// The commits summed up, in a diff with gaps: see `CommitRangeDiff::has_gaps`.
+    pub versions: Option<FileVersions>,
 }
 
 impl CommitFile {
@@ -579,10 +588,14 @@ async fn load_commit_object<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// Reads both sides of every change in `raw_diff` (`--raw --no-abbrev -z`) through one `cat-file`.
+/// Reads both sides of every change in `raw_diff` (`--raw --no-abbrev -z`).
 async fn load_changed_files(git: &GitBinary, raw_diff: &str) -> Result<Vec<CommitFile>> {
-    let changes = parse_git_diff_raw(raw_diff);
+    let changes = parse_git_diff_raw(raw_diff).map(|change| change.map(FileChange::from)).collect::<Result<_>>()?;
+    load_changed_objects(git, changes).await
+}
 
+/// Reads both sides of every change through one `cat-file`.
+async fn load_changed_objects(git: &GitBinary, changes: Vec<FileChange<'_>>) -> Result<Vec<CommitFile>> {
     let mut cat_file_process = git
         .build_command(&["cat-file", "--batch=%(objectsize)"])
         .stdin(Stdio::piped())
@@ -599,7 +612,6 @@ async fn load_changed_files(git: &GitBinary, raw_diff: &str) -> Result<Vec<Commi
     let mut info_line = String::new();
     let mut newline = *b"\0";
     for change in changes {
-        let change = change?;
         let path = change.path;
         // git-show outputs `/`-delimited paths even on Windows.
         let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
@@ -627,7 +639,13 @@ async fn load_changed_files(git: &GitBinary, raw_diff: &str) -> Result<Vec<Commi
         let new_content = new_object.map(|object| object.content);
         let old_content = old_object.map(|object| object.content);
 
-        files.push(CommitFile { path: RepoPath(Arc::from(rel_path)), old_content, new_content, is_binary })
+        files.push(CommitFile {
+            path: RepoPath(Arc::from(rel_path)),
+            old_content,
+            new_content,
+            is_binary,
+            versions: change.versions,
+        })
     }
 
     Ok(files)
@@ -638,7 +656,9 @@ const fn commit_range_diff_args<'a>(base: &'a str, newer: &'a str) -> [&'a str; 
     ["diff-tree", "-r", "-z", "--no-renames", "--raw", "--no-abbrev", base, newer]
 }
 
-async fn load_range_diff(git: &GitBinary, older: &str, newer: &str) -> Result<CommitRangeDiff> {
+/// `picked`, newest first, limits the diff to those commits: `older` and `newer` are its ends. Empty for
+/// all of them.
+async fn load_range_diff(git: &GitBinary, older: &str, newer: &str, picked: &[Oid]) -> Result<CommitRangeDiff> {
     let ancestry = git
         .build_command(&["merge-base", "--is-ancestor", older, newer])
         .output()
@@ -660,6 +680,12 @@ async fn load_range_diff(git: &GitBinary, older: &str, newer: &str) -> Result<Co
         };
         (base, parse_rev_list(&git.run(&["rev-list", &rev_list_range]).await?))
     };
+    if leaves_out_commits(&commits, picked) || (is_compare && !picked.is_empty()) {
+        let (changes, own_files) = load_picked_changes(git, picked).await?;
+        let files = load_changed_objects(git, join_picked_changes(&changes, &own_files)?).await?;
+        let diff = CommitDiff { files, is_shallow_boundary: false };
+        return Ok(CommitRangeDiff { commits: picked.to_vec(), is_compare: false, has_gaps: true, diff });
+    }
     let diff_output = git
         .build_command(&commit_range_diff_args(&base, newer))
         .stdin(Stdio::null())
@@ -672,7 +698,14 @@ async fn load_range_diff(git: &GitBinary, older: &str, newer: &str) -> Result<Co
         String::from_utf8_lossy(&diff_output.stderr)
     );
     let files = load_changed_files(git, &String::from_utf8_lossy(&diff_output.stdout)).await?;
-    Ok(CommitRangeDiff { commits, is_compare, diff: CommitDiff { files, is_shallow_boundary: false } })
+    let diff = CommitDiff { files, is_shallow_boundary: false };
+    Ok(CommitRangeDiff { commits, is_compare, has_gaps: false, diff })
+}
+
+/// Whether `picked` isn't all of a range's `commits`; empty stands for all.
+fn leaves_out_commits(commits: &[Oid], picked: &[Oid]) -> bool {
+    let picked: HashSet<_> = picked.iter().collect();
+    !picked.is_empty() && (picked.len() != commits.len() || commits.iter().any(|commit| !picked.contains(commit)))
 }
 
 /// Names `commit` after a local or remote branch, never a tag or a remote's `HEAD` alias.
@@ -1114,8 +1147,14 @@ pub trait GitRepository: Send + Sync {
     fn commits_between(&self, older: Oid, newer: String) -> BoxFuture<'_, Result<Vec<Oid>>>;
 
     /// The changes from before `older` up to `newer`, or between the two when
-    /// `older` is not an ancestor of `newer`.
-    fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>>;
+    /// `older` is not an ancestor of `newer`. Only those of `picked`, newest first, unless it is empty.
+    fn load_commit_range(
+        &self,
+        older: String,
+        newer: String,
+        picked: Arc<[Oid]>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitRangeDiff>>;
     fn blame(&self, path: RepoPath, content: Rope, line_ending: LineEnding) -> BoxFuture<'_, Result<Blame>>;
 
     fn blame_at_revision(&self, path: RepoPath, revision: Oid) -> BoxFuture<'_, Result<Blame>>;
@@ -1530,9 +1569,15 @@ impl GitRepository for RealGitRepository {
         self.executor.spawn(async move { load_commits_between(&git, older, &newer).await }).boxed()
     }
 
-    fn load_commit_range(&self, older: String, newer: String, cx: AsyncApp) -> BoxFuture<'_, Result<CommitRangeDiff>> {
+    fn load_commit_range(
+        &self,
+        older: String,
+        newer: String,
+        picked: Arc<[Oid]>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitRangeDiff>> {
         let git = self.git_binary();
-        cx.background_spawn(async move { load_range_diff(&git, &older, &newer).await }).boxed()
+        cx.background_spawn(async move { load_range_diff(&git, &older, &newer, &picked).await }).boxed()
     }
 
     fn reset(&self, commit: String, mode: ResetMode, env: Arc<FxHashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
@@ -3819,7 +3864,7 @@ mod tests {
         let repo = TestRepo::new();
         let sha = |revision: &str| repo.git(&["rev-parse", revision]);
         let load = |older: &str, newer: &str| {
-            let range = block_on(super::load_range_diff(&repo.binary(), &sha(older), &sha(newer))).unwrap();
+            let range = block_on(super::load_range_diff(&repo.binary(), &sha(older), &sha(newer), &[])).unwrap();
             let text = |content: Option<Vec<u8>>| content.map(|content| String::from_utf8(content).unwrap());
             let files: Vec<_> = range
                 .diff
@@ -3855,6 +3900,115 @@ mod tests {
                 file("c.txt", Some("4\n"), None)
             ]
         );
+    }
+
+    #[test]
+    fn leaves_out_commits_of_the_range() {
+        let [a, b, c] = ['a', 'b', 'c'].map(|digit| digit.to_string().repeat(40).parse::<super::Oid>().unwrap());
+        assert!(!super::leaves_out_commits(&[a, b], &[]));
+        assert!(!super::leaves_out_commits(&[a, b], &[b, a]));
+        assert!(super::leaves_out_commits(&[a, b, c], &[a, c]));
+        // As many, but one of them on another branch.
+        assert!(super::leaves_out_commits(&[a, b], &[a, c]));
+    }
+
+    /// Commits of two people on the same lines, a merge, a file added and deleted, and a root commit.
+    #[test]
+    fn load_range_diff_of_picked_commits_leaves_out_the_others() {
+        let repo = TestRepo::new();
+        repo.git(&["switch", "-q", "main"]);
+        let mut commits = std::collections::HashMap::new();
+        let mut commit = |name: &'static str, file: &str, content: &str| {
+            repo.commit(name, file, content);
+            commits.insert(name, repo.git(&["rev-parse", "HEAD"]));
+        };
+        commit("mine 1", "f.txt", "one\nmine\n");
+        commit("mine 2", "f.txt", "one\nmine\nmine 2\n");
+        commit("theirs", "f.txt", "one\nmine\ntheirs\nmine 2\n");
+        commit("mine 3", "f.txt", "one\ntheirs\nmine 2\n");
+        commit("add", "gone.txt", "x\n");
+        commit("theirs 2", "b.txt", "theirs\n");
+        std::fs::remove_file(repo.dir.path().join("gone.txt")).unwrap();
+        commit("delete", "g.txt", "mine\n");
+        commits.insert("root", repo.git(&["rev-parse", "main~9"]));
+        let pick = |names: &[&str]| {
+            let picked: Vec<super::Oid> = names.iter().map(|name| commits[name].parse().unwrap()).collect();
+            let (newer, older) = (commits[names[0]].as_str(), commits[names[names.len() - 1]].as_str());
+            let range = block_on(super::load_range_diff(&repo.binary(), older, newer, &picked)).unwrap();
+            assert_eq!(range.commits, picked);
+            assert!(!range.is_compare);
+            let text = |content: Option<Vec<u8>>| content.map_or("-".into(), |it| String::from_utf8(it).unwrap());
+            let files: Vec<String> = range
+                .diff
+                .files
+                .into_iter()
+                .map(|file| {
+                    let count = file.versions.map_or(0, |versions| versions.commits.len());
+                    format!(
+                        "{} {count}: {} > {}",
+                        file.path.as_unix_str(),
+                        text(file.old_content),
+                        text(file.new_content)
+                    )
+                    .replace('\n', "|")
+                })
+                .collect();
+            (range.has_gaps, files)
+        };
+
+        // Nothing between them: the plain range.
+        assert_eq!(pick(&["mine 2", "mine 1"]), (false, vec!["f.txt 0: - > one|mine|mine 2|".to_string()]));
+        // Another commit changed the file in between: in two parts, without its line as a change.
+        let first = "f.txt 2: - > one|mine|mine 2|".to_string();
+        let second = "f.txt 1: one|mine|theirs|mine 2| > one|theirs|mine 2|".to_string();
+        assert_eq!(pick(&["mine 3", "mine 2", "mine 1"]), (true, vec![first, second]));
+        // A file added and deleted again is gone, and what others did in between isn't there.
+        assert_eq!(pick(&["delete", "add"]), (true, vec!["g.txt 1: - > mine|".to_string()]));
+        // The root commit adds its files.
+        let root = "a.txt 1: - > 1|".to_string();
+        assert_eq!(pick(&["delete", "add", "root"]), (true, vec![root, "g.txt 1: - > mine|".to_string()]));
+    }
+
+    #[test]
+    fn load_range_diff_of_picked_merges_shows_only_what_they_changed() {
+        let repo = TestRepo::new();
+        let lines = |changed: &[(usize, &str)]| -> String {
+            (0..9).map(|ix| changed.iter().find(|(row, _)| *row == ix).map_or("=\n", |(_, line)| line)).collect()
+        };
+        repo.git(&["switch", "-q", "main"]);
+        repo.commit("base", "f.txt", &lines(&[]));
+        repo.git(&["switch", "-q", "-c", "side"]);
+        repo.commit("side", "f.txt", &lines(&[(8, "side\n")]));
+        repo.commit("side 2", "side.txt", "side\n");
+        repo.git(&["switch", "-q", "main"]);
+        repo.commit("mine", "f.txt", &lines(&[(0, "mine\n")]));
+        // Git merges the two changes of the file by itself.
+        repo.git(&["merge", "-q", "-m", "clean", "side"]);
+        let clean = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "-q", "-c", "side3"]);
+        repo.commit("side 3", "f.txt", &lines(&[(0, "side 3\n"), (8, "side\n")]));
+        repo.git(&["switch", "-q", "main"]);
+        repo.commit("mine 2", "f.txt", &lines(&[(0, "mine 2\n"), (8, "side\n")]));
+        let mine = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["merge", "-q", "-s", "ours", "--no-commit", "side3"]);
+        repo.commit("resolved", "f.txt", &lines(&[(0, "both\n"), (8, "side\n")]));
+        let resolved = repo.git(&["rev-parse", "HEAD"]);
+
+        let pick = |newer: &str, older: &str| {
+            let picked = [newer, older].map(|sha| sha.parse().unwrap());
+            let range = block_on(super::load_range_diff(&repo.binary(), older, newer, &picked)).unwrap();
+            assert!(range.has_gaps);
+            range.diff.files
+        };
+        let root = repo.git(&["rev-parse", "main~7"]);
+        // What came from the branch is that branch's: nothing of the merge itself is left.
+        let files = pick(&clean, &root);
+        assert_eq!(files.iter().map(|file| file.path.as_unix_str()).collect::<Vec<_>>(), ["a.txt"]);
+        let files = pick(&resolved, &mine);
+        let [file] = files.as_slice() else { panic!("{files:?}") };
+        let versions = file.versions.as_ref().unwrap();
+        assert!(versions.has_merge);
+        assert_eq!((versions.oldest().to_string(), versions.newest().to_string()), (mine, resolved));
     }
 
     #[test]

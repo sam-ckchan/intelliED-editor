@@ -248,6 +248,15 @@ pub(crate) fn render_buffer_header(
         Label::new(text).size(ui::LabelSize::Small).color(Color::Muted).single_line()
     });
 
+    let note =
+        editor_read.addons.values().find_map(|addon| addon.buffer_header_note(buffer_id)).map(|(note, tooltip)| {
+            div()
+                .id(("buffer-header-note", buffer_id.as_u64()))
+                .flex_none()
+                .child(Label::new(note).size(ui::LabelSize::Small).color(Color::Muted).single_line())
+                .tooltip(Tooltip::text(tooltip))
+        });
+
     let include_root = editor_read
         .project
         .as_ref()
@@ -452,6 +461,7 @@ pub(crate) fn render_buffer_header(
                             h_flex()
                                 .gap_2()
                                 .children(occurrences)
+                                .children(note)
                                 .when_some(diff_stat, |this, (added, removed)| {
                                     let ui_font_size = font::ui_font_size(cx);
                                     this.child(WithRemSize::new(ui_font_size).child(DiffStat::new(

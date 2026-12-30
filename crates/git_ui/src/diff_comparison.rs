@@ -42,6 +42,7 @@ const MAX_TOOLTIP_BRANCHES: usize = 10;
 struct Sides {
     old: String,
     new: String,
+    separator: &'static str,
     /// How many commits a range sums up.
     note: Option<String>,
     explanation: String,
@@ -49,11 +50,11 @@ struct Sides {
 
 impl Sides {
     fn new(old: impl Into<String>, new: impl Into<String>, explanation: impl Into<String>) -> Self {
-        Self { old: old.into(), new: new.into(), note: None, explanation: explanation.into() }
+        Self { old: old.into(), new: new.into(), separator: "→", note: None, explanation: explanation.into() }
     }
 
     fn label(&self) -> String {
-        format!("{} → {}", self.old, self.new)
+        format!("{} {} {}", self.old, self.separator, self.new)
     }
 }
 
@@ -81,6 +82,13 @@ fn range_sides(newer: &str, range: &CommitRange) -> Sides {
         return Sides::new(older, new, explanation);
     }
     let summary = range.summary();
+    if range.has_gaps {
+        let explanation = format!(
+            "What the {summary} selected changed, from {older} to {new}, without the commits between them that \
+             aren't. Each file says which of them changed it"
+        );
+        return Sides { separator: "…", note: Some(summary), ..Sides::new(older, new, explanation) };
+    }
     let explanation = format!(
         "What {summary} changed together, from {older} to {new}: the files before {older} (written {older}^) \
          against those at {new}"
@@ -372,6 +380,11 @@ mod tests {
         let sides = range_sides(NEW, &range);
         // The older commit is part of the range, so the old side is what was before it.
         assert_eq!(sides.label(), "1111111^ → 2222222");
+        assert_eq!(sides.note.as_deref(), Some("2 commits"));
+
+        // No single version on either side.
+        let sides = range_sides(NEW, &CommitRange { has_gaps: true, ..range.clone() });
+        assert_eq!(sides.label(), "1111111 … 2222222");
         assert_eq!(sides.note.as_deref(), Some("2 commits"));
 
         let sides = range_sides(NEW, &CommitRange { is_compare: true, ..range });

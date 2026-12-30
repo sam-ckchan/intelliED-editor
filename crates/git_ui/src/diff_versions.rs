@@ -7,16 +7,20 @@ use editor::Addon;
 use editor::DiffSide;
 use editor::DiffSides;
 use git::Oid;
+use git::picked_commits::FileVersions;
 use git::repository::RepoPath;
 use gpui::App;
 use gpui::Entity;
 use gpui::WeakEntity;
+use language::BufferId;
 use language::BufferSnapshot;
 use project::ProjectPath;
 use project::WorktreeId;
+use project::git_store::CommitFile;
 use project::git_store::Repository;
 use project::git_store::diff_buffer_list::DiffBase;
 use project::git_store::diff_buffer_list::DiffBufferList;
+use rustc_hash::FxHashMap;
 
 use crate::commit_details_panel::CommitRange;
 use crate::commit_view::GitBlob;
@@ -39,6 +43,62 @@ pub(crate) struct CommitVersions {
     pub(crate) range: Option<CommitRange>,
     /// The old and the new path of the file, when this shows a renamed one alone.
     pub(crate) renamed: Option<(RepoPath, RepoPath)>,
+    /// What each file compares, when the range has gaps.
+    pub(crate) parts: FxHashMap<BufferId, FilePart>,
+}
+
+/// Commits a file header's tooltip lists before "and N more".
+const MAX_TOOLTIP_COMMITS: usize = 10;
+
+/// One of the parts that other commits' changes divide a file into, in a diff of picked commits.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FilePart {
+    pub(crate) versions: FileVersions,
+    /// From 1.
+    pub(crate) number: usize,
+    pub(crate) count: usize,
+}
+
+impl FilePart {
+    /// The part that `files[ix]` is, with the parts of a file next to each other.
+    pub(crate) fn of(files: &[CommitFile], ix: usize) -> Option<Self> {
+        let versions = files[ix].versions.clone()?;
+        let is_same_file = |file: &&CommitFile| file.path == files[ix].path;
+        let before = files[..ix].iter().rev().take_while(is_same_file).count();
+        let after = files[ix + 1..].iter().take_while(is_same_file).count();
+        Some(Self { versions, number: before + 1, count: before + 1 + after })
+    }
+
+    /// The commits, for the file's header.
+    pub(crate) fn label(&self) -> String {
+        let (oldest, newest) = (self.versions.oldest().display_short(), self.versions.newest().display_short());
+        let commits = match self.versions.commits.len() {
+            1 => newest,
+            2 => format!("{oldest}, {newest}"),
+            count => format!("{oldest} … {newest}, {count} commits"),
+        };
+        let merge = if self.versions.has_merge { ", with merged lines" } else { "" };
+        match self.count {
+            1 => format!("{commits}{merge}"),
+            count => format!("Part {} of {count}: {commits}{merge}", self.number),
+        }
+    }
+
+    pub(crate) fn explanation(&self) -> String {
+        let commits: Vec<_> = self.versions.commits.iter().take(MAX_TOOLTIP_COMMITS).map(Oid::display_short).collect();
+        let more = match self.versions.commits.len().saturating_sub(MAX_TOOLTIP_COMMITS) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let mut lines = vec![format!("What the selected commits changed here: {}{more}", commits.join(", "))];
+        if self.count > 1 {
+            lines.push("Other commits changed the file between its parts. Those changes are left out.".to_string());
+        }
+        if self.versions.has_merge {
+            lines.push("A merge is among them: what it brought in can't be told apart from its own lines.".to_string());
+        }
+        lines.join("\n")
+    }
 }
 
 impl CommitVersions {
@@ -55,11 +115,18 @@ impl CommitVersions {
             _ => path,
         };
         let repository = self.repository.upgrade()?;
+        let part = self.parts.get(&buffer.buffer_id()).map(|part| &part.versions);
+        let oldest = part.map_or_else(|| self.oldest(), |versions| Some(versions.oldest()));
         let parents =
-            self.oldest().and_then(|oldest| repository.read(cx).loaded_commit_data(&oldest)).map(|data| &*data.parents);
-        let older = older_revision(&self.sha, self.range.as_ref(), parents)
-            .map(|revision| version(old_path, file.worktree_id(cx), &revision));
-        let newer = format!("at {}", short_revision(&self.sha));
+            oldest.and_then(|oldest| repository.read(cx).loaded_commit_data(&oldest)).map(|data| &*data.parents);
+        let (older, newer) = match part {
+            Some(versions) => {
+                (older_revision(&versions.oldest().to_string(), None, parents), versions.newest().display_short())
+            }
+            None => (older_revision(&self.sha, self.range.as_ref(), parents), short_revision(&self.sha).to_string()),
+        };
+        let older = older.map(|revision| version(old_path, file.worktree_id(cx), &revision));
+        let newer = format!("at {newer}");
         Some(DiffSides { older, newer: DiffSide { file: file.clone(), version: Some(newer.into()) } })
     }
 }
@@ -133,6 +200,40 @@ mod tests {
         let range = |is_compare| CommitRange { is_compare, ..CommitRange::unloaded(older) };
         assert_eq!(older_revision(SHA, Some(&range(false)), None).as_deref(), Some("aef4775^"));
         assert_eq!(older_revision(SHA, Some(&range(true)), Some(&[])).as_deref(), Some("aef4775"));
+    }
+
+    #[test]
+    fn test_file_part() {
+        let oid = |digit: char| digit.to_string().repeat(40).parse::<Oid>().unwrap();
+        let file = |path: &str, commits: &str, has_merge| CommitFile {
+            path: RepoPath::new(path).unwrap(),
+            old_text: None,
+            new_text: None,
+            is_binary: false,
+            versions: Some(FileVersions { commits: commits.chars().map(oid).collect(), has_merge }),
+        };
+        let mut files =
+            vec![file("a", "1", false), file("b", "12", false), file("b", "456", true), file("c", "7", false)];
+        let labels: Vec<_> = (0..4).map(|ix| FilePart::of(&files, ix).unwrap().label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "1111111",
+                "Part 1 of 2: 1111111, 2222222",
+                "Part 2 of 2: 4444444 … 6666666, 3 commits, with merged lines",
+                "7777777",
+            ]
+        );
+        let explanation = |ix| FilePart::of(&files, ix).unwrap().explanation();
+        assert_eq!(explanation(0), "What the selected commits changed here: 1111111");
+        assert!(explanation(1).contains("left out") && !explanation(1).contains("merge"));
+        assert!(explanation(2).contains("merge"));
+
+        let many = [file("a", &"1".repeat(12), false)];
+        assert!(FilePart::of(&many, 0).unwrap().explanation().ends_with("1111111 and 2 more"));
+
+        files[0].versions = None;
+        assert_eq!(FilePart::of(&files, 0), None);
     }
 
     #[test]

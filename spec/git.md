@@ -448,7 +448,8 @@ together, and it opens at the first change.
 - Every git diff tab says in its toolbar what it compares, `old → new`, then the branch and the worktree's folder,
   with the same in words and in full in the tooltip (`diff_comparison`). It gives way to the search field.
 - A commit is compared with its parent (`4f93ff2 → ce89bc3`), a first commit with `nothing`. A range starts before
-  its older commit, so that is `ce89bc3^ → b1a8513`, with the number of commits. Two commits that don't follow from
+  its older commit, so that is `ce89bc3^ → b1a8513`, with the number of commits; selected commits with others
+  between them are `ce89bc3 … b1a8513`. Two commits that don't follow from
   each other are compared as they are. Local changes are `HEAD ce89bc3`, `Staged` or `Working tree`.
 - The branch is one the commit is on, the checked-out one if it is among them, `+2` standing for two others that
   the tooltip lists; for two diverged commits, that of each. A linked worktree has the worktree icon, and its main
@@ -464,7 +465,8 @@ says which: "Open index.tsx at aef4775".
 
 - The left side opens the older version (for a renamed file under its old name), the right side the newer one. In the
   unified diff a deleted line, which has its old number, opens the older version, any other line the newer.
-- A commit's older version is its first parent's, a range's the one before its first commit. For local changes the
+- A commit's older version is its first parent's, a range's the one before its first commit; of selected commits with
+  others between them, each file's part has its own two. For local changes the
   left is `HEAD` or what is staged and the right the file on disk, which can be edited; in Staged Changes the right
   is what is staged. In the branch diff the left is the version where the branches parted, under the branch's name.
 - A version is a read-only tab named after it, `aef4775 - index.tsx` or `Staged - index.tsx`. One that is open is
@@ -568,13 +570,13 @@ the selected commit, so the shortcuts also work in the log:
 
 ## Commit range
 
-A combined diff of several commits, picked in the log by its two ends. Only
-ranges: there is no tree for an arbitrary set of commits without replaying
-them.
+A combined diff of several commits selected in the log: of a range between two
+ends, or of only the selected ones when others lie between them (next section).
 
-- Shift-click or cmd-click a second commit, or `shift-up` / `shift-down`, picks
-  the other end; a plain click or arrow goes back to one commit. A reload
-  collapses the range to the commit last picked.
+- Shift-click a second commit, or `shift-up` / `shift-down`, picks the other
+  end; cmd-click adds a single commit or takes it out. A plain click or arrow
+  goes back to one commit. A reload collapses the range to the commit last
+  picked.
 - The diff is the tree before the older end against the newer end (the empty
   tree for a root commit), so every file has two real sides and the changed
   files operations work: "Open Revision" is the file at the newer end.
@@ -596,6 +598,33 @@ them.
   Copy Revision Range (`older^..newer`, what `git diff` / `git log` take).
   Commit actions (cherry-pick, reset…) act on one commit only, so
   neither the menu nor their shortcuts do anything on a range.
+
+## Selected commits with others between them
+
+- Only what the selected commits changed counts, in the changed files, the
+  numbers and the diff: never what a commit between them did. It applies when
+  the log hides commits (a user filter, a file's history, incoming commits) or
+  a row between the ends isn't selected, and only if that leaves out a commit
+  of git's range; otherwise the diff is the range's. A branch filter hides
+  nothing that its commits follow from.
+- Each commit's own change of a file is exact: its parent's version against its
+  own. Changes are joined where one ends with the very text the next starts
+  from. Where another commit changed the file in between, the file has a part
+  for each side of that change, one after the other in the diff and in its full
+  file diff. A combined text without the other's lines would have to be made up
+  and can conflict; so both sides are always committed versions, line numbers
+  open them, and there is no file that can't be separated. The cost: a line
+  changed in two parts counts twice.
+- A file's header names the commits of its part. The changed files list a file
+  once, with the sum of its parts. One that a part leaves as it was, e.g. added
+  and deleted again, isn't listed.
+- A merge commit counts only with the files whose text it settled itself
+  (`git diff-tree --cc`), not with the branch it brought in. Such a file is
+  shown against the first parent, and its header says "with merged lines", as
+  those can't be told apart from the merge's own.
+- The tab and its toolbar say `older … newer` and the number of commits: there is
+  no one version on either side. "Copy Revision Range" still copies
+  `older^..newer`, which includes the commits between.
 
 ## Blame
 

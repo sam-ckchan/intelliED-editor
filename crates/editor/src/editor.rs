@@ -1065,6 +1065,11 @@ pub trait Addon: 'static {
         None
     }
 
+    /// A remark on the excerpt's file for its buffer header, with a tooltip.
+    fn buffer_header_note(&self, _: BufferId) -> Option<(SharedString, SharedString)> {
+        None
+    }
+
     /// Opens a diff of the whole file the excerpt is from, offered on its buffer header.
     fn full_file_diff_opener(&self, _: &language::BufferSnapshot, _: &App) -> Option<FullFileDiffOpener> {
         None

@@ -4,6 +4,7 @@ use serde::de;
 pub mod authors;
 pub mod blame;
 pub mod commit;
+pub mod picked_commits;
 mod remote;
 pub mod repository;
 pub mod stash;

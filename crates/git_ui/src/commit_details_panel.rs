@@ -58,6 +58,7 @@ use markdown::MarkdownStyle;
 use project::git_store::CommitDataState;
 use project::git_store::CommitDiff;
 use project::git_store::CommitFile;
+use project::git_store::CommitRangeDiff;
 use project::git_store::Repository;
 use project::git_store::RepositoryId;
 use rustc_hash::FxHashMap;
@@ -201,6 +202,11 @@ pub(crate) struct CommitRange {
     pub(crate) commits: Arc<[Oid]>,
     /// `older` is not an ancestor: the diff compares the two commits' trees.
     pub(crate) is_compare: bool,
+    /// The selected commits, newest first, when the log hides others between them or they were picked
+    /// one by one; empty for all from `older` on.
+    pub(crate) picked: Arc<[Oid]>,
+    /// The diff leaves out commits between `picked`; known once loaded.
+    pub(crate) has_gaps: bool,
 }
 
 impl CommitRange {
@@ -211,14 +217,34 @@ impl CommitRange {
             newer_refs: RangeEndRefs::default(),
             commits: Arc::default(),
             is_compare: false,
+            picked: Arc::default(),
+            has_gaps: false,
         }
     }
 
-    /// `older..newer`, or `older ↔ newer` when the two are only compared.
+    /// Takes in what loading the diff found out.
+    pub(crate) fn set_loaded(&mut self, loaded: &CommitRangeDiff) {
+        self.commits = loaded.commits.as_slice().into();
+        self.is_compare = loaded.is_compare;
+        self.has_gaps = loaded.has_gaps;
+    }
+
+    /// Whether two loaded ranges sum up the same commits, up to the same newer one.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.older == other.older
+            && self.has_gaps == other.has_gaps
+            && (!self.has_gaps || self.commits == other.commits)
+    }
+
+    /// `older..newer`, `older … newer` with gaps, or `older ↔ newer` when the two are only compared.
     pub(crate) fn label(&self, newer: &str) -> String {
         let older = self.older.display_short();
         let newer = newer.get(0..git::SHORT_SHA_LENGTH).unwrap_or(newer);
-        if self.is_compare { format!("{older} ↔ {newer}") } else { format!("{older}..{newer}") }
+        match (self.is_compare, self.has_gaps) {
+            (true, _) => format!("{older} ↔ {newer}"),
+            (_, true) => format!("{older} … {newer}"),
+            _ => format!("{older}..{newer}"),
+        }
     }
 
     /// What git takes for this range (`git diff`, `git log`), up to `newer`.
@@ -402,25 +428,28 @@ impl CommitDetailsPanel {
         cx: &mut Context<Self>,
     ) {
         self.ref_names.clear();
-        let older = range.older;
-        let shown = self.sha == Some(newer) && self.range.as_ref().is_some_and(|range| range.older == older);
-        if shown && self.repository == repository.downgrade() {
+        let (older, picked) = (range.older, range.picked.clone());
+        let shows = |this: &Self| {
+            this.sha == Some(newer)
+                && this.range.as_ref().is_some_and(|range| range.older == older && range.picked == picked)
+        };
+        if shows(self) && self.repository == repository.downgrade() {
             return;
         }
         self.reset(repository, newer, Some(range));
         self.load_nearest_branches(cx);
-        let range_task =
-            repository.update(cx, |repo, cx| repo.load_commit_range(older.to_string(), newer.to_string(), cx));
+        let range_task = repository
+            .update(cx, |repo, cx| repo.load_commit_range(older.to_string(), newer.to_string(), picked.clone(), cx));
         self._diff_task = Some(cx.spawn(async move |this, cx| {
             let Some(loaded) = range_task.await.log_err() else {
                 return;
             };
             this.update(cx, |this, cx| {
                 if this.sha == Some(newer)
-                    && let Some(range) = this.range.as_mut().filter(|range| range.older == older)
+                    && let Some(range) =
+                        this.range.as_mut().filter(|range| range.older == older && range.picked == picked)
                 {
-                    range.commits = loaded.commits.into();
-                    range.is_compare = loaded.is_compare;
+                    range.set_loaded(&loaded);
                     this.set_diff(Arc::new(loaded.diff), cx);
                 }
             })
@@ -504,7 +533,7 @@ impl CommitDetailsPanel {
     }
 
     pub fn set_diff(&mut self, diff: Arc<CommitDiff>, cx: &mut Context<Self>) {
-        self.files = Some(diff.files.iter().map(ChangedFileEntry::from_commit_file).collect());
+        self.files = Some(changed_file_entries(&diff.files));
         self.diff_stats = compute_diff_stats(&diff);
         self.load_modules(&diff, cx);
         self.diff = Some(diff);
@@ -1320,21 +1349,31 @@ impl ChangedFile for ChangedFileEntry {
     }
 }
 
+/// A row for each file, one for all the parts of a file that is there more than once.
+fn changed_file_entries(files: &[CommitFile]) -> Vec<ChangedFileEntry> {
+    files
+        .chunk_by(|a, b| a.path == b.path)
+        .map(|parts| ChangedFileEntry::from_parts(&parts[0], &parts[parts.len() - 1]))
+        .collect()
+}
+
 impl ChangedFileEntry {
-    fn from_commit_file(file: &CommitFile) -> Self {
+    /// From the first to the last part of a file's changes, usually the same one.
+    fn from_parts(first: &CommitFile, last: &CommitFile) -> Self {
+        let file = last;
         let file_name: SharedString = file.path.file_name().map(|n| n.to_string()).unwrap_or_default().into();
         let dir_path: SharedString = file.path.parent().map(|p| p.as_unix_str().to_string()).unwrap_or_default().into();
 
-        let status_code = match (&file.old_text, &file.new_text) {
-            (None, Some(_)) => StatusCode::Added,
-            (Some(_), None) => StatusCode::Deleted,
-            _ => StatusCode::Modified,
+        let (status_code, commit_status) = match (&first.old_text, &last.new_text) {
+            (None, Some(_)) => (StatusCode::Added, CommitFileStatus::Added),
+            (Some(_), None) => (StatusCode::Deleted, CommitFileStatus::Deleted),
+            _ => (StatusCode::Modified, CommitFileStatus::Modified),
         };
 
         let status =
             FileStatus::Tracked(TrackedStatus { index_status: status_code, worktree_status: StatusCode::Unmodified });
 
-        Self { status, commit_status: file.status(), file_name, dir_path, repo_path: file.path.clone() }
+        Self { status, commit_status, file_name, dir_path, repo_path: file.path.clone() }
     }
 
     fn render(
@@ -1598,11 +1637,16 @@ mod tests {
             old_text: old_text.map(str::to_string),
             new_text: new_text.map(str::to_string),
             is_binary: false,
+            versions: None,
         }
     }
 
     fn entry(path: &str) -> ChangedFileEntry {
-        ChangedFileEntry::from_commit_file(&commit_file(path, Some("a"), Some("b")))
+        entry_of(&commit_file(path, Some("a"), Some("b")))
+    }
+
+    fn entry_of(file: &CommitFile) -> ChangedFileEntry {
+        ChangedFileEntry::from_parts(file, file)
     }
 
     fn describe(entries: &[ChangedFileTreeEntry]) -> Vec<String> {
@@ -1638,6 +1682,52 @@ mod tests {
         assert_eq!(range.label(newer), "1111111 ↔ 2222222");
         assert_eq!(range.revision(newer), format!("{older}..{newer}"));
         assert_eq!(range.summary(), "Comparing 2 commits");
+
+        let picked = super::CommitRange { is_compare: false, has_gaps: true, ..range };
+        assert_eq!(picked.label(newer), "1111111 … 2222222");
+        assert_eq!(picked.summary(), "3 commits");
+    }
+
+    #[test]
+    fn test_commit_range_set_loaded_and_is_same() {
+        let [a, b, c] = ["1", "2", "3"].map(|digit| digit.repeat(40).parse::<git::Oid>().unwrap());
+        let loaded = |commits: &[git::Oid], has_gaps| {
+            let mut range = super::CommitRange::unloaded(a);
+            range.set_loaded(&super::CommitRangeDiff {
+                commits: commits.to_vec(),
+                is_compare: false,
+                has_gaps,
+                diff: CommitDiff { files: Vec::new(), is_shallow_boundary: false },
+            });
+            range
+        };
+        let whole = loaded(&[c, b, a], false);
+        assert_eq!((&*whole.commits, whole.has_gaps), (&[c, b, a][..], false));
+        // However it was selected.
+        assert!(whole.is_same(&super::CommitRange { picked: vec![c, b, a].into(), ..whole.clone() }));
+        assert!(!whole.is_same(&loaded(&[c, a], true)));
+        assert!(!loaded(&[c, b, a], true).is_same(&loaded(&[c, a], true)));
+    }
+
+    #[test]
+    fn test_changed_file_entries_have_one_row_for_a_file_in_parts() {
+        let files = [
+            commit_file("a.rs", None, Some("1")),
+            commit_file("a.rs", Some("2"), Some("3")),
+            commit_file("b.rs", Some("1"), Some("2")),
+            commit_file("b.rs", Some("3"), None),
+            commit_file("c.rs", Some("1"), Some("2")),
+        ];
+        let entries = super::changed_file_entries(&files);
+        let rows: Vec<_> = entries.iter().map(|entry| (&*entry.file_name, entry.commit_status)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("a.rs", CommitFileStatus::Added),
+                ("b.rs", CommitFileStatus::Deleted),
+                ("c.rs", CommitFileStatus::Modified),
+            ]
+        );
     }
 
     #[test]
@@ -1681,7 +1771,7 @@ mod tests {
 
     #[test]
     fn test_changed_file_entry_from_commit_file() {
-        let added = ChangedFileEntry::from_commit_file(&commit_file("src/new.rs", None, Some("x")));
+        let added = entry_of(&commit_file("src/new.rs", None, Some("x")));
         assert_eq!(added.file_name.as_ref(), "new.rs");
         assert_eq!(added.dir_path.as_ref(), "src");
         assert_eq!(added.commit_status, CommitFileStatus::Added);
@@ -1693,11 +1783,11 @@ mod tests {
             })
         );
 
-        let deleted = ChangedFileEntry::from_commit_file(&commit_file("old.rs", Some("x"), None));
+        let deleted = entry_of(&commit_file("old.rs", Some("x"), None));
         assert_eq!(deleted.dir_path.as_ref(), "");
         assert_eq!(deleted.commit_status, CommitFileStatus::Deleted);
 
-        let modified = ChangedFileEntry::from_commit_file(&commit_file("a/b/c.rs", Some("x"), Some("y")));
+        let modified = entry_of(&commit_file("a/b/c.rs", Some("x"), Some("y")));
         assert_eq!(modified.dir_path.as_ref(), "a/b");
         assert_eq!(modified.commit_status, CommitFileStatus::Modified);
     }

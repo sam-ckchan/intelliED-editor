@@ -28,6 +28,7 @@ use editor::scroll::ScrollOffset;
 use futures::StreamExt as _;
 use futures::stream;
 use git::Oid;
+use git::picked_commits::FileVersions;
 use git::repository::CommitDetails;
 use git::repository::RepoPath;
 use git::status::FileStatus;
@@ -122,6 +123,7 @@ use crate::commit_details_panel::CommitRange;
 use crate::commit_tooltip;
 use crate::diff_comparison::short_revision;
 use crate::diff_versions::CommitVersions;
+use crate::diff_versions::FilePart;
 use crate::git_graph::OpenAtCommit;
 use crate::git_panel::GitPanel;
 use crate::revision_semantics::RevisionSemanticsProvider;
@@ -281,7 +283,9 @@ const RENAME_SIMILARITY: f32 = 0.5;
 /// Git is asked for no renames, so a commit lists one as a deleted and an added file. For the full
 /// diff of either, this puts the two back together, with the old path beside it.
 fn join_renamed(files: &[CommitFile], path: &RepoPath) -> Option<(RepoPath, CommitFile)> {
-    let file = files.iter().find(|file| &file.path == path)?;
+    // One in parts was more than renamed.
+    let is_whole = |file: &CommitFile| files.iter().filter(|other| other.path == file.path).count() == 1;
+    let file = files.iter().find(|file| &file.path == path).filter(|file| is_whole(file))?;
     let text = match (&file.old_text, &file.new_text) {
         (Some(text), None) | (None, Some(text)) if !file.is_binary => text,
         _ => return None,
@@ -296,7 +300,7 @@ fn join_renamed(files: &[CommitFile], path: &RepoPath) -> Option<(RepoPath, Comm
             _ => None,
         })
         .map(|(other, other_text)| (other, other_text, text_similarity(text, other_text)))
-        .filter(|(_, _, similarity)| *similarity >= RENAME_SIMILARITY)
+        .filter(|(other, _, similarity)| *similarity >= RENAME_SIMILARITY && is_whole(other))
         .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))?;
     let (old, new, old_text, new_text) =
         if is_added { (other, file, other_text, text) } else { (file, other, text, other_text) };
@@ -305,6 +309,16 @@ fn join_renamed(files: &[CommitFile], path: &RepoPath) -> Option<(RepoPath, Comm
         old_text: Some(old_text.clone()),
         new_text: Some(new_text.clone()),
         is_binary: false,
+        versions: old.versions.as_ref().zip(new.versions.as_ref()).map(|(old, new)| FileVersions {
+            // Usually the same commit did both.
+            commits: old
+                .commits
+                .iter()
+                .chain(new.commits.iter().filter(|it| !old.commits.contains(it)))
+                .copied()
+                .collect(),
+            has_merge: old.has_merge || new.has_merge,
+        }),
     };
     Some((old.path.clone(), joined))
 }
@@ -332,6 +346,7 @@ fn text_similarity(a: &str, b: &str) -> f32 {
 /// One changed file of a commit, built and ready to insert into the diff.
 struct LoadedCommitFile {
     repo_path: RepoPath,
+    part: Option<FilePart>,
     path_key: PathKey,
     buffer: Entity<Buffer>,
     buffer_diff: Entity<BufferDiff>,
@@ -341,6 +356,7 @@ struct LoadedCommitFile {
 }
 
 struct CommitDiffAddon {
+    is_full_file: bool,
     file_statuses: FxHashMap<language::BufferId, FileStatus>,
     commit_view: WeakEntity<CommitView>,
     versions: CommitVersions,
@@ -367,7 +383,15 @@ impl Addon for CommitDiffAddon {
         Some("Open Revision")
     }
 
+    fn buffer_header_note(&self, buffer_id: language::BufferId) -> Option<(SharedString, SharedString)> {
+        let part = self.versions.parts.get(&buffer_id)?;
+        Some((part.label().into(), part.explanation().into()))
+    }
+
     fn full_file_diff_opener(&self, buffer: &language::BufferSnapshot, _: &App) -> Option<FullFileDiffOpener> {
+        if self.is_full_file {
+            return None;
+        }
         let repo_path = RepoPath::from_rel_path(buffer.file()?.path());
         let commit_view = self.commit_view.clone();
         Some(Rc::new(move |window, cx| {
@@ -580,7 +604,6 @@ impl CommitView {
         window: &Window,
         cx: &mut App,
     ) {
-        let older = range.as_ref().map(|range| range.older);
         let full_file = initial_file.as_ref().and_then(InitialFile::full_file).cloned();
         let commit_diff = match (loaded_diff, range) {
             (Some(diff), range) => Some(Task::ready(anyhow::Ok((diff, range)))),
@@ -592,11 +615,11 @@ impl CommitView {
                 .ok(),
             (None, Some(range)) => repo
                 .update(cx, |repo, cx| {
-                    let loaded = repo.load_commit_range(range.older.to_string(), commit_sha.clone(), cx);
+                    let picked = range.picked.clone();
+                    let loaded = repo.load_commit_range(range.older.to_string(), commit_sha.clone(), picked, cx);
                     cx.background_spawn(async move {
-                        let loaded = loaded.await?;
-                        let range =
-                            CommitRange { commits: loaded.commits.into(), is_compare: loaded.is_compare, ..range };
+                        let (loaded, mut range) = (loaded.await?, range);
+                        range.set_loaded(&loaded);
                         Ok((Arc::new(loaded.diff), Some(range)))
                     })
                 })
@@ -613,9 +636,12 @@ impl CommitView {
                 let commit_details = commit_details.log_err()?;
 
                 let repo = repo.upgrade()?;
+                let shown_range = range.clone();
 
                 workspace
                     .update_in(cx, |workspace, window, cx| {
+                        let is_shown =
+                            |view: &CommitView| view.shows(&commit_sha, shown_range.as_ref(), full_file.as_ref());
                         let project = workspace.project();
                         let workspace_entity = cx.entity();
                         let workspace_handle = cx.weak_entity();
@@ -656,24 +682,20 @@ impl CommitView {
                             .iter()
                             .chain(workspace.git_history_panes())
                             .find(|pane| {
-                                pane.read(cx)
-                                    .items_of_type::<CommitView>()
-                                    .any(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
+                                pane.read(cx).items_of_type::<CommitView>().any(|view| is_shown(view.read(cx)))
                             })
                             .unwrap_or_else(|| workspace.active_pane())
                             .clone();
                         workspace.reveal_pane(&pane, window, cx);
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
+                                item.downcast::<CommitView>().is_some_and(|view| is_shown(view.read(cx)))
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).shows(&commit_sha, older, full_file.as_ref()))
+                                    .find(|view| is_shown(view.read(cx)))
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -706,8 +728,12 @@ impl CommitView {
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
         let full_file = initial_file.as_ref().and_then(InitialFile::full_file).cloned();
         let file_filter = full_file.clone().or(file_filter);
+        // The headers tell the parts of a file apart.
+        let is_in_parts = full_file
+            .as_ref()
+            .is_some_and(|path| commit_diff.files.iter().filter(|file| file.path == *path).count() > 1);
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = if full_file.is_some() {
+            let mut multibuffer = if full_file.is_some() && !is_in_parts {
                 MultiBuffer::without_headers(Capability::ReadOnly)
             } else {
                 MultiBuffer::new(Capability::ReadOnly)
@@ -770,6 +796,7 @@ impl CommitView {
             sha: commit.sha.to_string(),
             range: range.clone(),
             renamed: None,
+            parts: FxHashMap::default(),
         };
         // Its parent names the older side.
         if let Some(oldest) = versions.oldest() {
@@ -788,7 +815,12 @@ impl CommitView {
             );
             editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
             editor.rhs_editor().update(cx, |editor, _cx| {
-                editor.register_addon(CommitDiffAddon { file_statuses: FxHashMap::default(), commit_view, versions });
+                editor.register_addon(CommitDiffAddon {
+                    is_full_file: full_file.is_some(),
+                    file_statuses: FxHashMap::default(),
+                    commit_view,
+                    versions,
+                });
                 editor.set_semantics_provider(Some(semantics_provider.clone()));
             });
 
@@ -839,6 +871,7 @@ impl CommitView {
                 .map(|ix| {
                     load_commit_file(
                         &files[ix],
+                        FilePart::of(files, ix),
                         is_full_file,
                         short_sha,
                         &repository_clone,
@@ -854,10 +887,18 @@ impl CommitView {
                 let file = file?;
                 let buffer_id = cx.update(|_, cx| file.buffer.read(cx).buffer_id())?;
                 this.update(cx, |this, cx| {
+                    if let Some(part) = &file.part {
+                        // Its parent names the older side.
+                        let oldest = part.versions.oldest();
+                        this.repository.update(cx, |repository, cx| {
+                            repository.fetch_commit_data(oldest, false, cx);
+                        });
+                    }
                     this.editor.update(cx, |editor, cx| {
                         editor.rhs_editor().update(cx, |editor, _cx| {
                             if let Some(addon) = editor.addon_mut::<CommitDiffAddon>() {
                                 addon.file_statuses.insert(buffer_id, file.status);
+                                addon.versions.parts.extend(file.part.clone().map(|part| (buffer_id, part)));
                             }
                         });
                     });
@@ -951,11 +992,13 @@ impl CommitView {
         &self.repository
     }
 
-    /// Whether this shows commit `sha`, or the range from `older` up to it: all of it, or `full_file` alone.
-    fn shows(&self, sha: &str, older: Option<Oid>, full_file: Option<&RepoPath>) -> bool {
-        self.commit.sha.as_ref() == sha
-            && self.range.as_ref().map(|range| range.older) == older
-            && self.full_file.as_ref() == full_file
+    /// Whether this shows commit `sha`, or the `range` up to it: all of it, or `full_file` alone.
+    fn shows(&self, sha: &str, range: Option<&CommitRange>, full_file: Option<&RepoPath>) -> bool {
+        let is_same_range = match (&self.range, range) {
+            (Some(shown), Some(range)) => shown.is_same(range),
+            (shown, range) => shown.is_none() && range.is_none(),
+        };
+        self.commit.sha.as_ref() == sha && is_same_range && self.full_file.as_ref() == full_file
     }
 
     fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
@@ -1431,10 +1474,21 @@ impl language::File for GitBlob {
     }
 }
 
+/// Where a file is in the diff, its first part under its own path and the others right after it.
+fn file_path_key(path: &RepoPath, part_number: usize) -> PathKey {
+    let path = path.as_ref().clone();
+    let path = match RelPath::from_unix_str(&part_number.to_string()) {
+        Ok(part) if part_number > 1 => path.join(part).into(),
+        _ => path,
+    };
+    PathKey::with_sort_prefix(FILE_NAMESPACE_SORT_PREFIX, path)
+}
+
 /// Builds `file`'s buffer, its diff against the parent commit and the ranges
 /// of its hunks, or of everything for a `full_file`.
 async fn load_commit_file(
     file: &CommitFile,
+    part: Option<FilePart>,
     full_file: bool,
     short_sha: &str,
     repository: &Entity<Repository>,
@@ -1456,7 +1510,10 @@ async fn load_commit_file(
         is_deleted: file.new_text.is_none(),
         is_binary,
         worktree_id,
-        display_name: format!("{short_sha} - {file_name}"),
+        display_name: match &part {
+            Some(part) => format!("{} - {file_name}", part.versions.newest().display_short()),
+            None => format!("{short_sha} - {file_name}"),
+        },
     }) as Arc<dyn language::File>;
 
     let buffer = build_buffer(new_text, blob, language_registry, &mut cx).await?;
@@ -1473,7 +1530,7 @@ async fn load_commit_file(
 
     let (path_key, excerpt_ranges) = cx.update(|_, cx| {
         let snapshot = buffer.read(cx).snapshot();
-        let path_key = PathKey::with_sort_prefix(FILE_NAMESPACE_SORT_PREFIX, file.path.as_ref().clone());
+        let path_key = file_path_key(&file.path, part.as_ref().map_or(1, |part| part.number));
         let full_range = vec![Point::zero()..snapshot.max_point()];
         let excerpt_ranges = if is_binary || full_file {
             full_range
@@ -1499,6 +1556,7 @@ async fn load_commit_file(
 
     Ok(LoadedCommitFile {
         repo_path: file.path.clone(),
+        part,
         path_key,
         buffer,
         buffer_diff,
@@ -1811,8 +1869,11 @@ mod tests {
     use super::CommitDetails;
     use super::CommitDiffAddon;
     use super::CommitRange;
+    use super::FilePart;
+    use super::FileVersions;
     use super::InitialFile;
     use super::file_load_order;
+    use super::file_path_key;
     use super::join_renamed;
     use super::project_file_not_found_message;
     use super::shows_sidebar_beside_other_tab;
@@ -1826,6 +1887,7 @@ mod tests {
             old_text: Some("old".to_string()),
             new_text: Some("new".to_string()),
             is_binary: false,
+            versions: None,
         }
     }
 
@@ -1860,7 +1922,14 @@ mod tests {
         CommitDiffAddon {
             file_statuses: FxHashMap::default(),
             commit_view: WeakEntity::new_invalid(),
-            versions: CommitVersions { repository, sha: String::new(), range: None, renamed: None },
+            is_full_file: false,
+            versions: CommitVersions {
+                repository,
+                sha: String::new(),
+                range: None,
+                renamed: None,
+                parts: FxHashMap::default(),
+            },
         }
     }
 
@@ -1921,6 +1990,7 @@ mod tests {
             old_text: old.map(str::to_string),
             new_text: new.map(str::to_string),
             is_binary: false,
+            versions: None,
         };
         let files = [
             file("old.rs", Some("a\nb\nc\n"), None),
@@ -1941,6 +2011,38 @@ mod tests {
         for path in ["gone.rs", "added.rs", "changed.rs", "missing.rs"] {
             assert!(joined(path).is_none(), "{path}");
         }
+
+        let commits = |digits: &str| {
+            let commits = digits.chars().map(|digit| digit.to_string().repeat(40).parse::<git::Oid>().unwrap());
+            Some(FileVersions { commits: commits.collect(), has_merge: false })
+        };
+        // Edited, then renamed, then edited: from before the first commit to the last.
+        let old = CommitFile { versions: commits("12"), ..file("old.rs", Some("a\nb\n"), None) };
+        let new = CommitFile { versions: commits("23"), ..file("new.rs", None, Some("a\nc\n")) };
+        let path = new.path.clone();
+        let (_, joined) = join_renamed(&[new.clone(), old.clone()], &path).unwrap();
+        assert_eq!(joined.versions, commits("123"));
+        // In parts it is shown as it is.
+        assert!(join_renamed(&[new.clone(), new, old], &path).is_none());
+    }
+
+    #[test]
+    fn test_file_path_key_keeps_the_parts_of_a_file_together() {
+        let key = |path: &str, part| file_path_key(&RepoPath::new(path).unwrap(), part);
+        assert_eq!(key("a/b.rs", 1).path.as_unix_str(), "a/b.rs");
+        assert!(key("a/b.rs", 1) < key("a/b.rs", 2));
+        assert!(key("a/b.rs", 2) < key("a/c.rs", 1));
+    }
+
+    #[test]
+    fn test_buffer_header_note_names_the_commits_of_a_part() {
+        let mut addon = commit_diff_addon();
+        let id = language::BufferId::new(1).unwrap();
+        assert!(addon.buffer_header_note(id).is_none());
+        let commits = std::iter::once("1".repeat(40).parse::<git::Oid>().unwrap()).collect();
+        let part = FilePart { versions: FileVersions { commits, has_merge: false }, number: 1, count: 1 };
+        addon.versions.parts.insert(id, part);
+        assert_eq!(addon.buffer_header_note(id).unwrap().0, "1111111");
     }
 
     #[test]

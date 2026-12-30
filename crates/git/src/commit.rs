@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::Oid;
+use crate::picked_commits::FileVersions;
 use crate::repository::GitBinary;
 use crate::status::StatusCode;
 
@@ -104,7 +105,32 @@ pub(crate) enum CommitDiffObjectKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffObject<'a> {
     pub oid: &'a str,
+    pub mode: &'a str,
     pub kind: CommitDiffObjectKind,
+}
+
+impl<'a> CommitDiffObject<'a> {
+    /// `None` for the all-zero ID of a side without the file.
+    pub(crate) fn new(mode: &'a str, oid: &'a str) -> Option<Self> {
+        let kind = if mode == GITLINK_MODE { CommitDiffObjectKind::Gitlink } else { CommitDiffObjectKind::Blob };
+        (!oid.bytes().all(|byte| byte == b'0')).then_some(Self { oid, mode, kind })
+    }
+}
+
+/// The two sides of a file in a diff, and the commits it sums up when it leaves out some between them.
+#[derive(Debug)]
+pub(crate) struct FileChange<'a> {
+    pub path: &'a str,
+    pub old_object: Option<CommitDiffObject<'a>>,
+    pub new_object: Option<CommitDiffObject<'a>>,
+    pub versions: Option<FileVersions>,
+}
+
+impl<'a> From<CommitDiffEntry<'a>> for FileChange<'a> {
+    fn from(entry: CommitDiffEntry<'a>) -> Self {
+        let CommitDiffEntry { path, old_object, new_object, .. } = entry;
+        Self { path, old_object, new_object, versions: None }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,7 +158,7 @@ pub(crate) fn parse_git_diff_raw(content: &str) -> impl Iterator<Item = Result<C
     })
 }
 
-fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<CommitDiffEntry<'a>> {
+pub(crate) fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<CommitDiffEntry<'a>> {
     let mut fields =
         metadata.strip_prefix(':').context("raw diff metadata is missing its ':' prefix")?.split_ascii_whitespace();
     let old_mode = fields.next().context("raw diff is missing the old mode")?;
@@ -151,13 +177,7 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
     Ok(CommitDiffEntry {
         path,
         status,
-        old_object: (!old_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
-            oid: old_oid,
-            kind: if old_mode == GITLINK_MODE { CommitDiffObjectKind::Gitlink } else { CommitDiffObjectKind::Blob },
-        }),
-        new_object: (!new_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
-            oid: new_oid,
-            kind: if new_mode == GITLINK_MODE { CommitDiffObjectKind::Gitlink } else { CommitDiffObjectKind::Blob },
-        }),
+        old_object: CommitDiffObject::new(old_mode, old_oid),
+        new_object: CommitDiffObject::new(new_mode, new_oid),
     })
 }

@@ -63,6 +63,7 @@ use futures::stream::FuturesUnordered;
 use git::Oid;
 use git::blame::Blame;
 use git::blame::CommittedBlame;
+use git::picked_commits::FileVersions;
 use git::repository::Branch;
 use git::repository::BranchBeforePull;
 use git::repository::BranchesScanResult;
@@ -304,15 +305,19 @@ pub struct CommitRangeDiff {
     pub commits: Vec<Oid>,
     /// The older commit is not an ancestor of the newer: the diff compares their trees.
     pub is_compare: bool,
+    /// See `repository::CommitRangeDiff::has_gaps`.
+    pub has_gaps: bool,
     pub diff: CommitDiff,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CommitFile {
     pub path: RepoPath,
     pub old_text: Option<String>,
     pub new_text: Option<String>,
     pub is_binary: bool,
+    /// The commits summed up, in a diff that leaves out some between them.
+    pub versions: Option<FileVersions>,
 }
 
 impl CommitFile {
@@ -330,7 +335,7 @@ fn decode_commit_diff(diff: repository::CommitDiff) -> CommitDiff {
         .files
         .into_iter()
         .map(|file| {
-            let repository::CommitFile { path, old_content, new_content, mut is_binary } = file;
+            let repository::CommitFile { path, old_content, new_content, mut is_binary, versions } = file;
 
             if is_binary {
                 return CommitFile {
@@ -338,6 +343,7 @@ fn decode_commit_diff(diff: repository::CommitDiff) -> CommitDiff {
                     old_text: old_content.map(|_| String::new()),
                     new_text: new_content.map(|_| String::new()),
                     is_binary,
+                    versions,
                 };
             }
 
@@ -361,7 +367,7 @@ fn decode_commit_diff(diff: repository::CommitDiff) -> CommitDiff {
                 new_text = new_text.map(|_| String::new());
             }
 
-            CommitFile { path, old_text, new_text, is_binary }
+            CommitFile { path, old_text, new_text, is_binary, versions }
         })
         .collect();
     CommitDiff { files, is_shallow_boundary: diff.is_shallow_boundary }
@@ -3714,16 +3720,23 @@ impl Repository {
     }
 
     /// The changes from before `older` up to `newer`: see `GitRepository::load_commit_range`.
-    pub fn load_commit_range(&self, older: String, newer: String, cx: &App) -> Task<Result<CommitRangeDiff>> {
+    pub fn load_commit_range(
+        &self,
+        older: String,
+        newer: String,
+        picked: Arc<[Oid]>,
+        cx: &App,
+    ) -> Task<Result<CommitRangeDiff>> {
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
         cx.spawn(async move |cx| {
             let _permit = object_read_limiter.acquire_arc().await;
             let RepositoryState { backend, .. } = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
-            let range = backend.load_commit_range(older, newer, cx.clone()).await?;
+            let range = backend.load_commit_range(older, newer, picked, cx.clone()).await?;
             Ok(CommitRangeDiff {
                 commits: range.commits,
                 is_compare: range.is_compare,
+                has_gaps: range.has_gaps,
                 diff: decode_commit_diff(range.diff),
             })
         })
