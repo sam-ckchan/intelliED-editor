@@ -10,10 +10,11 @@ file, so numbers can be compared. Rules that come out of one go in `spec/`.
 - **Leaks:** none found so far. Opening, using and closing everything again levels off.
 - **Idle:** 0 to 5 MB for each hour awake, freed memory that is kept and not more data. What sleep and wake add is still
   being measured.
-- **Very large files:** about 5 MB for each MB of an open file, about 13 when it is changed since the last commit. Given back
-  when it is closed.
+- **Very large files:** 5 to 10 MB for each MB of an open file, twice that while its diff is open. Given back when it is
+  closed.
 - **Normal size:** 250 to 400 MB with one 4K window in use, about 130 MB more for each further window.
-- **Decided:** nothing yet. The possible savings are listed in the investigation.
+- **Decided:** idle windows give back the pictures they don't show, and files over 5 MB aren't compared with Git in the
+  editor. The other savings that were looked at are skipped.
 
 ## Investigations
 
