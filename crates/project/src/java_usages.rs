@@ -78,6 +78,10 @@ pub struct Undeclared {
 }
 
 impl Undeclared {
+    pub(crate) fn new(name: &str, in_library: bool) -> Undeclared {
+        Undeclared { name: name.to_string(), in_library, missing: Vec::new() }
+    }
+
     /// Why a click on the name goes nowhere.
     pub fn why_no_definition(&self) -> String {
         let name = &self.name;
@@ -207,6 +211,17 @@ impl Project {
 /// The declarations that the name at the caret certainly means, also in libraries.
 fn declarations(query: &JavaQuery) -> Result<(String, Ranges)> {
     let name = name_at_caret(query).context("There is no name at the caret")?;
+    let places = with_libraries(query, |index, file| {
+        let found = declarations_at(index, file, name.range.start, &name.name)?;
+        let places =
+            found.into_iter().map(|(_, (file, at))| (index.files[file].path.clone(), at..at + name.name.len()));
+        Ok(by_file(places.collect()))
+    })?;
+    Ok((name.name, places))
+}
+
+/// Looks something up in the query's file with names that may mean declarations in libraries.
+pub(crate) fn with_libraries<T>(query: &JavaQuery, look_up: impl FnOnce(&mut Index, FileId) -> Result<T>) -> Result<T> {
     let text = |path: &PathBuf| path.to_string_lossy().into_owned();
     let mut project: HashMap<String, Vec<String>> = HashMap::default();
     for path in query.files.iter().map(text) {
@@ -224,14 +239,10 @@ fn declarations(query: &JavaQuery) -> Result<(String, Ranges)> {
     let mut index = Index::new(&sources);
     let file = index.load(&text(&query.path), true).context("This file can't be read")?;
     index.into_libraries = true;
-    let found = declarations_at(&mut index, file, name.range.start, &name.name);
-    let found = found.map_err(|error| match error.downcast::<Undeclared>() {
+    look_up(&mut index, file).map_err(|error| match error.downcast::<Undeclared>() {
         Ok(undeclared) => Undeclared { missing: query.maven.missing(), ..undeclared }.into(),
         Err(error) => error,
-    })?;
-    let places = found.into_iter().map(|(_, (file, at))| (index.files[file].path.clone(), at..at + name.name.len()));
-    let places = by_file(places.collect());
-    Ok((name.name, places))
+    })
 }
 
 /// `a/b/C.java`, from the source folder that Gradle projects have: `src/<set>/java`.
@@ -319,14 +330,14 @@ pub(crate) fn declarations_at(index: &mut Index, file: FileId, at: usize, name: 
             Ok(found.into_iter().map(|symbol| (None, symbol)).collect())
         }
         Res::Sym(..) | Res::Unknown => {
-            bail!(Undeclared { name: name.to_string(), in_library: false, missing: Vec::new() })
+            bail!(Undeclared::new(name, false))
         }
-        Res::Lib => bail!(Undeclared { name: name.to_string(), in_library: true, missing: Vec::new() }),
+        Res::Lib => bail!(Undeclared::new(name, true)),
         Res::Other => bail!("Only classes, methods, fields, variables and type parameters can be looked up"),
     }
 }
 
-fn is_constructor_name(node: tree_sitter::Node) -> bool {
+pub(crate) fn is_constructor_name(node: tree_sitter::Node) -> bool {
     node.parent().is_some_and(|parent| {
         parent.kind() == "constructor_declaration" && field(parent, "name").is_some_and(|name| name.id() == node.id())
     })

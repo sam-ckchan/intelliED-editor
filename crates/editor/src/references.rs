@@ -113,6 +113,18 @@ fn contains(range: &Range<text::Anchor>, position: text::Anchor, buffer: &Buffer
     range.start.to_offset(buffer) <= offset && offset <= range.end.to_offset(buffer)
 }
 
+/// The full `name`, or the `line` where nothing with a full name is. An error is why neither is copied.
+pub(crate) fn reference_to_copy(name: Result<Option<String>>, line: Option<String>) -> Result<String, String> {
+    match name {
+        Ok(name) => name.or(line).ok_or_else(|| "Not copied: this text isn't in a file".to_string()),
+        Err(error) => {
+            let why =
+                error.downcast_ref::<Undeclared>().map_or_else(|| error.to_string(), Undeclared::why_no_definition);
+            Err(format!("Not copied. {why}"))
+        }
+    }
+}
+
 impl Editor {
     /// Goes to the usages of what is declared at `position`.
     pub(crate) fn go_to_usages(
@@ -250,5 +262,15 @@ mod tests {
     #[test]
     fn test_writes_label() {
         assert_eq!([writes_label(1), writes_label(2)], ["1 write", "2 writes"]);
+    }
+
+    #[test]
+    fn test_reference_to_copy() {
+        let line = || Some("a/A.java:2".to_string());
+        assert_eq!(reference_to_copy(Ok(Some("a.A#b".into())), line()), Ok("a.A#b".into()));
+        assert_eq!(reference_to_copy(Ok(None), line()), Ok("a/A.java:2".into()));
+        reference_to_copy(Ok(None), None).unwrap_err();
+        // The line isn't what was asked for, so it doesn't stand in for an uncertain name.
+        assert_eq!(reference_to_copy(Err(anyhow::anyhow!("Why")), line()), Err("Not copied. Why".into()));
     }
 }

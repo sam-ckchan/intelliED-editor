@@ -499,6 +499,8 @@ actions!(
         CopyFileName,
         /// Copies the file name without extension to the clipboard.
         CopyFileNameWithoutExtension,
+        /// Copies the full name of the symbol at the caret, or the file and line where there is none.
+        CopyReference,
         /// Cuts selected text to the clipboard.
         Cut,
         /// Deletes the character after the cursor.

@@ -35,6 +35,7 @@ use crate::SelectionExt;
 use crate::ToDisplayPoint;
 use crate::ToggleCodeActions;
 use crate::ToggleMinimap;
+use crate::actions::CopyReference;
 use crate::actions::ExtractConstant;
 use crate::actions::ExtractVariable;
 use crate::actions::Format;
@@ -260,6 +261,7 @@ pub fn deploy_context_menu(
                 .separator()
                 .action_disabled_when(!can_edit, "Cut", Box::new(Cut))
                 .action("Copy", Box::new(Copy))
+                .action("Copy Reference", Box::new(CopyReference))
                 .action_disabled_when(!can_edit, "Paste", Box::new(Paste))
                 .separator()
                 .action_disabled_when(

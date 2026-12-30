@@ -191,32 +191,51 @@ fn source_set(path: &str) -> &str {
     path.rfind("/src/").and_then(|at| path[at + 5..].split('/').next()).unwrap_or_default()
 }
 
-/// The full name of a class, if code in `package` may use it.
-pub(crate) fn visible_name(index: &Index, id: TypeId, package: &str) -> Option<String> {
+/// A class and those around it, from the outermost. `None` for one in code, which has no full name.
+fn from_outermost(index: &Index, id: TypeId) -> Option<Vec<TypeId>> {
     let file = &index.files[index.types[id].file];
-    let mut names = Vec::new();
+    let mut types = Vec::new();
     let mut current = Some(id);
     while let Some(id) = current {
-        let ty = &index.types[id];
-        let declaration = node_at(file, ty.at).parent()?;
-        let place = declaration.parent()?;
-        let outer = ty.outer.map(|outer| index.types[outer].kind);
+        let place = node_at(file, index.types[id].at).parent()?.parent()?;
         let is_member = matches!(
             place.kind(),
             "program" | "class_body" | "interface_body" | "enum_body_declarations" | "annotation_type_body"
         );
-        let is_public =
-            has_mod(file, declaration, "public") || matches!(outer, Some(Kind::Interface | Kind::Annotation));
-        let is_seen = is_public || file.package == package && !has_mod(file, declaration, "private");
-        if !is_member || !is_seen {
+        if !is_member || index.types[id].kind == Kind::Anonymous {
             return None;
         }
-        names.push(ty.name.clone());
-        current = ty.outer;
+        types.push(id);
+        current = index.types[id].outer;
     }
-    names.reverse();
+    types.reverse();
+    Some(types)
+}
+
+/// `a.b.Outer.Inner`.
+pub(crate) fn full_name(index: &Index, id: TypeId) -> Option<String> {
+    let package = &index.files[index.types[id].file].package;
+    let types = from_outermost(index, id)?;
+    let names = types.iter().map(|id| index.types[*id].name.as_str());
+    let package = Some(package.as_str()).filter(|package| !package.is_empty());
+    Some(package.into_iter().chain(names).collect::<Vec<_>>().join("."))
+}
+
+/// The full name of a class, if code in `package` may use it.
+pub(crate) fn visible_name(index: &Index, id: TypeId, package: &str) -> Option<String> {
+    let file = &index.files[index.types[id].file];
+    for id in from_outermost(index, id)? {
+        let ty = &index.types[id];
+        let declaration = node_at(file, ty.at).parent()?;
+        let outer = ty.outer.map(|outer| index.types[outer].kind);
+        let is_public =
+            has_mod(file, declaration, "public") || matches!(outer, Some(Kind::Interface | Kind::Annotation));
+        if !is_public && (file.package != package || has_mod(file, declaration, "private")) {
+            return None;
+        }
+    }
     // Classes without a package can't be imported.
-    (!file.package.is_empty()).then(|| format!("{}.{}", file.package, names.join(".")))
+    if file.package.is_empty() { None } else { full_name(index, id) }
 }
 
 struct Search<'q, 's> {

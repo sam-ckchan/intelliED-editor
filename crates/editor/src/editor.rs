@@ -145,6 +145,7 @@ pub(crate) use actions::CopyFileLocation;
 pub(crate) use actions::CopyFileName;
 pub(crate) use actions::CopyFileNameWithoutExtension;
 pub(crate) use actions::CopyHighlightJson;
+pub(crate) use actions::CopyReference;
 pub(crate) use actions::Cut;
 pub(crate) use actions::CutToEndOfLine;
 pub(crate) use actions::Delete;
@@ -6644,6 +6645,31 @@ impl Editor {
         if let Some(file_location) = self.file_location(selection.range(), selection.head(), cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(file_location));
         }
+    }
+
+    pub fn copy_reference(&mut self, _: &CopyReference, _: &mut Window, cx: &mut Context<Self>) {
+        let head = self.selections.newest::<Point>(&self.display_snapshot(cx)).head();
+        let line = self.file_location(head..head, head, cx);
+        let position = self.buffer.read(cx).text_anchor_for_position(head, cx);
+        let name = match (position, &self.project) {
+            (Some((buffer, position)), Some(project)) => {
+                project.update(cx, |project, cx| project.java_reference(&buffer, position, cx))
+            }
+            _ => Task::ready(Ok(None)),
+        };
+        cx.spawn(async move |editor, cx| {
+            let name = name.await;
+            editor
+                .update(cx, |editor, cx| {
+                    let copied = references::reference_to_copy(name, line);
+                    if let Ok(reference) = &copied {
+                        cx.write_to_clipboard(ClipboardItem::new_string(reference.clone()));
+                    }
+                    editor.say(copied.map_or_else(|why| why, |reference| format!("Copied {reference}")), cx);
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Copies `path:line` for the clicked gutter row, or `path:start-end` when the

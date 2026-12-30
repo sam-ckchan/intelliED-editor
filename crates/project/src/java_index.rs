@@ -211,6 +211,12 @@ impl File {
         self.tree.root_node().has_error()
     }
 
+    /// The full name that an import has for a class.
+    pub(crate) fn imported(&self, name: &str) -> Option<String> {
+        let mut imports = self.imports.iter().filter(|import| !import.wildcard && !import.is_static);
+        imports.find(|import| import.path.rsplit('.').next() == Some(name)).map(|import| import.path.clone())
+    }
+
     /// The smallest node from `start` to `end`.
     pub(crate) fn node_between(&self, start: usize, end: usize) -> Node<'_> {
         node(self, Span(start, end))
@@ -299,7 +305,7 @@ pub(crate) fn is_type_node(k: &str) -> bool {
             | "annotated_type"
     )
 }
-fn dotted(f: &File, n: Node) -> String {
+pub(crate) fn dotted(f: &File, n: Node) -> String {
     text(f, n).chars().filter(|c| !c.is_whitespace()).collect()
 }
 pub(crate) fn has_mod(f: &File, n: Node, m: &str) -> bool {
@@ -2870,7 +2876,7 @@ impl<'a> Index<'a> {
         }
     }
     /// Where the name of the type parameter that starts at `at` is.
-    fn type_var_name(&self, file: FileId, at: usize) -> usize {
+    pub(crate) fn type_var_name(&self, file: FileId, at: usize) -> usize {
         let mut n = node(&self.files[file], Span(at, at + 1));
         while n.kind() != "type_parameter" {
             let Some(p) = n.parent() else { return at };

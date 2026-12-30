@@ -19,6 +19,11 @@
   suppressed while buffer search is showing matches, so only the matches are
   highlighted and nothing can be confused with them. They come back once the
   matches are cleared (search dismissed, or the query finds nothing).
+- Copy Reference (right click, `editor::CopyReference`, no key) copies what is at the caret as IntelliJ does:
+  `package.Class`, `package.Class#member`, with the types of the parameters if the class has several methods of that
+  name. Java only (`project::java_reference`, no language server), at declarations and uses, also of the JDK and
+  libraries. Local variables, parameters, other text and other languages give `path:line`. A toast shows what was
+  copied. A name that isn't certain is not copied, and the toast says why.
 - Hovering a gutter row (after a short delay) shows a bookmark-icon button left
   of the line number. Clicking it copies the worktree-relative `path:line` to
   the clipboard. If the newest selection

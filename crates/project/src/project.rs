@@ -21,6 +21,7 @@ mod java_index;
 pub mod java_inline;
 pub mod java_maven;
 pub mod java_navigation;
+mod java_reference;
 pub mod java_rename;
 pub mod java_search;
 mod java_usage_kinds;

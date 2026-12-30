@@ -656,6 +656,7 @@ impl EditorElement {
         register_action(editor, window, Editor::copy_file_name_without_extension);
         register_action(editor, window, Editor::copy_highlight_json);
         register_action(editor, window, Editor::copy_file_location);
+        register_action(editor, window, Editor::copy_reference);
         register_action(editor, window, Editor::toggle_git_blame);
         if editor.read(cx).blame().is_some() {
             register_action(editor, window, Editor::open_git_blame_commit);
