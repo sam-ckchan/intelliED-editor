@@ -440,6 +440,7 @@ impl Item for Editor {
             })
             .detach();
         }
+        self.tell_if_too_large_to_compare(&workspace.weak_handle(), cx);
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {

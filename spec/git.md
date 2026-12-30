@@ -41,6 +41,9 @@ repository's `$PATH`; if none is found, the repository is not opened.
   `git::DiffHead`/`git::ToggleDiffBase` actions and the "Diff Against Default
   Branch" editor menu toggle are removed. Branch diffs remain available
   explicitly via `git::DiffBranch` / Compare With Branch.
+- A file over 5 MB isn't compared with HEAD in the editor: no gutter hunks and no restoring of single lines there, and a
+  toast says so when it is opened. The comparison took up to 13 times the file's size in memory. Its diff from the
+  Commit window loads HEAD's version all the same.
 - The HEAD text behind a file's diff is only syntax-parsed once that diff can
   show deleted lines (the file, or its staged index, differs from HEAD); after
   that it stays parsed. Every open buffer has a HEAD diff (gutter, project

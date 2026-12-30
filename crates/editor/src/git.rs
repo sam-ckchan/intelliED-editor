@@ -79,7 +79,9 @@ use super::ToggleSelectedDiffHunks;
 use super::Tooltip;
 use super::WeakEntity;
 use super::Window;
+use super::Workspace;
 use super::future;
+use crate::references::show_message;
 
 #[derive(Clone)]
 struct ResolvedDiffHunk {
@@ -1201,7 +1203,30 @@ pub fn render_diff_hunk_controls(
         .into_any_element()
 }
 
+/// Git's version of a file and the comparison take up to eight times its size in memory. Diffs that are opened for a
+/// file load it all the same.
+const fn is_too_large_to_compare(length: usize) -> bool {
+    length > 5_000_000
+}
+
+fn no_change_bars(file: &str) -> String {
+    format!("{file} is larger than 5 MB, so its changes aren't marked here. The Commit window shows them")
+}
+
 impl Editor {
+    /// Says why there are no change bars in a large file.
+    pub(crate) fn tell_if_too_large_to_compare(&self, workspace: &WeakEntity<Workspace>, cx: &mut Context<Self>) {
+        let (Some(buffer), Some(project)) = (self.buffer.read(cx).as_singleton(), &self.project) else { return };
+        let buffer = buffer.read(cx);
+        let Some(file) = project::File::from_dyn(buffer.file()) else { return };
+        let is_ignored = file.worktree.read(cx).is_path_ignored(&file.path);
+        let git_store = project.read(cx).git_store().read(cx);
+        let is_in_git = !is_ignored && git_store.repository_and_path_for_buffer_id(buffer.buffer_id(), cx).is_some();
+        if is_in_git && is_too_large_to_compare(buffer.len()) {
+            show_message(no_change_bars(file.path.file_name().unwrap_or_default()), workspace, cx);
+        }
+    }
+
     pub(super) fn update_uncommitted_diff_for_buffer(
         &self,
         project: &Entity<Project>,
@@ -1213,7 +1238,8 @@ impl Editor {
             let git_store = project.git_store().clone();
             git_store.update(cx, |git_store, cx| {
                 for buffer in buffers {
-                    if project::File::from_dyn(buffer.read(cx).file()).is_some() {
+                    let is_file = project::File::from_dyn(buffer.read(cx).file()).is_some();
+                    if is_file && !is_too_large_to_compare(buffer.read(cx).len()) {
                         tasks.push(git_store.open_uncommitted_diff(buffer, cx));
                     }
                 }
@@ -1258,6 +1284,13 @@ mod tests {
         assert_eq!(row(4, 6), 4);
         assert_eq!(row(4, 4), 3);
         assert_eq!(row(0, 0), 0);
+    }
+
+    #[test]
+    fn test_large_files_are_not_compared() {
+        assert!(!is_too_large_to_compare(5_000_000));
+        assert!(is_too_large_to_compare(5_000_001));
+        assert!(no_change_bars("a.html").starts_with("a.html is larger than 5 MB"));
     }
 
     #[test]
