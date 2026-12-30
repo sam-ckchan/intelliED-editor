@@ -7,8 +7,10 @@ use editor::Editor;
 use fuzzy_nucleo::StringMatchCandidate;
 use git::repository::Branch;
 use git::repository::delete_branch_flag;
+use git_ui_core::copy_name::copy_branch_name_entry;
 use git_ui_core::notifications::show_error_toast;
 use gpui::Action;
+use gpui::Anchor;
 use gpui::App;
 use gpui::AppContext as _;
 use gpui::Context;
@@ -22,7 +24,10 @@ use gpui::InteractiveElement;
 use gpui::IntoElement;
 use gpui::Modifiers;
 use gpui::ModifiersChangedEvent;
+use gpui::MouseDownEvent;
 use gpui::ParentElement;
+use gpui::Pixels;
+use gpui::Point;
 use gpui::PromptLevel;
 use gpui::Render;
 use gpui::SharedString;
@@ -33,6 +38,8 @@ use gpui::TaskExt;
 use gpui::WeakEntity;
 use gpui::Window;
 use gpui::actions;
+use gpui::anchored;
+use gpui::deferred;
 use gpui::rems;
 use picker::Picker;
 use picker::PickerDelegate;
@@ -230,7 +237,7 @@ impl BranchList {
     ) -> Self {
         let mut this = Self::new_inner(workspace, repository, style, width, false, window, cx);
         this._subscriptions.push(cx.subscribe(&this.picker, |this, _, _, cx| {
-            if !this.branch_filter_menu_open(cx) {
+            if !this.is_menu_open(cx) {
                 cx.emit(DismissEvent);
             }
         }));
@@ -279,7 +286,7 @@ impl BranchList {
             cx,
         );
         this._subscriptions.push(cx.subscribe(&this.picker, |this, _, _, cx| {
-            if !this.branch_filter_menu_open(cx) {
+            if !this.is_menu_open(cx) {
                 cx.emit(DismissEvent);
             }
         }));
@@ -425,8 +432,9 @@ impl BranchList {
         });
     }
 
-    pub(crate) fn branch_filter_menu_open(&self, cx: &App) -> bool {
-        self.picker.read(cx).delegate.branch_filter_menu_handle.is_deployed()
+    /// The filter's menu or a branch's.
+    pub(crate) fn is_menu_open(&self, cx: &App) -> bool {
+        self.picker.read(cx).delegate.is_menu_open()
     }
 
     pub(crate) fn cycle_branch_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -468,12 +476,15 @@ impl Render for BranchList {
                 menu_handle.toggle(window, cx);
             }))
             .child(self.picker.clone())
+            .children(self.picker.read(cx).delegate.branch_menu.as_ref().map(|(menu, position, _)| {
+                deferred(anchored().position(*position).anchor(Anchor::TopLeft).child(menu.clone())).with_priority(1)
+            }))
             .when(!self.embedded, |this| {
                 this.on_mouse_down_out({
                     cx.listener(move |this, _, window, cx| {
-                        // The filter menu is a deferred popover, so clicks within it are outside
-                        // the branch picker's bounds even though it is part of this interaction.
-                        if this.branch_filter_menu_open(cx) {
+                        // The menus are deferred, so clicks within them are outside
+                        // the branch picker's bounds even though they are part of this interaction.
+                        if this.is_menu_open(cx) {
                             return;
                         }
                         this.picker.update(cx, |this, cx| {
@@ -599,6 +610,8 @@ pub struct BranchListDelegate {
     modifiers: Modifiers,
     branch_filter: BranchFilter,
     branch_filter_menu_handle: PopoverMenuHandle<ContextMenu>,
+    /// The right-click menu of a branch.
+    branch_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     state: PickerState,
     branch_selection_behavior: BranchSelectionBehavior,
     focus_handle: FocusHandle,
@@ -880,6 +893,7 @@ impl BranchListDelegate {
             modifiers: Modifiers::default(),
             branch_filter,
             branch_filter_menu_handle: PopoverMenuHandle::default(),
+            branch_menu: None,
             state: PickerState::List,
             branch_selection_behavior,
             focus_handle: cx.focus_handle(),
@@ -887,6 +901,29 @@ impl BranchListDelegate {
             show_footer: false,
             hovered_delete_index: None,
         }
+    }
+
+    fn is_menu_open(&self) -> bool {
+        self.branch_menu.is_some() || self.branch_filter_menu_handle.is_deployed()
+    }
+
+    fn deploy_branch_menu(
+        &mut self,
+        name: SharedString,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let workspace = self.workspace.clone();
+        let menu = ContextMenu::build(window, cx, |menu, _, _| copy_branch_name_entry(menu, name, workspace));
+        let subscription = cx.subscribe_in(&menu, window, |picker, _, _: &DismissEvent, window, cx| {
+            picker.delegate.branch_menu = None;
+            window.focus(&picker.focus_handle(cx), cx);
+            cx.notify();
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        self.branch_menu = Some((menu, position, subscription));
+        cx.notify();
     }
 
     const fn is_select_only(&self) -> bool {
@@ -1145,7 +1182,7 @@ impl PickerDelegate for BranchListDelegate {
     }
 
     fn has_another_open_menu(&self, window: &Window, cx: &App) -> bool {
-        self.branch_filter_menu_handle.is_deployed() || self.branch_filter_menu_handle.is_focused(window, cx)
+        self.is_menu_open() || self.branch_filter_menu_handle.is_focused(window, cx)
     }
 
     fn match_count(&self) -> usize {
@@ -1472,6 +1509,13 @@ impl PickerDelegate for BranchListDelegate {
             .inset(true)
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(selected)
+            .when_some(entry.as_branch(), |this, branch| {
+                let name = SharedString::from(branch.name().to_string());
+                this.on_secondary_mouse_down(cx.listener(move |picker, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    picker.delegate.deploy_branch_menu(name.clone(), event.position, window, cx);
+                }))
+            })
             .child(
                 h_flex()
                     .w_full()

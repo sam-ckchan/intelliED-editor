@@ -19,6 +19,7 @@ use project::ProjectPath;
 use project::git_store::Repository;
 use workspace::Workspace;
 
+pub mod copy_name;
 pub mod file_diff_view;
 pub mod notifications;
 pub mod worktree_names;

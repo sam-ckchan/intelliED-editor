@@ -4,6 +4,7 @@ use anyhow::anyhow;
 use ed_actions::git::Worktree;
 use editor::Editor;
 use editor::actions::DiffClipboardWithSelectionData;
+use git_ui_core::copy_name::copy_name;
 use git_ui_core::worktree_picker::WorktreePicker;
 use git_ui_core::worktree_service;
 use workspace::Toast;
@@ -24,7 +25,6 @@ use git::repository::UpstreamTrackingStatus;
 use git::status::FileStatus;
 use gpui::App;
 use gpui::AppContext as _;
-use gpui::ClipboardItem;
 use gpui::Context;
 use gpui::DismissEvent;
 use gpui::Entity;
@@ -642,7 +642,7 @@ fn copy_branch_name(workspace: &Workspace, cx: &mut Context<Workspace>) {
         repo.branch.as_ref().map(|branch| branch.name().to_string())
     });
     if let Some(name) = branch_name {
-        cx.write_to_clipboard(ClipboardItem::new_string(name));
+        copy_name(&name.into(), &cx.weak_entity(), cx);
     }
 }
 

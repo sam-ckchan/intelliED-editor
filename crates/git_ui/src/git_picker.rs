@@ -432,11 +432,7 @@ impl Render for GitPicker {
             .overflow_hidden()
             .when(self.popover_style, |el| {
                 el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if this
-                        .branch_list
-                        .as_ref()
-                        .is_some_and(|branch_list| branch_list.read(cx).branch_filter_menu_open(cx))
-                    {
+                    if this.branch_list.as_ref().is_some_and(|branch_list| branch_list.read(cx).is_menu_open(cx)) {
                         return;
                     }
                     cx.emit(DismissEvent);

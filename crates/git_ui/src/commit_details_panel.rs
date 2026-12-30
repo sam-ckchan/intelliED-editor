@@ -177,8 +177,8 @@ pub enum CommitDetailsEvent {
     OpenRevision(RepoPath),
     /// "Open File in Project" on a changed file's context menu.
     OpenFileInProject(RepoPath),
-    /// A ref chip was right-clicked.
-    DeployRefMenu { position: Point<Pixels>, name: SharedString },
+    /// A branch label was clicked, or the copy entry of a label's menu.
+    CopyRefName(SharedString),
     /// A commit in a range's list was clicked.
     SelectCommit(Oid),
 }
@@ -686,6 +686,39 @@ impl CommitDetailsPanel {
                 panel.update(cx, |_, cx| cx.emit(CommitDetailsEvent::OpenFileInProject(repo_path.clone()))).ok();
             })
         });
+        self.show_context_menu(context_menu, position, window, cx);
+    }
+
+    /// A label of the shown commits: a click copies a branch's name, the menu that of a tag too.
+    fn render_ref_label(&self, label: &RefLabel, id: SharedString, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let copy = move |name: &SharedString, cx: &mut App| {
+            this.update(cx, |_, cx| cx.emit(CommitDetailsEvent::CopyRefName(name.clone()))).ok();
+        };
+        let on_click = label.is_branch().then(|| {
+            let (copy, name) = (copy.clone(), label.name().clone());
+            Box::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| copy(&name, cx)) as ClickHandler
+        });
+        let this = cx.weak_entity();
+        let clicked = label.clone();
+        let deploy_menu = move |position, window: &mut Window, cx: &mut App| {
+            let Some(title) = clicked.copy_title() else { return };
+            let (copy, name) = (copy.clone(), clicked.name().clone());
+            let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                menu.header(name.clone()).entry(title, None, move |_, cx| copy(&name, cx))
+            });
+            this.update(cx, |this, cx| this.show_context_menu(context_menu, position, window, cx)).ok();
+        };
+        render_ref_label(label, id, deploy_menu, on_click, cx)
+    }
+
+    fn show_context_menu(
+        &mut self,
+        context_menu: Entity<ContextMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&context_menu.focus_handle(cx), cx);
         let subscription = cx.subscribe(&context_menu, |this: &mut CommitDetailsPanel, _, _: &DismissEvent, cx| {
             this.context_menu.take();
@@ -824,27 +857,14 @@ impl CommitDetailsPanel {
                 }),
             )
         });
-        let tags = labels[..shown].iter().map(|label| {
-            let name = label.name().clone();
-            let id = SharedString::from(format!("commit-details-ref-{name}"));
-            let this = cx.weak_entity();
-            render_ref_label(
-                label,
-                id,
-                move |position, _window, cx| {
-                    this.update(cx, |_, cx| {
-                        cx.emit(CommitDetailsEvent::DeployRefMenu { position, name: name.clone() })
-                    })
-                    .ok();
-                },
-                cx,
-            )
-        });
+        let tags = labels[..shown]
+            .iter()
+            .map(|label| self.render_ref_label(label, format!("commit-details-ref-{}", label.name()).into(), cx));
         Some(h_flex().w_full().gap_1().flex_wrap().children(tags).children(toggle).into_any_element())
     }
 
     /// The number of commits, then both ends with their branches and tags, newer first as in the log.
-    fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &App) -> impl IntoElement {
+    fn render_range_header(&self, sha: Oid, range: &CommitRange, cx: &Context<Self>) -> impl IntoElement {
         let ref_context = self.repository.upgrade().map(|repository| RefContext::new(repository.read(cx), None));
         let end = |title: &'static str, sha: Oid, refs: &RangeEndRefs| {
             h_flex()
@@ -853,9 +873,9 @@ impl CommitDetailsPanel {
                 .flex_wrap()
                 .child(div().w(gpui::rems(2.)).child(Label::new(title).size(LabelSize::Small).color(Color::Muted)))
                 .child(Label::new(sha.display_short()).size(LabelSize::Small))
-                .children(
-                    ref_context.iter().flat_map(|context| context.labels(&refs.names)).map(|label| label.render(cx)),
-                )
+                .children(ref_context.iter().flat_map(|context| context.labels(&refs.names)).map(|label| {
+                    self.render_ref_label(&label, format!("range-{title}-ref-{}", label.name()).into(), cx)
+                }))
                 // No ref of its own: the closest branch, muted as it only locates the commit.
                 .children(refs.names.is_empty().then(|| refs.nearest.clone()).flatten().map(|nearest| {
                     Chip::new(nearest)
@@ -1242,23 +1262,29 @@ fn render_copy_button(
         })
 }
 
-/// A ref label with a tooltip of the refs it stands for and a right-click handler.
+pub(crate) type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A ref label with a tooltip of the refs it stands for.
 pub(crate) fn render_ref_label(
     label: &RefLabel,
     id: SharedString,
     on_secondary_click: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    on_click: Option<ClickHandler>,
     cx: &App,
 ) -> AnyElement {
-    let tooltip = label.tooltip();
+    let tooltip = label.tooltip(on_click.is_some());
     div()
         .id(id)
         .min_w_0()
         .overflow_hidden()
         .child(label.render(cx))
-        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            on_secondary_click(event.position, window, cx);
+        .when(label.copy_title().is_some(), |this| {
+            this.on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_secondary_click(event.position, window, cx);
+            })
         })
+        .when_some(on_click, |this, on_click| this.cursor_pointer().on_click(on_click))
         .tooltip(move |_window, cx| Tooltip::simple(tooltip.clone(), cx))
         .into_any_element()
 }

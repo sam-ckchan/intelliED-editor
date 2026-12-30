@@ -27,6 +27,7 @@ use git::repository::ParentLink;
 use git::repository::RepoPath;
 use git::repository::SearchCommitArgs;
 use git::repository::commit_hash_search_query;
+use git_ui_core::copy_name::copy_name;
 use git_ui_core::notifications::show_error_toast;
 use gpui::Action;
 use gpui::Anchor;
@@ -197,6 +198,7 @@ use crate::push_up_to::unpushed_args;
 use crate::ref_labels::MainLine;
 use crate::ref_labels::RefContext;
 use crate::ref_labels::RefKind;
+use crate::ref_labels::RefLabel;
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
@@ -1392,20 +1394,10 @@ struct GitGraphContextMenu {
     _subscription: Subscription,
 }
 
-#[derive(Clone)]
-struct RefMenuEntry {
-    ref_name: Option<SharedString>,
-}
-
-impl RefMenuEntry {
-    fn add_entries(self, mut menu: ContextMenu) -> ContextMenu {
-        if let Some(ref_name) = self.ref_name {
-            menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
-            });
-        }
-        menu
-    }
+fn add_copy_entry(menu: ContextMenu, label: &RefLabel, workspace: WeakEntity<Workspace>) -> ContextMenu {
+    let Some(title) = label.copy_title() else { return menu };
+    let name = label.name().clone();
+    menu.entry(title, None, move |_window, cx| copy_name(&name, &workspace, cx))
 }
 
 pub struct GitGraph {
@@ -1943,25 +1935,9 @@ impl GitGraph {
         git_store.repositories().get(&self.repo_id).cloned()
     }
 
-    /// Extracts a ref name (branch, remote ref, or tag) from a decoration in
-    /// git's `%D` format, returning `None` for a detached `HEAD`.
-    fn ref_name_from_decoration(decoration: &str) -> Option<SharedString> {
-        let name =
-            decoration.strip_prefix("tag: ").or_else(|| decoration.strip_prefix("HEAD -> ")).unwrap_or(decoration);
-        if name.is_empty() || name == "HEAD" {
-            return None;
-        }
-        Some(SharedString::from(name.to_string()))
-    }
-
-    fn render_ref_count_chip(
-        &self,
-        hidden_refs: Vec<SharedString>,
-        commit_idx: usize,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_ref_count_chip(&self, hidden_refs: Vec<RefLabel>, commit_idx: usize, cx: &Context<Self>) -> AnyElement {
         let hidden_refs_text =
-            hidden_refs.iter().map(|ref_name| format!("- {ref_name}")).collect::<Vec<_>>().join("\n");
+            hidden_refs.iter().map(|label| format!("- {}", label.name())).collect::<Vec<_>>().join("\n");
         let chip_id = SharedString::from(format!("git-graph-ref-count-chip-{commit_idx}"));
 
         div()
@@ -1992,15 +1968,16 @@ impl GitGraph {
             return Vec::new();
         };
         let this = cx.weak_entity();
-        let name = label.name().clone();
-        let id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
+        let id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{}", label.name()));
+        let clicked = label.clone();
         let deploy_menu = move |position, window: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| {
-                this.deploy_ref_context_menu(position, commit_idx, name.clone(), window, cx);
+                this.deploy_ref_context_menu(position, commit_idx, clicked.clone(), window, cx);
             })
             .ok();
         };
-        let mut labels = vec![render_ref_label(&label, id, deploy_menu, cx)];
+        // A click selects the commit, as anywhere in the row.
+        let mut labels = vec![render_ref_label(&label, id, deploy_menu, None, cx)];
         if !hidden_refs.is_empty() {
             labels.push(self.render_ref_count_chip(hidden_refs, commit_idx, cx));
         }
@@ -2186,11 +2163,7 @@ impl GitGraph {
                     open_file_in_project(&self.workspace, &repository, repo_path, window, cx);
                 }
             }
-            CommitDetailsEvent::DeployRefMenu { position, name } => {
-                if let Some(selected_idx) = self.selected_entry_idx {
-                    self.deploy_ref_context_menu(*position, selected_idx, name.clone(), window, cx);
-                }
-            }
+            CommitDetailsEvent::CopyRefName(name) => copy_name(name, &self.workspace, cx),
             CommitDetailsEvent::SelectCommit(sha) => self.select_commit_by_sha(*sha, cx),
         }
     }
@@ -2662,7 +2635,7 @@ impl GitGraph {
         &mut self,
         position: Point<Pixels>,
         index: usize,
-        name: SharedString,
+        label: RefLabel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2670,9 +2643,9 @@ impl GitGraph {
             return;
         }
 
-        let ref_entry = Self::ref_menu_entry(&name);
+        let workspace = self.workspace.clone();
         let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
-            menu.header(format!("Ref {name}")).map(|menu| ref_entry.add_entries(menu))
+            add_copy_entry(menu.header(label.name().clone()), &label, workspace)
         });
 
         self.set_context_menu(context_menu, position, Some(index), window, cx);
@@ -2685,7 +2658,7 @@ impl GitGraph {
         &mut self,
         position: Point<Pixels>,
         index: usize,
-        hidden_refs: Vec<SharedString>,
+        hidden_refs: Vec<RefLabel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2693,24 +2666,19 @@ impl GitGraph {
             return;
         }
 
-        let ref_entries = hidden_refs.into_iter().map(|name| (Self::ref_menu_entry(&name), name)).collect::<Vec<_>>();
-
+        let workspace = self.workspace.clone();
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _window, _| {
             menu = menu.header("Refs");
-            for (ref_entry, name) in ref_entries {
-                menu = menu.submenu(name, move |submenu, _window, _cx| ref_entry.clone().add_entries(submenu));
+            for label in hidden_refs.into_iter().filter(|label| label.copy_title().is_some()) {
+                let workspace = workspace.clone();
+                menu = menu.submenu(label.name().clone(), move |submenu, _window, _cx| {
+                    add_copy_entry(submenu, &label, workspace.clone())
+                });
             }
             menu
         });
 
         self.set_context_menu(context_menu, position, Some(index), window, cx);
-    }
-
-    /// Resolves the data needed to populate a single ref's context-menu entries.
-    /// Kept separate so the same entries can be rendered both as a standalone
-    /// menu and as a submenu.
-    fn ref_menu_entry(name: &SharedString) -> RefMenuEntry {
-        RefMenuEntry { ref_name: Self::ref_name_from_decoration(name) }
     }
 
     /// The selected commit, as the commit actions see it. They act on one commit, so a range has none.

@@ -33,6 +33,7 @@ use git::repository::RepoPath;
 use git::status::FileStatus;
 use git::status::StatusCode;
 use git::status::TrackedStatus;
+use git_ui_core::copy_name::copy_name;
 use gpui::Action;
 use gpui::AnyView;
 use gpui::App;
@@ -754,7 +755,7 @@ impl CommitView {
             CommitDetailsEvent::OpenFileInProject(repo_path) => {
                 open_file_in_project(&this.workspace, &this.repository, repo_path, window, cx);
             }
-            CommitDetailsEvent::DeployRefMenu { .. } => {}
+            CommitDetailsEvent::CopyRefName(name) => copy_name(name, &this.workspace, cx),
             CommitDetailsEvent::SelectCommit(sha) => {
                 let (repository, workspace) = (this.repository.downgrade(), this.workspace.clone());
                 Self::open(sha.to_string(), repository, workspace, None, None, window, cx);

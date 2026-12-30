@@ -490,6 +490,15 @@ view) offers:
 - Changed file rows have no hover tooltip, so it doesn't compete with the
   menu.
 
+## Copy Branch Name
+
+- The right-click menu of a branch has Copy Branch Name wherever one is shown: the branches tree, the commit menu's
+  "Branch 'name'" submenu, the labels in the log and the commit details, the rows of the branch popup, and the branch
+  in the toolbar. It copies the full name as shown (`feature/login`, `origin/feature/login`), and a toast says which
+  (`git_ui_core::copy_name`). A label that stands for several refs copies the one it shows. Tag labels have Copy Tag.
+- A click on a branch label copies the name only in the commit details, where a click does nothing else; the tooltip
+  says so.
+
 ## Commit context menu
 
 Right-clicking a commit in the log selects it (the details sidebar follows)

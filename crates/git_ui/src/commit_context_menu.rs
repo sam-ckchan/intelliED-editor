@@ -1,3 +1,4 @@
+use git_ui_core::copy_name::copy_branch_name_entry;
 use gpui::Action;
 use gpui::Entity;
 use gpui::FocusHandle;
@@ -279,5 +280,5 @@ pub(crate) fn branch_menu(
             menu = entry(menu, "Delete".into(), busy, Box::new(on(commit_actions::delete_branch)));
         }
     }
-    menu
+    copy_branch_name_entry(menu.separator(), branch.name.into(), workspace)
 }

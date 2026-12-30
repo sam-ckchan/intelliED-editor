@@ -1,5 +1,6 @@
 use ed_actions::git::Branch;
 use ed_actions::git::Worktree;
+use git_ui_core::copy_name::copy_branch_name_entry;
 use git_ui_core::worktree_picker::WorktreePicker;
 use gpui::AnyElement;
 use gpui::AppContext as _;
@@ -8,6 +9,7 @@ use gpui::Entity;
 use gpui::IntoElement;
 use gpui::ParentElement;
 use project::git_store::Repository;
+use ui::ContextMenu;
 use ui::PopoverMenu;
 use ui::TintColor;
 use ui::Tooltip;
@@ -25,6 +27,7 @@ use ui::prelude::LabelCommon;
 use ui::prelude::SelectableButton;
 use ui::prelude::SharedString;
 use ui::prelude::h_flex;
+use ui::right_click_menu;
 
 use crate::TitleBar;
 
@@ -119,6 +122,7 @@ impl TitleBar {
                 .anchor(gpui::Anchor::TopLeft)
         };
 
+        let full_name = repository.read(cx).branch.as_ref().map(|branch| SharedString::from(branch.name().to_string()));
         let branch_picker = branch_name.map(|branch_name| {
             let tooltip_meta = if is_detached_head {
                 format!("Detached HEAD: {branch_name}")
@@ -133,14 +137,19 @@ impl TitleBar {
                     .start_icon(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Muted))
                     .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall).color(Color::Muted))
             };
-            PopoverMenu::new("branch-menu")
+            let workspace_handle = workspace.downgrade();
+            let popover = PopoverMenu::new("branch-menu")
                 .menu(move |window, cx| {
                     git_ui_core::build_branch_picker(workspace.downgrade(), Some(repository.clone()), window, cx)
                 })
                 .trigger_with_tooltip(trigger, move |_window, cx| {
                     Tooltip::with_meta("Branch & Stash", Some(&Branch), tooltip_meta.clone(), cx)
                 })
-                .anchor(gpui::Anchor::TopLeft)
+                .anchor(gpui::Anchor::TopLeft);
+            right_click_menu("branch-name-menu").trigger(move |_, _, _| popover).maybe_menu(move |window, cx| {
+                let (name, workspace) = (full_name.clone()?, workspace_handle.clone());
+                Some(ContextMenu::build(window, cx, |menu, _, _| copy_branch_name_entry(menu, name, workspace)))
+            })
         });
 
         Some(

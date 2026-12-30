@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 
 use git::repository::Branch;
+use git_ui_core::copy_name::COPY_BRANCH_NAME;
 use gpui::App;
 use gpui::Hsla;
 use gpui::SharedString;
@@ -61,8 +62,22 @@ impl RefLabel {
         self.kinds.contains(&RefKind::Local)
     }
 
-    pub(crate) fn tooltip(&self) -> SharedString {
-        self.names.join("\n").into()
+    pub(crate) fn is_branch(&self) -> bool {
+        self.kind() != RefKind::Tag && self.name() != "HEAD"
+    }
+
+    /// The menu entry that copies the name; a detached `HEAD` has none.
+    pub(crate) fn copy_title(&self) -> Option<&'static str> {
+        match self.kind() {
+            RefKind::Tag => Some("Copy Tag"),
+            _ => self.is_branch().then_some(COPY_BRANCH_NAME),
+        }
+    }
+
+    /// Every ref the label stands for, and which of them a click copies if it does.
+    pub(crate) fn tooltip(&self, click_copies: bool) -> SharedString {
+        let names = self.names.join("\n");
+        if click_copies { format!("{names}\nClick to copy {}", self.name()).into() } else { names.into() }
     }
 
     pub(crate) fn render(&self, cx: &App) -> Chip {
@@ -117,7 +132,7 @@ fn ref_labels(decorations: &[SharedString], head_branch: Option<&str>, remote_na
 }
 
 /// The label a log row shows, with the branches that `are_paired` with it taken in, and the refs left over.
-fn row_label(labels: Vec<RefLabel>, are_paired: impl Fn(&str, &str) -> bool) -> Option<(RefLabel, Vec<SharedString>)> {
+fn row_label(labels: Vec<RefLabel>, are_paired: impl Fn(&str, &str) -> bool) -> Option<(RefLabel, Vec<RefLabel>)> {
     let mut labels = labels.into_iter();
     let mut shown = labels.next()?;
     let first = shown.clone();
@@ -129,7 +144,7 @@ fn row_label(labels: Vec<RefLabel>, are_paired: impl Fn(&str, &str) -> bool) -> 
             _ => false,
         };
         if !is_paired {
-            hidden.extend(label.names);
+            hidden.push(label);
             continue;
         }
         shown.kinds.extend(label.kinds);
@@ -215,7 +230,7 @@ impl RefContext {
     }
 
     /// The label of a log row: of the branch that the line below has its colour from, if that is here.
-    pub(crate) fn row_label(&self, decorations: &[SharedString]) -> Option<(RefLabel, Vec<SharedString>)> {
+    pub(crate) fn row_label(&self, decorations: &[SharedString]) -> Option<(RefLabel, Vec<RefLabel>)> {
         let mut labels = self.labels(decorations);
         labels.sort_by_key(|label| Reverse(self.main_line_of(label)));
         row_label(labels, |local, remote| self.tracks(local, remote) || self.is_namesake(local, remote))
@@ -352,24 +367,33 @@ mod tests {
             row(None, &["HEAD -> main", "origin/trunk", "fork/main", "origin/next", "tag: v1"]),
             Some((
                 label(&[Head, Local, Remote], &["main", "origin/trunk", "fork/main"]),
-                vec!["origin/next".into(), "v1".into()]
+                vec![label(&[Remote], &["origin/next"]), label(&[Tag], &["v1"])]
             ))
         );
         assert_eq!(row(None, &["origin/a", "a"]), Some((label(&[Local, Remote], &["a", "origin/a"]), vec![])));
         // Remote branches alone don't take each other in.
-        assert_eq!(row(None, &["origin/b", "fork/b"]), Some((label(&[Remote], &["origin/b"]), vec!["fork/b".into()])));
+        assert_eq!(
+            row(None, &["origin/b", "fork/b"]),
+            Some((label(&[Remote], &["origin/b"]), vec![label(&[Remote], &["fork/b"])]))
+        );
         assert_eq!(row(None, &["origin/HEAD"]), None);
 
         // The label has the colour of the line below it.
-        assert_eq!(row(None, &["a", "origin/trunk"]), Some((label(&[Remote], &["origin/trunk"]), vec!["a".into()])));
+        assert_eq!(
+            row(None, &["a", "origin/trunk"]),
+            Some((label(&[Remote], &["origin/trunk"]), vec![label(&[Local], &["a"])]))
+        );
         let names = ["HEAD -> main", "a", "origin/trunk"];
         assert_eq!(
             row(Some("refs/remotes/origin/trunk"), &names),
-            Some((label(&[Remote, Head, Local], &["origin/trunk", "main"]), vec!["a".into()]))
+            Some((label(&[Remote, Head, Local], &["origin/trunk", "main"]), vec![label(&[Local], &["a"])]))
         );
         assert_eq!(
             row(Some("refs/heads/a"), &names),
-            Some((label(&[Local], &["a"]), vec!["main".into(), "origin/trunk".into()]))
+            Some((
+                label(&[Local], &["a"]),
+                vec![label(&[Head, Local], &["main"]), label(&[Remote], &["origin/trunk"])]
+            ))
         );
     }
 
@@ -408,7 +432,18 @@ mod tests {
 
     #[test]
     fn test_ref_label_tooltip_lists_every_ref() {
-        assert_eq!(label(&[Local, Remote], &["a", "origin/a"]).tooltip().as_ref(), "a\norigin/a");
-        assert_eq!(label(&[Local, Remote], &["a", "origin/a"]).name().as_ref(), "a");
+        let paired = label(&[Local, Remote], &["a", "origin/a"]);
+        assert_eq!(paired.tooltip(false).as_ref(), "a\norigin/a");
+        assert_eq!(paired.tooltip(true).as_ref(), "a\norigin/a\nClick to copy a");
+        assert_eq!(paired.name().as_ref(), "a");
+    }
+
+    #[test]
+    fn test_copy_title() {
+        let title = |kind, name: &str| label(&[kind], &[name]).copy_title();
+        assert_eq!(title(Remote, "origin/a"), Some("Copy Branch Name"));
+        assert_eq!(title(Head, "main"), Some("Copy Branch Name"));
+        assert_eq!(title(Head, "HEAD"), None);
+        assert_eq!(title(Tag, "HEAD"), Some("Copy Tag"));
     }
 }
