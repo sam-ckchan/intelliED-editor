@@ -100,8 +100,11 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
-/// How long the path textures are kept after the last frame that drew a path.
-const PATH_TEXTURE_IDLE_LIFETIME: Duration = Duration::from_secs(10);
+/// Set to `false` to keep all surfaces and path textures of an idle window, should freeing them show on a screen.
+pub(crate) const RELEASES_IDLE_TEXTURES: bool = true;
+/// How long a surface that isn't on screen and the path textures are kept after the last frame that used them. Making
+/// them anew for each pause while scrolling costs half as much CPU time again.
+pub(crate) const IDLE_LIFETIME: Duration = Duration::from_secs(10);
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -166,6 +169,8 @@ impl InstanceBufferPool {
 struct Surface {
     surface: CFRetained<IOSurfaceRef>,
     texture: Retained<Texture>,
+    /// When it was last drawn into or taken off the screen.
+    last_used: Instant,
 }
 
 pub(crate) struct MetalRenderer {
@@ -484,7 +489,23 @@ impl MetalRenderer {
             .device
             .newTextureWithDescriptor_iosurface_plane(&texture_descriptor, &surface, 0)
             .context("failed to create a surface texture")?;
-        Ok(Surface { surface, texture })
+        Ok(Surface { surface, texture, last_used: Instant::now() })
+    }
+
+    /// Frees the surfaces and the path textures that no frame has used for a while, except the surface on screen.
+    /// Returns whether there is still something to free later.
+    pub(crate) fn release_idle(&mut self, now: Instant) -> bool {
+        for ix in (0..self.surfaces.len()).rev() {
+            let is_idle = now.duration_since(self.surfaces[ix].last_used) >= IDLE_LIFETIME;
+            if is_idle && self.front.is_some_and(|front| front != ix) {
+                self.surfaces.remove(ix);
+                self.front = self.front.map(|front| if front > ix { front - 1 } else { front });
+            }
+        }
+        if path_textures_expired(self.last_path_frame, now) {
+            self.release_path_intermediate_textures();
+        }
+        self.surfaces.len() > 1 || self.path_intermediate_texture.is_some()
     }
 
     fn release_path_intermediate_textures(&mut self) {
@@ -596,6 +617,10 @@ impl MetalRenderer {
             self.layer.setContents(Some(contents));
         }
         CATransaction::commit();
+        let now = Instant::now();
+        for used in [Some(ix), self.front].into_iter().flatten() {
+            self.surfaces[used].last_used = now;
+        }
         self.front = Some(ix);
         self.presented = true;
     }
@@ -1433,11 +1458,12 @@ pub(crate) struct PathSprite {
 
 /// Whether the path textures have gone unused long enough to free.
 fn path_textures_expired(last_path_frame: Option<Instant>, now: Instant) -> bool {
-    last_path_frame.is_none_or(|last| now.duration_since(last) >= PATH_TEXTURE_IDLE_LIFETIME)
+    last_path_frame.is_none_or(|last| now.duration_since(last) >= IDLE_LIFETIME)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -1445,11 +1471,12 @@ mod tests {
     use gpui::Scene;
     use gpui::size;
     use objc2::rc::Retained;
+    use objc2_core_foundation::CFType;
     use objc2_metal::MTLTexture as _;
 
+    use super::IDLE_LIFETIME;
     use super::MAX_SURFACES;
     use super::MetalRenderer;
-    use super::PATH_TEXTURE_IDLE_LIFETIME;
     use super::path_textures_expired;
 
     #[test]
@@ -1471,9 +1498,9 @@ mod tests {
         assert_eq!(Retained::as_ptr(&initial), Retained::as_ptr(reused));
 
         // Kept through frames without paths until the idle lifetime passes.
-        renderer.note_path_frame(false, start + PATH_TEXTURE_IDLE_LIFETIME / 2);
+        renderer.note_path_frame(false, start + IDLE_LIFETIME / 2);
         assert!(renderer.path_intermediate_texture.is_some());
-        renderer.note_path_frame(false, start + PATH_TEXTURE_IDLE_LIFETIME);
+        renderer.note_path_frame(false, start + IDLE_LIFETIME);
         assert!(renderer.path_intermediate_texture.is_none());
         assert!(renderer.path_intermediate_msaa_texture.is_none());
 
@@ -1484,6 +1511,14 @@ mod tests {
         assert!(renderer.path_intermediate_texture.is_some());
         renderer.note_path_frame(false, start);
         renderer.release_unused_path_textures();
+        assert!(renderer.path_intermediate_texture.is_none());
+
+        // After a while without frames they go even if a path is on screen.
+        renderer.note_path_frame(true, start);
+        renderer.ensure_path_intermediate_textures(initial_size);
+        assert!(renderer.release_idle(start + IDLE_LIFETIME / 2), "there is still something to free");
+        assert!(renderer.path_intermediate_texture.is_some());
+        assert!(!renderer.release_idle(start + IDLE_LIFETIME));
         assert!(renderer.path_intermediate_texture.is_none());
 
         // A resize drops textures of the old size; zero-sized ones are never made.
@@ -1499,8 +1534,45 @@ mod tests {
         let now = Instant::now();
         assert!(path_textures_expired(None, now));
         assert!(!path_textures_expired(Some(now), now));
-        assert!(!path_textures_expired(Some(now), now + PATH_TEXTURE_IDLE_LIFETIME / 2));
-        assert!(path_textures_expired(Some(now), now + PATH_TEXTURE_IDLE_LIFETIME));
+        assert!(!path_textures_expired(Some(now), now + IDLE_LIFETIME / 2));
+        assert!(path_textures_expired(Some(now), now + IDLE_LIFETIME));
+    }
+
+    #[test]
+    fn an_idle_window_keeps_only_the_surface_on_screen() {
+        let mut renderer = MetalRenderer::new(Arc::default(), false);
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(32)));
+        renderer.draw(&Scene::default());
+        assert!(!renderer.release_idle(Instant::now() + IDLE_LIFETIME));
+        assert_eq!(renderer.surfaces.len(), 1);
+        renderer.draw(&Scene::default());
+        let shown = Retained::as_ptr(&renderer.surfaces[1].texture);
+        assert_eq!(renderer.front, Some(1));
+
+        assert!(renderer.release_idle(Instant::now()), "the other one was just used");
+        assert_eq!(renderer.surfaces.len(), 2);
+        assert!(!renderer.release_idle(Instant::now() + IDLE_LIFETIME));
+        assert_eq!((renderer.surfaces.len(), renderer.front), (1, Some(0)));
+        assert_eq!(Retained::as_ptr(&renderer.surfaces[0].texture), shown);
+        let contents = unsafe { renderer.layer.contents() }.expect("the layer shows a surface");
+        let surface: &CFType = &renderer.surfaces[0].surface;
+        assert!(ptr::eq(Retained::as_ptr(&contents).cast::<CFType>(), surface));
+
+        // The next frame doesn't draw into the one on screen.
+        renderer.draw(&Scene::default());
+        assert_eq!((renderer.surfaces.len(), renderer.front), (2, Some(1)));
+    }
+
+    #[test]
+    fn the_surface_that_was_just_replaced_is_kept() {
+        let mut renderer = MetalRenderer::new(Arc::default(), false);
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(32)));
+        renderer.draw(&Scene::default());
+        let long_ago = Instant::now().checked_sub(IDLE_LIFETIME).expect("the Mac runs for longer");
+        renderer.surfaces[0].last_used = long_ago;
+        renderer.draw(&Scene::default());
+        assert!(renderer.release_idle(Instant::now()));
+        assert_eq!(renderer.surfaces.len(), 2);
     }
 
     #[test]

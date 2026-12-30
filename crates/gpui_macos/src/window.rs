@@ -1,6 +1,7 @@
 use core::char;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::mem;
 use std::ops::Range;
 use std::path::Path;
 use std::ptr;
@@ -12,6 +13,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use block2::RcBlock;
 use futures::channel::oneshot;
@@ -743,6 +745,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     metal_frames: Rc<MetalFrames>,
     renderer: renderer::Renderer,
+    /// Whether [`release_idle_textures`] is running.
+    releases_idle_textures: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1207,6 +1211,7 @@ impl MacWindow {
                 cursor_visible,
                 metal_frames: Rc::clone(&metal_frames),
                 renderer: renderer::Renderer::new(renderer_context, false),
+                releases_idle_textures: false,
                 request_frame_callback: None,
                 event_callback: None,
                 activate_callback: None,
@@ -1944,8 +1949,8 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        let mut this = self.0.lock();
-        this.renderer.draw(scene);
+        self.0.lock().renderer.draw(scene);
+        release_idle_textures(&self.0);
     }
 
     fn render_to_image(&self, scene: &gpui::Scene) -> anyhow::Result<image::RgbaImage> {
@@ -2872,6 +2877,29 @@ fn metal_frame(window_state: &Arc<Mutex<MacWindowState>>) {
         // The window went idle: no further frame will expire the path textures.
         lock.renderer.release_unused_path_textures();
     }
+}
+
+/// Frees what the frames so far needed once it wasn't used for a while. Each is window-sized: 32 MB at 4K.
+fn release_idle_textures(window_state: &Arc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    if !renderer::RELEASES_IDLE_TEXTURES || mem::replace(&mut lock.releases_idle_textures, true) {
+        return;
+    }
+    let executor = lock.background_executor.clone();
+    let window_state = Arc::downgrade(window_state);
+    lock.foreground_executor
+        .spawn(async move {
+            loop {
+                executor.timer(renderer::IDLE_LIFETIME).await;
+                let Some(window_state) = window_state.upgrade() else { return };
+                let mut lock = window_state.lock();
+                if !lock.renderer.release_idle(Instant::now()) {
+                    lock.releases_idle_textures = false;
+                    return;
+                }
+            }
+        })
+        .detach();
 }
 
 fn valid_attributes_for_marked_text(_: &AnyObject) -> id {

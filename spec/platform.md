@@ -281,6 +281,12 @@ from the installed app only resolve the panic location itself.
   changes, 10s after the last frame that drew a path, and at once when the
   window goes idle with no path on screen, so a window without paths holds
   none.
+- A surface that no frame has used for 10-20s is released, except the one on
+  screen, and the path render targets with it. So an idle window holds one
+  surface, and one with a blinking caret two. The next frame allocates what it
+  needs again (at most ~2 ms). Releasing at every pause instead cost half as
+  much CPU time again while scrolling with pauses.
+  `metal_renderer::RELEASES_IDLE_TEXTURES` switches this off.
 - A sprite larger than the 16,384 px atlas limit in either dimension is not
   rendered and allocates no atlas page.
 - A sprite over 512 px in either dimension gets a texture of exactly its
