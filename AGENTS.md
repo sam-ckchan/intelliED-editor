@@ -74,6 +74,10 @@ When I say `update`:
 
 # research
 
+- `memo/` is neowu's: it comes with upstream and stays unchanged here. Our own notes go in `research/`
+
+- `research/performance/`: measurements of memory and speed, one dated file for each investigation
+
 - at /research dir, investigate what should deprecate from the remote upstream (https://github.com/neowu/editor.git), or review open source repo that could utilize in this project
 
 - upstream forked repo: https://github.com/neowu/editor.git sync everytime before your work, this is mainly where the
