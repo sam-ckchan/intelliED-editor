@@ -25,10 +25,12 @@ use ui::prelude::Div;
 use ui::prelude::ParentElement;
 use ui::prelude::Styled;
 
+use crate::Event;
 use crate::Pane;
 use crate::Workspace;
 use crate::WorkspaceMode;
 use crate::dock::Dock;
+use crate::dock::DockPosition;
 
 /// Renders one mode's content, everything above the status bar. The workspace draws only the shown mode's view, cached, so a
 /// mode is laid out only while shown and redraws of the shared chrome reuse it.
@@ -120,6 +122,45 @@ impl Workspace {
         }
     }
 
+    /// Whether the Git tool window is on screen, docked or zoomed.
+    pub fn is_git_tool_window_visible(&self, cx: &App) -> bool {
+        match self.drawn_mode(cx) {
+            WorkspaceMode::Editor => self.git_tool_window_showing(cx) && !self.has_zoomed(WorkspaceMode::Editor, cx),
+            WorkspaceMode::GitHistory => true,
+            WorkspaceMode::Terminal => false,
+        }
+    }
+
+    /// What is zoomed in the mode shown: a dock's position, or `None` inside for a pane.
+    pub fn zoomed_view(&self, cx: &App) -> Option<Option<DockPosition>> {
+        self.has_zoomed(self.mode, cx).then(|| self.zoomed_position.filter(|_| self.mode == WorkspaceMode::Editor))
+    }
+
+    /// Leaves whatever hides `area`: Terminal mode, or the zoom of anything
+    /// else. What was zoomed stays open at its usual size, as in IntelliJ,
+    /// where a tool window opens next to a maximized editor's.
+    pub fn uncover(&mut self, area: WorkspaceArea, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == WorkspaceMode::Terminal {
+            self.switch_mode(WorkspaceMode::Editor, cx);
+        }
+        if area != WorkspaceArea::Git {
+            self.zoom_git_history_pane(None, cx);
+        }
+        if self.zoomed.is_none() || !zoom_covers(self.zoomed_position, area) {
+            return;
+        }
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| pane.set_zoomed(false, cx));
+        }
+        for dock in self.all_docks() {
+            dock.update(cx, |dock, cx| dock.zoom_out(window, cx));
+        }
+        self.zoomed = None;
+        self.zoomed_position = None;
+        cx.emit(Event::ZoomChanged);
+        cx.notify();
+    }
+
     pub(crate) const fn mode_view(&self, mode: WorkspaceMode) -> &Entity<ModeView> {
         match mode {
             WorkspaceMode::Editor => &self.editor_view,
@@ -147,6 +188,23 @@ impl Workspace {
     }
 }
 
+/// A part of the window that something zoomed can hide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceArea {
+    Editors,
+    Dock(DockPosition),
+    Git,
+}
+
+/// Whether what is zoomed in Editor mode, the dock at `zoomed_dock` or an editor pane, hides `area`.
+fn zoom_covers(zoomed_dock: Option<DockPosition>, area: WorkspaceArea) -> bool {
+    match area {
+        WorkspaceArea::Editors => zoomed_dock.is_some(),
+        WorkspaceArea::Dock(position) => zoomed_dock != Some(position),
+        WorkspaceArea::Git => true,
+    }
+}
+
 /// Whether a change to `mode`'s content is on screen while `current` is the
 /// workspace's mode: its own mode, or Editor and Git History for each other
 /// while the Git tool window shows under the editors.
@@ -163,8 +221,25 @@ const fn mode_is_drawn(mode: WorkspaceMode, current: WorkspaceMode, git_tool_win
 
 #[cfg(test)]
 mod tests {
+    use super::WorkspaceArea;
     use super::mode_is_drawn;
+    use super::zoom_covers;
     use crate::WorkspaceMode;
+    use crate::dock::DockPosition;
+
+    #[test]
+    fn test_zoom_covers() {
+        // A zoomed editor pane.
+        assert!(!zoom_covers(None, WorkspaceArea::Editors));
+        assert!(zoom_covers(None, WorkspaceArea::Dock(DockPosition::Left)));
+        assert!(zoom_covers(None, WorkspaceArea::Git));
+        // The zoomed terminal.
+        let terminal = Some(DockPosition::Bottom);
+        assert!(zoom_covers(terminal, WorkspaceArea::Editors));
+        assert!(!zoom_covers(terminal, WorkspaceArea::Dock(DockPosition::Bottom)));
+        assert!(zoom_covers(terminal, WorkspaceArea::Dock(DockPosition::Left)));
+        assert!(zoom_covers(terminal, WorkspaceArea::Git));
+    }
 
     #[test]
     fn test_mode_is_drawn() {

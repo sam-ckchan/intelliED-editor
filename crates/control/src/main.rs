@@ -182,6 +182,8 @@ enum CliCommand {
     },
     /// Resize the window's content area, in logical pixels.
     Resize { width: f32, height: f32 },
+    /// Treat the window as the active one without bringing it forward, so focus-in/out events fire in the background.
+    Activate,
     /// Wait until the window stops redrawing.
     Settle,
     /// Start measuring CPU usage and frame times from now.
@@ -329,6 +331,9 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::WaitLsp { server, timeout } => client.wait_lsp(server.as_deref(), timeout)?,
         CliCommand::Resize { width, height } => {
             client.request::<Value>(Command::Resize { width, height })?;
+        }
+        CliCommand::Activate => {
+            client.request::<Value>(Command::Activate)?;
         }
         CliCommand::Settle => {
             client.request::<Value>(Command::Settle)?;

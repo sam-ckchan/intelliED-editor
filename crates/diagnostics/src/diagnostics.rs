@@ -79,6 +79,7 @@ use ui::prelude::v_flex;
 use util::ResultExt;
 use workspace::ItemNavHistory;
 use workspace::Workspace;
+use workspace::WorkspaceArea;
 use workspace::item::Item;
 use workspace::item::ItemEvent;
 use workspace::item::ItemHandle;
@@ -302,6 +303,7 @@ impl ProjectDiagnosticsEditor {
     }
 
     fn deploy(workspace: &mut Workspace, _: &Deploy, window: &mut Window, cx: &mut Context<Workspace>) {
+        workspace.uncover(WorkspaceArea::Editors, window, cx);
         if let Some(existing) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
             let is_active = workspace.active_item(cx).is_some_and(|item| item.item_id() == existing.item_id());
 

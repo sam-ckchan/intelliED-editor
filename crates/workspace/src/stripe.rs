@@ -19,6 +19,7 @@ use ui::prelude::Styled;
 use ui::prelude::v_flex;
 
 use crate::Workspace;
+use crate::WorkspaceArea;
 use crate::WorkspaceMode;
 use crate::dock::DockPosition;
 use crate::dock::stripe_button;
@@ -39,13 +40,6 @@ pub(crate) const fn stripe_width(show_names: bool) -> Pixels {
     px(button_width.as_f32() + STRIPE_PADDING.as_f32())
 }
 
-/// Whether a click on a tool window's stripe button hides it: only when it is
-/// already showing in the mode being shown. A click that had to leave another
-/// mode always shows the tool window.
-pub(crate) const fn stripe_click_hides(showing: bool, switched_mode: bool) -> bool {
-    showing && !switched_mode
-}
-
 /// The action behind the Git stripe button: Git History, or back to the
 /// editor while it is shown.
 fn git_stripe_action(showing: bool) -> Box<dyn Action> {
@@ -55,7 +49,7 @@ fn git_stripe_action(showing: bool) -> Box<dyn Action> {
 impl Workspace {
     /// A stripe button: shows and focuses panel `panel_ix` of the dock at
     /// `position`, or hides the dock when that panel is already showing.
-    /// Docks belong to Editor mode, so it switches there first.
+    /// Whatever covers the dock (Terminal mode, a zoomed view) gives way.
     pub fn toggle_tool_window(
         &mut self,
         position: DockPosition,
@@ -63,18 +57,17 @@ impl Workspace {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        // Leaving Terminal mode, which hides the docks, always shows the tool window.
-        let switched_mode = !self.mode.has_docks();
-        self.switch_mode(WorkspaceMode::Editor, cx);
         let dock = self.dock_at_position(position).clone();
         let visible = self.is_dock_visible(position, cx);
         let showing = visible && dock.read(cx).active_panel_index() == Some(panel_ix);
-        if stripe_click_hides(showing, switched_mode) {
+        self.uncover(WorkspaceArea::Dock(position), window, cx);
+        self.switch_mode(WorkspaceMode::Editor, cx);
+        if showing {
             self.toggle_dock(position, window, cx);
             return;
         }
         dock.update(cx, |dock, cx| dock.activate_panel(panel_ix, window, cx));
-        if !visible {
+        if !dock.read(cx).is_open() {
             self.toggle_dock(position, window, cx);
             return;
         }
@@ -96,7 +89,7 @@ impl Workspace {
     pub(crate) fn render_left_stripe(&self, cx: &App) -> impl IntoElement {
         let has_repository = self.project.read(cx).active_repository(cx).is_some();
         let git = has_repository.then(|| {
-            let showing = self.mode != WorkspaceMode::Terminal && self.git_tool_window_open;
+            let showing = self.is_git_tool_window_visible(cx);
             let action = git_stripe_action(showing);
             let tooltip_action = action.boxed_clone();
             stripe_button_fill(showing, cx).child(
@@ -137,18 +130,9 @@ mod tests {
     use gpui::px;
 
     use super::git_stripe_action;
-    use super::stripe_click_hides;
     use super::stripe_width;
     use crate::dock::STRIPE_BUTTON_SIZE;
     use crate::dock::STRIPE_NAMED_BUTTON_WIDTH;
-
-    #[test]
-    fn test_stripe_click_hides() {
-        assert!(stripe_click_hides(true, false));
-        assert!(!stripe_click_hides(true, true));
-        assert!(!stripe_click_hides(false, false));
-        assert!(!stripe_click_hides(false, true));
-    }
 
     #[test]
     fn test_git_stripe_action() {

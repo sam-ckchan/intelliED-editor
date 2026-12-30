@@ -60,6 +60,7 @@ use crate::Event;
 use crate::ModalLayer;
 use crate::Pane;
 use crate::Workspace;
+use crate::WorkspaceArea;
 use crate::persistence::model::DockData;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -590,6 +591,15 @@ impl Dock {
                         this.activate_panel(ix, window, cx);
                         this.set_open(true, window, cx);
                         window.focus(&panel.read(cx).activation_focus_handle(cx), cx);
+                        // Deferred, as it updates every dock and this one is being updated.
+                        let (workspace, position) = (workspace.clone(), this.position);
+                        window.defer(cx, move |window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.uncover(WorkspaceArea::Dock(position), window, cx)
+                                })
+                                .ok();
+                        });
                     }
                 }
                 PanelEvent::Close => {
@@ -1022,10 +1032,10 @@ impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
         let active_index = dock.active_panel_index;
-        // Docks only show in Editor mode.
-        let is_open =
-            dock.is_open && self.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).mode().has_docks());
+        // An open dock can be covered by Terminal mode or a zoomed view.
         let position = dock.position;
+        let is_visible =
+            self.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).is_dock_visible(position, cx));
         let show_names = self.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).show_tool_window_names);
 
         let buttons = dock.panel_entries.iter().enumerate().filter_map(|(i, entry)| {
@@ -1037,7 +1047,7 @@ impl Render for PanelButtons {
                 .log_err()?
                 .into();
             let name = entry.panel.persistent_name();
-            let showing = Some(i) == active_index && is_open;
+            let showing = Some(i) == active_index && is_visible;
             let action = entry.panel.toggle_action(window, cx);
             let icon_label = entry.panel.icon_label(window, cx);
             let workspace = self.workspace.clone();

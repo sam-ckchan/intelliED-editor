@@ -122,6 +122,8 @@ pub enum Command {
         width: f32,
         height: f32,
     },
+    /// Treat the window as the active one, without bringing it forward.
+    Activate,
     /// Wait until the window stops redrawing (or a timeout passes).
     Settle,
     /// Start measuring CPU usage and the window's frame times from now.
@@ -252,6 +254,12 @@ pub struct WorkspaceState {
     pub terminal_panes: Vec<PaneState>,
     /// The left, bottom and right docks, in that order.
     pub docks: Vec<DockState>,
+    /// What is zoomed in the mode shown: "pane", "left", "bottom" or "right" (a dock), or nothing.
+    #[serde(default)]
+    pub zoomed: Option<String>,
+    /// Whether the Git tool window is drawn, docked or zoomed.
+    #[serde(default)]
+    pub git_drawn: bool,
     /// The active item, when it is an editor.
     pub active_editor: Option<EditorState>,
     pub language_servers: Vec<LanguageServerState>,
@@ -266,6 +274,9 @@ pub struct DockState {
     pub visible_panel: Option<String>,
     /// Whether keyboard focus is inside the dock.
     pub has_focus: bool,
+    /// Whether the panel shown is drawn: the dock is open and no other zoomed view covers it.
+    #[serde(default)]
+    pub drawn: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

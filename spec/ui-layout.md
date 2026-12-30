@@ -299,9 +299,12 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   closed.
 - Actions act only in the mode they belong to; in other modes they are ignored
   rather than switching modes. Switching is explicit: the mode keys (`cmd-9`,
-  `alt-shift-f12`) and the stripe buttons. Docks belong to Editor mode:
-  toggling, opening, closing, focusing or resizing docks and panels by key
-  does nothing in the other modes.
+  `alt-shift-f12`), the stripe buttons and the tool windows' own keys. Docks belong to Editor mode:
+  toggling, closing or resizing them by key does nothing in the other modes.
+- A click on a stripe button, or a tool window's key, always leads to that tool window on screen, whatever is zoomed
+  (`Workspace::uncover`). As in IntelliJ this ends the zoom, and what was zoomed stays open at its normal size. A
+  stripe button is lit only while its window can be seen, so a click on an unlit one never hides a window that is open
+  behind a zoomed view.
 - Tool windows have IntelliJ's keys (`cmd-1`, `cmd-0` and `cmd-7` hide the window when it has the focus): `cmd-1` Project,
   `cmd-0` Commit, `cmd-k` Commit too, but never hides it, `cmd-7` Structure, `cmd-6` Problems (project diagnostics), `cmd-9`
   Git, `alt-f12` Terminal (`terminal_panel::ToggleShell`: with a shell in

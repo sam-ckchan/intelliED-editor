@@ -86,10 +86,11 @@ Metal, so the OS sees no UI structure; the app reports what it painted itself.
   with whether it is the workspace's focused pane, the active pane of its
   group, and whether it holds keyboard focus, plus the current mode.
 - GPUI only sends focus-in/out events while the window is active (frontmost),
-  so checks that depend on a pane becoming active on focus need the app in
-  front; a background window keeps keyboard focus but no pane activates.
+  so in the background keyboard focus moves but no pane activates. `activate` makes the window count as active
+  without bringing it forward, for checks that depend on this.
 - `state` lists the left, bottom and right docks: open or not, the visible
-  panel's persistent name, and whether the dock holds keyboard focus.
+  panel's persistent name, whether it is drawn (not covered by a zoomed view), and whether the dock holds keyboard
+  focus; also what is zoomed, and whether the Git tool window is drawn.
 - `state` also lists the project's language servers with the progress work
   each reports in flight. `wait-lsp`
   polls it until a (named) server exists and has reported no work for 1s,

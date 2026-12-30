@@ -184,6 +184,7 @@ use crate::mode::DockMotion;
 use crate::mode::GIT_HISTORY_SIDEBAR_WIDTH;
 use crate::mode::ModeView;
 pub use crate::mode::TerminalModeDelegate;
+pub use crate::mode::WorkspaceArea;
 use crate::mode::is_dragged_terminal;
 pub use crate::mode::set_terminal_mode_delegate;
 use crate::notifications::NotificationId;
@@ -1523,6 +1524,9 @@ impl Workspace {
     /// Switches what fills the window and moves focus into it. A zoomed dock
     /// panel takes focus back in Editor mode, so it is still zoomed on return.
     pub fn set_mode(&mut self, mode: WorkspaceMode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == WorkspaceMode::GitHistory {
+            self.uncover(WorkspaceArea::Git, window, cx);
+        }
         if !self.switch_mode(mode, cx) {
             return;
         }
@@ -1536,8 +1540,11 @@ impl Workspace {
             return false;
         }
         self.mode = mode;
-        if mode == WorkspaceMode::GitHistory {
-            self.git_tool_window_open = true;
+        match mode {
+            WorkspaceMode::GitHistory => self.git_tool_window_open = true,
+            // The Git tool window docks again next to the editors.
+            WorkspaceMode::Editor => self.zoom_git_history_pane(None, cx),
+            WorkspaceMode::Terminal => {}
         }
         // A mode switch replaces everything rather than changing a local layout.
         match mode {
@@ -1961,6 +1968,7 @@ impl Workspace {
                 self.zoom_git_history_pane(None, cx);
             }
             self.set_active_git_history_pane(pane, window, cx);
+            self.uncover(WorkspaceArea::Git, window, cx);
             self.switch_mode(WorkspaceMode::GitHistory, cx);
         } else if self.terminal_center.root.contains_pane(pane) {
             self.set_active_terminal_pane(pane, cx);
@@ -2737,9 +2745,10 @@ impl Workspace {
         }
     }
 
-    /// Whether the dock is open and not covered by another zoomed view.
+    /// Whether the dock is open and not covered by Terminal mode or another zoomed view.
     pub fn is_dock_visible(&self, position: DockPosition, cx: &App) -> bool {
         self.dock_at_position(position).read(cx).is_open()
+            && self.drawn_mode(cx) == WorkspaceMode::Editor
             && !hidden_by_zoom(self.zoomed.is_some(), self.zoomed_position, position)
     }
 
@@ -2751,6 +2760,9 @@ impl Workspace {
         let mut reveal_dock = false;
 
         let was_visible = self.is_dock_visible(dock_side, cx);
+        if !was_visible {
+            self.uncover(WorkspaceArea::Dock(dock_side), window, cx);
+        }
 
         let dock = self.dock_at_position(dock_side);
         dock.update(cx, |dock, cx| {
@@ -2846,16 +2858,20 @@ impl Workspace {
 
     /// Transfer focus to the panel of the given type.
     pub fn focus_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<T>> {
-        let panel = self.focus_or_unfocus_panel::<T>(window, cx, &mut |_, _, _| true)?;
+        if !self.mode.has_docks() {
+            return None;
+        }
+        let panel = self.focus_or_unfocus_panel::<T>(window, cx, &mut |_| true)?;
         panel.to_any().downcast().ok()
     }
 
     /// Focus the panel of the given type if it isn't already focused. If it is
-    /// already focused, then transfer focus back to the workspace center.
+    /// already focused, then transfer focus back to the workspace center. A
+    /// tool window's key, so it works in every mode and leaves any zoom.
     pub fn toggle_panel_focus<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut did_focus_panel = false;
-        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+        self.focus_or_unfocus_panel::<T>(window, cx, &mut |has_focus| {
+            did_focus_panel = !has_focus;
             did_focus_panel
         });
         did_focus_panel
@@ -2869,47 +2885,34 @@ impl Workspace {
         }
     }
 
-    /// Focus or unfocus the given panel type, depending on the given callback.
-    #[allow(clippy::type_complexity)]
+    /// Focus or unfocus the given panel type, depending on the given callback,
+    /// which gets whether the panel is on screen with the focus.
     fn focus_or_unfocus_panel<T: Panel>(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
+        should_focus: &mut dyn FnMut(bool) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
-        if !self.mode.has_docks() {
-            return None;
-        }
-        let mut result_panel = None;
-        for dock in self.all_docks() {
-            if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                let mut focus_center = false;
-                let panel = dock.update(cx, |dock, cx| {
-                    dock.activate_panel(panel_index, window, cx);
-
-                    let panel = dock.active_panel().cloned();
-                    if let Some(panel) = panel.as_ref() {
-                        if should_focus(&**panel, window, cx) {
-                            dock.set_open(true, window, cx);
-                            panel.activation_focus_handle(cx).focus(window, cx);
-                        } else {
-                            focus_center = true;
-                        }
-                    }
-                    panel
-                });
-
-                if focus_center {
-                    self.active_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
-                }
-
-                result_panel = panel;
-                break;
-            }
+        let (dock, panel_index) = self
+            .all_docks()
+            .into_iter()
+            .find_map(|dock| Some((dock.clone(), dock.read(cx).panel_index_for_type::<T>()?)))?;
+        let position = dock.read(cx).position();
+        let was_visible = self.is_dock_visible(position, cx);
+        let panel = dock.update(cx, |dock, cx| {
+            dock.activate_panel(panel_index, window, cx);
+            dock.active_panel().cloned()
+        })?;
+        if should_focus(was_visible && panel.panel_focus_handle(cx).contains_focused(window, cx)) {
+            self.uncover(WorkspaceArea::Dock(position), window, cx);
+            dock.update(cx, |dock, cx| dock.set_open(true, window, cx));
+            panel.activation_focus_handle(cx).focus(window, cx);
+        } else {
+            self.active_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
         }
 
         cx.notify();
-        result_panel
+        Some(panel)
     }
 
     /// Open the panel of the given type. Ignored in modes without docks.
@@ -2917,8 +2920,9 @@ impl Workspace {
         if !self.mode.has_docks() {
             return;
         }
-        for dock in self.all_docks() {
+        for dock in self.all_docks().map(Entity::clone) {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
+                self.uncover(WorkspaceArea::Dock(dock.read(cx).position()), window, cx);
                 dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
                     dock.set_open(true, window, cx);

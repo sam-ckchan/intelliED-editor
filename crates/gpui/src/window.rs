@@ -1057,17 +1057,7 @@ impl Window {
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
-                handle
-                    .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
-                        window.modifiers = window.platform_window.modifiers();
-                        window.capslock = window.platform_window.capslock();
-                        window.activation_observers.clone().retain(|callback| callback(window, cx));
-
-                        window.bounds_changed(cx);
-                        window.refresh();
-                    })
-                    .log_err();
+                handle.update(&mut cx, |_, window, cx| window.active_status_changed(active, cx)).log_err();
             }
         }));
         platform_window.on_visibility_change(Box::new({
@@ -1587,6 +1577,18 @@ impl Window {
     /// Returns the size of the drawable area within the window.
     pub const fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
+    }
+
+    /// Reacts to the window becoming, or no longer being, the one receiving key
+    /// events. Automation calls it to test focus in a window that stays hidden.
+    pub fn active_status_changed(&mut self, active: bool, cx: &mut App) {
+        self.active.set(active);
+        self.modifiers = self.platform_window.modifiers();
+        self.capslock = self.platform_window.capslock();
+        self.activation_observers.clone().retain(|callback| callback(self, cx));
+
+        self.bounds_changed(cx);
+        self.refresh();
     }
 
     /// Returns whether this window is focused by the operating system (receiving key events).

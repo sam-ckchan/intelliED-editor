@@ -79,6 +79,7 @@ use workspace::SwapPaneLeft;
 use workspace::SwapPaneRight;
 use workspace::SwapPaneUp;
 use workspace::Workspace;
+use workspace::WorkspaceArea;
 use workspace::WorkspaceMode;
 use workspace::dock::DockPosition;
 use workspace::dock::Panel;
@@ -284,9 +285,6 @@ impl TerminalPanel {
     }
 
     fn toggle_shell(workspace: &mut Workspace, _: &ToggleShell, window: &mut Window, cx: &mut Context<Workspace>) {
-        if !workspace.mode().has_docks() {
-            return;
-        }
         let Some(terminal_panel) = workspace.panel::<Self>(cx) else {
             return;
         };
@@ -315,16 +313,19 @@ impl TerminalPanel {
             .collect();
         let has_no_terminals = panel.has_no_terminals(cx);
 
+        if !visible {
+            workspace.uncover(WorkspaceArea::Dock(DockPosition::Bottom), window, cx);
+        }
         match shell_toggle_target(visible, active_pane_index, &pane_shells) {
             ShellToggleTarget::Close => workspace.toggle_dock(DockPosition::Bottom, window, cx),
             ShellToggleTarget::Show { pane, item } => {
-                if !visible {
+                if !workspace.is_dock_visible(DockPosition::Bottom, cx) {
                     workspace.toggle_dock(DockPosition::Bottom, window, cx);
                 }
                 panes[pane].update(cx, |pane, cx| pane.activate_item(item, true, true, window, cx));
             }
             ShellToggleTarget::New => {
-                if !visible {
+                if !workspace.is_dock_visible(DockPosition::Bottom, cx) {
                     workspace.toggle_dock(DockPosition::Bottom, window, cx);
                 }
                 // Opening an empty panel already starts a shell.

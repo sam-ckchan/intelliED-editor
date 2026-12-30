@@ -33,6 +33,7 @@ use crate::PaneSearchBarCallbacks;
 use crate::SplitDirection;
 use crate::SplitMode;
 use crate::Workspace;
+use crate::WorkspaceArea;
 use crate::WorkspaceMode;
 use crate::dock::SIDEBAR_MIN_WIDTH;
 use crate::pane;
@@ -113,6 +114,7 @@ impl Workspace {
 
     /// Shows the Git tool window and leaves the focus where it is.
     pub fn show_git_tool_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.uncover(WorkspaceArea::Git, window, cx);
         self.git_tool_window_open = true;
         self.close_bottom_dock_for_git(window, cx);
         cx.notify();

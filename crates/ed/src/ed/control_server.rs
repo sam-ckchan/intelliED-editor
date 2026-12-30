@@ -260,6 +260,11 @@ async fn handle_request(
             settle(window, cx).await?;
             Value::Null
         }
+        Command::Activate => {
+            window.update(cx, |_, window, cx| window.active_status_changed(true, cx))?;
+            settle(window, cx).await?;
+            Value::Null
+        }
         Command::Settle => {
             settle(window, cx).await?;
             Value::Null
@@ -531,6 +536,7 @@ fn state(window: &Window, cx: &mut App) -> control::State {
                 open: dock.is_open(),
                 visible_panel: dock.visible_panel().map(|panel| panel.persistent_name().to_string()),
                 has_focus: dock_entity.focus_handle(cx).contains_focused(window, cx),
+                drawn: workspace.is_dock_visible(dock.position(), cx),
             }
         })
         .collect();
@@ -541,6 +547,8 @@ fn state(window: &Window, cx: &mut App) -> control::State {
     }
     .to_string();
 
+    let zoomed = workspace.zoomed_view(cx).map(|dock| dock.map_or("pane", dock_position_name).to_string());
+    let git_drawn = workspace.is_git_tool_window_visible(cx);
     let roots = workspace.root_paths(cx).iter().map(|path| path.to_path_buf()).collect();
     let language_servers = workspace
         .project()
@@ -594,6 +602,8 @@ fn state(window: &Window, cx: &mut App) -> control::State {
             git_history_panes,
             terminal_panes,
             docks,
+            zoomed,
+            git_drawn,
             active_editor,
             language_servers,
         }),
