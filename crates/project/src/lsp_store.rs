@@ -859,6 +859,7 @@ impl LocalLspStore {
                     async move {
                         lsp_store.update(&mut cx, |lsp_store, cx| {
                             lsp_store.refresh_inlay_hints(server_id, cx);
+                            lsp_store.refresh_missing_document_symbols(server_id, cx);
                         })?;
                         Ok(())
                     }
@@ -887,6 +888,7 @@ impl LocalLspStore {
                     async move {
                         lsp_store.update(&mut cx, |lsp_store, cx| {
                             lsp_store.refresh_semantic_tokens(server_id, cx);
+                            lsp_store.refresh_missing_document_symbols(server_id, cx);
                         })?;
                         Ok(())
                     }
@@ -7147,6 +7149,7 @@ impl LspStore {
                 status.pending_work.remove(&token).is_some_and(|work| !work.is_disk_based_diagnostics_progress);
             if refresh_inlay_hints {
                 self.refresh_inlay_hints_on_work_end(language_server_id, cx);
+                self.refresh_missing_document_symbols(language_server_id, cx);
             }
             cx.notify();
         }

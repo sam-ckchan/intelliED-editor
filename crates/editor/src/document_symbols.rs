@@ -27,7 +27,8 @@ use crate::display_map::DisplaySnapshot;
 
 impl Editor {
     /// Returns all document outline items for a buffer, using LSP or
-    /// tree-sitter based on the `document_symbols` setting.
+    /// tree-sitter based on the `document_symbols` setting, and tree-sitter
+    /// as long as the server has given none.
     /// External consumers (outline panel) should use this.
     pub fn buffer_outline_items(
         &self,
@@ -38,31 +39,32 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
-        if lsp_symbols_enabled(buffer.read(cx), cx) {
-            let refresh_task = self.refresh_document_symbols_tasks.get(&buffer_id).cloned();
-            cx.spawn(async move |editor, cx| {
-                if let Some(refresh_task) = refresh_task {
-                    refresh_task.await;
+        // The syntax tree of a deferred buffer may still be building; one-shot callers (symbol navigation) don't retry.
+        let parsed = buffer.update(cx, |buffer, cx| {
+            buffer.ensure_parsed(cx);
+            buffer.parsing_idle()
+        });
+        let syntax = cx.theme().syntax();
+        let has_lsp_symbols = lsp_symbols_enabled(buffer.read(cx), cx) && !self.lsp_symbols(buffer_id).is_empty();
+        let refresh_task = self.refresh_document_symbols_tasks.get(&buffer_id).filter(|_| has_lsp_symbols).cloned();
+        cx.spawn(async move |editor, cx| {
+            if let Some(refresh_task) = refresh_task {
+                refresh_task.await;
+            }
+            if has_lsp_symbols {
+                let symbols = editor.read_with(cx, |editor, _| editor.lsp_symbols(buffer_id).to_vec());
+                if let Some(symbols) = symbols.ok().filter(|symbols| !symbols.is_empty()) {
+                    return symbols;
                 }
-                editor
-                    .read_with(cx, |editor, _| editor.lsp_document_symbols.get(&buffer_id).cloned().unwrap_or_default())
-                    .ok()
-                    .unwrap_or_default()
-            })
-        } else {
-            // Outlines come from the syntax tree, which a deferred buffer may still
-            // be building; one-shot callers (symbol navigation) don't retry.
-            let parsed = buffer.update(cx, |buffer, cx| {
-                buffer.ensure_parsed(cx);
-                buffer.parsing_idle()
-            });
-            let syntax = cx.theme().syntax();
-            cx.spawn(async move |_, cx| {
-                parsed.await;
-                let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                cx.background_executor().spawn(async move { buffer_snapshot.outline(Some(syntax)).items }).await
-            })
-        }
+            }
+            parsed.await;
+            let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+            cx.background_executor().spawn(async move { buffer_snapshot.outline(Some(syntax)).items }).await
+        })
+    }
+
+    fn lsp_symbols(&self, buffer_id: BufferId) -> &[OutlineItem<text::Anchor>] {
+        self.lsp_document_symbols.get(&buffer_id).map_or(&[], |symbols| &symbols[..])
     }
 
     /// Fetches document symbols from the LSP for buffers that have the setting

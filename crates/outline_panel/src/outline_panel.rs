@@ -2997,6 +2997,8 @@ impl OutlinePanel {
                     outline_panel
                         .update_in(cx, |outline_panel, window, cx| {
                             let mut entries_changed = false;
+                            let mut keeps_selection = false;
+                            let snapshot = outline_panel.buffer_snapshot_for_id(buffer_id, cx);
                             if let Some(buffer) = outline_panel.buffers.get_mut(&buffer_id) {
                                 entries_changed = match &buffer.outlines {
                                     OutlineState::Outlines(outlines) | OutlineState::Invalidated(outlines) => {
@@ -3004,6 +3006,28 @@ impl OutlinePanel {
                                     }
                                     OutlineState::NotFetched => true,
                                 };
+                                if entries_changed && let Some(snapshot) = &snapshot {
+                                    let same = |old: &Outline| same_outline(old, &fetched_outlines, snapshot);
+                                    let collapsed = &mut outline_panel.collapsed_entries;
+                                    for old in buffer.iter_outlines() {
+                                        if collapsed.contains(&CollapsedEntry::Outline(old.range.clone()))
+                                            && let Some(new) = same(old)
+                                            && new.range != old.range
+                                        {
+                                            collapsed.remove(&CollapsedEntry::Outline(old.range.clone()));
+                                            collapsed.insert(CollapsedEntry::Outline(new.range.clone()));
+                                        }
+                                    }
+                                    if let SelectedEntry::Valid(
+                                        PanelEntry::Outline(OutlineEntry::Outline(selected)),
+                                        _,
+                                    ) = &mut outline_panel.selected_entry
+                                        && let Some(new) = same(selected)
+                                    {
+                                        *selected = new.clone();
+                                        keeps_selection = true;
+                                    }
+                                }
                                 buffer.outlines = OutlineState::Outlines(fetched_outlines);
                             }
 
@@ -3019,7 +3043,8 @@ impl OutlinePanel {
                                 } else {
                                     Some(UPDATE_DEBOUNCE)
                                 };
-                                if let Some(PanelEntry::Outline(outline)) = outline_panel.selected_entry()
+                                if !keeps_selection
+                                    && let Some(PanelEntry::Outline(outline)) = outline_panel.selected_entry()
                                     && outline.buffer_id() == buffer_id
                                 {
                                     outline_panel.selected_entry.invalidate();
@@ -4631,6 +4656,8 @@ fn subscribe_for_editor_events(
                                         LanguageSettings::for_buffer(buffer.read(cx), cx).document_symbols.lsp_enabled()
                                     }) {
                                         outlines.invalidate_outlines();
+                                        // One that still reads the syntax tree would keep the new ones out.
+                                        outline_panel.outline_fetch_tasks.remove(buffer_id);
                                         invalidated = true;
                                     }
                                 }
@@ -4648,6 +4675,22 @@ fn subscribe_for_editor_events(
             _ => {}
         }
     })
+}
+
+/// The one of `outlines` for the same symbol as `old`. A language server gives other ranges than the syntax tree, such
+/// as with the comments before it.
+fn same_outline<'a>(
+    old: &Outline,
+    outlines: &'a [Outline],
+    buffer: &language::TextBufferSnapshot,
+) -> Option<&'a Outline> {
+    let name = |outline: &Outline| {
+        let start = language::ToOffset::to_offset(&outline.selection_range.start, buffer);
+        (buffer.offset_to_point(start).row, start)
+    };
+    let (row, start) = name(old);
+    let in_row = || outlines.iter().filter(|new| name(new).0 == row);
+    in_row().find(|new| name(new).1 == start).or_else(|| in_row().find(|new| new.depth == old.depth))
 }
 
 fn render_outline_item<T, M: IntoIterator<Item = Range<usize>>>(
@@ -4722,6 +4765,7 @@ mod tests {
     use super::Outline;
     use super::color_only_highlights;
     use super::enclosing_outlines;
+    use super::same_outline;
 
     #[test]
     fn test_enclosing_outlines() {
@@ -4754,6 +4798,39 @@ mod tests {
         assert_eq!(around(&function_c), [source, "class B { fn c() {} }"]);
         assert_eq!(around(&function_d), [source]);
         assert!(around(&class_a).is_empty());
+    }
+
+    #[test]
+    fn test_same_outline() {
+        let source = "// it\nstruct A { b: B, c: C }\nimpl D for A {}";
+        let buffer = language::TextBuffer::new(super::BufferId::new(1).unwrap(), source);
+        let snapshot = buffer.snapshot();
+        let outline = |text: &str, name: &str, depth| {
+            let range = |at: usize, length: usize| snapshot.anchor_after(at)..snapshot.anchor_before(at + length);
+            let start = source.find(text).unwrap();
+            Outline {
+                depth,
+                range: range(start, text.len()),
+                selection_range: range(start + text.find(name).unwrap(), name.len()),
+                source_range_for_text: range(start, text.len()),
+                text: text.to_string().into(),
+                highlight_ranges: vec![],
+                name_ranges: vec![],
+                body_range: None,
+                annotation_range: None,
+            }
+        };
+        let of_server = [
+            outline("// it\nstruct A { b: B, c: C }", "A", 0),
+            outline("b: B", "b", 1),
+            outline("c: C", "c", 1),
+            outline("impl D for A {}", "A", 0),
+        ];
+        let same = |old: Outline| same_outline(&old, &of_server, snapshot).map(|new| new.text.to_string());
+        assert_eq!(same(outline("struct A { b: B, c: C }", "A", 0)).as_deref(), Some("// it\nstruct A { b: B, c: C }"));
+        assert_eq!(same(outline("c: C", "c", 1)).as_deref(), Some("c: C"));
+        assert_eq!(same(outline("impl D for A {}", "D", 0)).as_deref(), Some("impl D for A {}"));
+        assert_eq!(same(outline("// it", "it", 0)), None);
     }
 
     #[test]

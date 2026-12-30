@@ -36,6 +36,8 @@ pub(super) type DocumentSymbolsTask = Shared<Task<result::Result<Vec<OutlineItem
 pub(super) struct DocumentSymbolsData {
     symbols: FxHashMap<LanguageServerId, Vec<OutlineItem<Anchor>>>,
     fetched_servers: FxHashSet<LanguageServerId>,
+    /// Those that failed or gave no symbols, as they do while they are loading. They are asked again.
+    without_symbols: FxHashSet<LanguageServerId>,
     symbols_update: Option<RunningFetch<DocumentSymbolsTask>>,
 }
 
@@ -43,6 +45,7 @@ impl DocumentSymbolsData {
     pub(super) fn remove_server_data(&mut self, for_server: LanguageServerId) {
         self.symbols.remove(&for_server);
         self.fetched_servers.remove(&for_server);
+        self.without_symbols.remove(&for_server);
         RunningFetch::discard_if_queried(&mut self.symbols_update, for_server);
     }
 
@@ -52,9 +55,26 @@ impl DocumentSymbolsData {
             None => {
                 self.symbols.clear();
                 self.fetched_servers.clear();
+                self.without_symbols.clear();
                 self.symbols_update = None;
             }
         }
+    }
+
+    fn add_fetched(
+        &mut self,
+        symbols: FxHashMap<LanguageServerId, Vec<OutlineItem<Anchor>>>,
+        queried_servers: FxHashSet<LanguageServerId>,
+    ) {
+        for server in queried_servers {
+            if symbols.get(&server).is_some_and(|symbols| !symbols.is_empty()) {
+                self.without_symbols.remove(&server);
+                self.fetched_servers.insert(server);
+            } else {
+                self.without_symbols.insert(server);
+            }
+        }
+        self.symbols.extend(symbols);
     }
 }
 
@@ -67,6 +87,15 @@ impl LspStore {
         }
 
         cx.emit(LspStoreEvent::RefreshDocumentSymbols { server_id: for_server });
+    }
+
+    /// Asks again for the files that the server had no symbols for. Servers tell when they know more about hints or
+    /// colors, but there is no such request for symbols.
+    pub(super) fn refresh_missing_document_symbols(&self, server_id: LanguageServerId, cx: &mut Context<Self>) {
+        let mut symbols = self.lsp_data.values().filter_map(|data| data.document_symbols.as_ref());
+        if symbols.any(|symbols| symbols.without_symbols.contains(&server_id)) {
+            cx.emit(LspStoreEvent::RefreshDocumentSymbols { server_id: Some(server_id) });
+        }
     }
 
     /// Returns a task that resolves to the document symbol outline items for
@@ -165,6 +194,12 @@ impl LspStore {
                             if RunningFetch::take_finished(&mut doc_symbols.symbols_update, fetch_id)
                                 && let Some(fetched_symbols) = fetched
                             {
+                                let has_none = |server| fetched_symbols.get(server).is_none_or(Vec::is_empty);
+                                let is_news = |server| !doc_symbols.without_symbols.contains(server);
+                                if queried_servers.iter().any(|server| has_none(server) && is_news(server)) {
+                                    let snapshot = snapshot.clone();
+                                    cx.background_spawn(async move { log_missing_symbols(&snapshot) }).detach();
+                                }
                                 let converted = fetched_symbols
                                     .iter()
                                     .map(|(&server_id, symbols)| {
@@ -174,12 +209,11 @@ impl LspStore {
                                     })
                                     .collect();
                                 if lsp_data.buffer_version == query_version {
-                                    doc_symbols.symbols.extend(converted);
-                                    doc_symbols.fetched_servers.extend(queried_servers);
+                                    doc_symbols.add_fetched(converted, queried_servers);
                                 } else if !lsp_data.buffer_version.changed_since(&query_version) {
                                     lsp_data.buffer_version = query_version;
-                                    doc_symbols.symbols = converted;
-                                    doc_symbols.fetched_servers = queried_servers;
+                                    doc_symbols.evict(None);
+                                    doc_symbols.add_fetched(converted, queried_servers);
                                 }
                             }
                             doc_symbols
@@ -215,6 +249,14 @@ impl LspStore {
     ) -> Task<anyhow::Result<Option<FxHashMap<LanguageServerId, Vec<DocumentSymbol>>>>> {
         let symbols_task = self.request_filtered_lsp_locally(buffer, GetDocumentSymbols, for_servers.as_ref(), cx);
         cx.background_spawn(async move { Ok(Some(symbols_task.await.into_iter().collect())) })
+    }
+}
+
+fn log_missing_symbols(snapshot: &BufferSnapshot) {
+    let count = snapshot.outline(None).items.len();
+    if count > 0 {
+        let path = snapshot.file().map(|file| file.path().as_unix_str().to_string()).unwrap_or_default();
+        log::info!("the language server gave no symbols for {path}, its syntax tree has {count}");
     }
 }
 
@@ -293,4 +335,46 @@ fn enriched_symbol_text(
         vec![name_start..trimmed.len()],
         snapshot.anchor_after(adjusted_start)..snapshot.anchor_before(end_offset),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_servers_without_symbols_are_asked_again() {
+        let buffer = text::Buffer::new(text::BufferId::new(1).unwrap(), "fn a() {}");
+        let range = buffer.anchor_after(0)..buffer.anchor_before(9);
+        let symbol = OutlineItem {
+            depth: 0,
+            range: range.clone(),
+            selection_range: range.clone(),
+            source_range_for_text: range,
+            text: "fn a".into(),
+            highlight_ranges: Vec::new(),
+            name_ranges: Vec::new(),
+            body_range: None,
+            annotation_range: None,
+        };
+        let [full, empty, failed] = [1, 2, 3].map(LanguageServerId);
+        let all = FxHashSet::from_iter([full, empty, failed]);
+        let mut data = DocumentSymbolsData::default();
+        data.add_fetched(FxHashMap::from_iter([(full, vec![symbol.clone()]), (empty, Vec::new())]), all.clone());
+        let missing = |data: &mut DocumentSymbolsData| {
+            missing_servers_to_query(&mut data.symbols, &mut data.fetched_servers, &all)
+        };
+        assert_eq!(missing(&mut data), Some(FxHashSet::from_iter([empty, failed])));
+        assert_eq!(data.without_symbols, FxHashSet::from_iter([empty, failed]));
+
+        let answers = [(empty, vec![symbol.clone()]), (failed, vec![symbol])];
+        data.add_fetched(FxHashMap::from_iter(answers), FxHashSet::from_iter([empty, failed]));
+        assert_eq!(missing(&mut data), None);
+        assert!(data.without_symbols.is_empty());
+
+        data.add_fetched(FxHashMap::default(), FxHashSet::from_iter([LanguageServerId(4)]));
+        data.remove_server_data(LanguageServerId(4));
+        assert!(data.without_symbols.is_empty());
+        data.evict(None);
+        assert!(data.symbols.is_empty() && data.fetched_servers.is_empty());
+    }
 }

@@ -51,6 +51,10 @@
   (`"off"`) because there is no Markdown language server; headings make up the
   outline. LSP symbols are fetched per buffer, so in a multibuffer refreshing one
   file never cancels another file's pending fetch.
+- As long as the language server has no symbols for a file (not installed, still loading, failed, empty answer), the
+  outline comes from the syntax tree. An empty answer isn't final: the server is asked again when it finishes work or
+  asks for a refresh of hints or tokens, as there is no such request for symbols. The first empty answer for a file
+  whose syntax tree has symbols is logged. In Structure, folds and the selection stay when the source changes.
 - Diff, Git Commit, Go Mod, Go Work, Terraform, Terraform Vars and TOML are
   still registered languages (file matching, comments, brackets, gopls for Go
   Mod/Work, terraform-ls for Terraform, tombi for TOML, Diff's
