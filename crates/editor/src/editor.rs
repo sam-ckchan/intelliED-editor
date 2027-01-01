@@ -1388,7 +1388,6 @@ pub struct Editor {
     next_scroll_position: NextScrollCursorCenterTopBottom,
     addons: HashMap<TypeId, Box<dyn Addon>, TypeIdHashBuilder>,
     registered_buffers: FxHashMap<BufferId, OpenLspBufferHandle>,
-    load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     selection_mark_mode: bool,
@@ -2091,17 +2090,10 @@ impl Editor {
             }));
 
             let git_store = project.read(cx).git_store().clone();
-            let project = project.clone();
-            project_subscriptions.push(cx.subscribe(&git_store, move |this, _, event, cx| {
-                if !matches!(event, GitStoreEvent::RepositoryAdded) {
-                    return;
+            project_subscriptions.push(cx.subscribe(&git_store, |this, _, event, cx| {
+                if matches!(event, GitStoreEvent::RepositoryAdded) {
+                    this.load_diffs(cx);
                 }
-                let buffers = this.buffer.read(cx).all_buffers();
-                if buffers.is_empty() {
-                    return;
-                }
-                let task = this.update_uncommitted_diff_for_buffer(&project, buffers, cx);
-                this.load_diff_task = Some(task.shared());
             }));
         }
 
@@ -2295,7 +2287,6 @@ impl Editor {
             selection_mark_mode: false,
             toggle_fold_multiple_buffers: Task::ready(()),
             text_style_refinement: None,
-            load_diff_task: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
             minimap: None,
@@ -2320,11 +2311,7 @@ impl Editor {
             spell_check,
         };
 
-        if let Some(project) = editor.project.clone() {
-            editor.load_diff_task = Some(
-                editor.update_uncommitted_diff_for_buffer(&project, multi_buffer.read(cx).all_buffers(), cx).shared(),
-            );
-        }
+        editor.load_diffs(cx);
 
         if is_minimap {
             return editor;
@@ -7246,11 +7233,7 @@ impl Editor {
                 self.refresh_document_highlights(cx);
                 let buffer_id = buffer.read(cx).buffer_id();
                 self.remove_invalid_lsp_data(&[buffer_id], false, cx);
-                if self.buffer.read(cx).diff_for(buffer_id).is_none()
-                    && let Some(project) = self.project.clone()
-                {
-                    self.update_uncommitted_diff_for_buffer(&project, [buffer.clone()], cx).detach();
-                }
+                self.load_diffs(cx);
                 self.register_visible_buffers(cx);
                 self.update_lsp_data(Some(buffer_id), window, cx);
                 self.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
@@ -7286,6 +7269,7 @@ impl Editor {
                 self.display_map.update(cx, |display_map, cx| {
                     display_map.unfold_buffers(removed_buffer_ids.iter().copied(), cx);
                 });
+                self.load_visible_diffs(cx);
                 self.inlay_hint_visibility_changed(cx);
 
                 jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
@@ -7293,6 +7277,7 @@ impl Editor {
             }
             multi_buffer::Event::BuffersEdited { buffer_ids } => {
                 self.display_map.update(cx, |map, cx| map.unfold_buffers(buffer_ids.iter().copied(), cx));
+                self.load_visible_diffs(cx);
                 self.inlay_hint_visibility_changed(cx);
                 cx.emit(EditorEvent::BuffersEdited { buffer_ids: buffer_ids.clone() });
             }
@@ -8080,6 +8065,7 @@ impl Editor {
     }
 
     fn do_update_data_on_scroll(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.load_visible_diffs(cx);
         self.register_visible_buffers(cx);
         self.refresh_spell_check(cx);
         self.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);

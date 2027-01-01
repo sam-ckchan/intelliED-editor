@@ -45,7 +45,6 @@ use super::EditorSnapshot;
 use super::Entity;
 use super::ExpandAllDiffHunks;
 use super::Focusable;
-use super::FutureExt;
 use super::FxHashMap;
 use super::FxHashSet;
 use super::GitBlame;
@@ -281,18 +280,11 @@ impl Editor {
         let has_renderer = renderer.is_some();
         self.diff_hunk_renderer = renderer;
 
-        if !had_renderer && has_renderer {
-            self.load_diff_task.take();
-        } else if had_renderer && !has_renderer {
+        if had_renderer && !has_renderer {
             self.buffer.update(cx, |buffer, cx| {
                 buffer.set_all_diff_hunks_collapsed(cx);
             });
-
-            if let Some(project) = self.project.clone() {
-                self.load_diff_task = Some(
-                    self.update_uncommitted_diff_for_buffer(&project, self.buffer.read(cx).all_buffers(), cx).shared(),
-                );
-            }
+            self.load_diffs(cx);
         }
 
         cx.notify();
@@ -1209,6 +1201,12 @@ const fn is_too_large_to_compare(length: usize) -> bool {
     length > 5_000_000
 }
 
+/// A file with several results is on the screen more than once.
+fn files_to_compare(on_screen: impl IntoIterator<Item = BufferId>, skip: impl Fn(BufferId) -> bool) -> Vec<BufferId> {
+    let mut seen = FxHashSet::default();
+    on_screen.into_iter().filter(|id| seen.insert(*id) && !skip(*id)).collect()
+}
+
 fn no_change_bars(file: &str) -> String {
     format!("{file} is larger than 5 MB, so its changes aren't marked here. The Commit window shows them")
 }
@@ -1227,7 +1225,35 @@ impl Editor {
         }
     }
 
-    pub(super) fn update_uncommitted_diff_for_buffer(
+    pub(super) fn load_diffs(&self, cx: &mut Context<Self>) {
+        if let Some(buffer) = self.buffer.read(cx).as_singleton() {
+            self.load_diffs_of([buffer.read(cx).buffer_id()], cx);
+        } else {
+            self.load_visible_diffs(cx);
+        }
+    }
+
+    /// In a list of many files Git's version is only loaded for those on the screen: it takes more memory than the
+    /// file itself.
+    pub(super) fn load_visible_diffs(&self, cx: &mut Context<Self>) {
+        if self.diff_hunk_renderer.is_none() && !self.buffer.read(cx).is_singleton() {
+            let visible = self.visible_buffers(cx).iter().map(|buffer| buffer.read(cx).buffer_id()).collect::<Vec<_>>();
+            self.load_diffs_of(visible, cx);
+        }
+    }
+
+    fn load_diffs_of(&self, files: impl IntoIterator<Item = BufferId>, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone().filter(|_| self.diff_hunk_renderer.is_none()) else { return };
+        let multi_buffer = self.buffer.read(cx);
+        let folded = self.folded_buffers(cx);
+        let missing = files_to_compare(files, |id| folded.contains(&id) || multi_buffer.diff_for(id).is_some());
+        let buffers = missing.into_iter().filter_map(|id| multi_buffer.buffer(id)).collect::<Vec<_>>();
+        if !buffers.is_empty() {
+            self.update_uncommitted_diff_for_buffer(&project, buffers, cx).detach();
+        }
+    }
+
+    fn update_uncommitted_diff_for_buffer(
         &self,
         project: &Entity<Project>,
         buffers: impl IntoIterator<Item = Entity<Buffer>>,
@@ -1284,6 +1310,13 @@ mod tests {
         assert_eq!(row(4, 6), 4);
         assert_eq!(row(4, 4), 3);
         assert_eq!(row(0, 0), 0);
+    }
+
+    #[test]
+    fn test_files_to_compare() {
+        let id = |id| BufferId::new(id).unwrap();
+        assert_eq!(files_to_compare([id(3), id(3), id(1), id(2), id(3)], |file| file == id(1)), [id(3), id(2)]);
+        assert!(files_to_compare([id(1)], |_| true).is_empty());
     }
 
     #[test]

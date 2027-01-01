@@ -171,8 +171,10 @@ pictures.</p>
   <tr><td>New version, in use after that</td><td class="num">179 to 322 MB</td></tr>
 </table>
 <p>The new process was younger and had fewer things loaded, so the difference is not all from the savings.</p>
-<p><b>A big project search is the largest single cost.</b> Every file with a match stays open in full, together with Git's version of it:
+<p><b>A big project search is the largest single cost.</b> Every file with a match stayed open in full, together with Git's version of it:
 about 140 KB for a small file and 330 KB for a large one. Closing the tab gives it back, folding its files doesn't.</p>
+<p>Since then Git's version is only loaded for files that come on the screen. In a test with 931 large files such a search took 111 MB instead
+of 350, and with 345 small ones 20 instead of 54.</p>
 
 <div class="card warn">
   <h3 style="margin-top:0">Still open</h3>

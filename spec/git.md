@@ -46,9 +46,12 @@ repository's `$PATH`; if none is found, the repository is not opened.
   Commit window loads HEAD's version all the same.
 - The HEAD text behind a file's diff is only syntax-parsed once that diff can
   show deleted lines (the file, or its staged index, differs from HEAD); after
-  that it stays parsed. Every open buffer has a HEAD diff (gutter, project
-  search results), so unchanged files would otherwise hold a second syntax
-  tree each.
+  that it stays parsed. Every open buffer has a HEAD diff (gutter), so
+  unchanged files would otherwise hold a second syntax tree each.
+- Lists of many files (project search, the usages' "Show Code", problems) load
+  HEAD's version only for files that come on the screen, unfolded, and keep it
+  then. It took two thirds of the memory of a big search. So next / previous
+  change there skip files that were not on the screen yet.
 - There are no `git` settings; the former defaults are hardcoded: git status
   and diffs always on; gutter hunks in tracked files, recalculated without
   debounce; unstaged hunks filled, staged hollow; stage/restore hunk buttons

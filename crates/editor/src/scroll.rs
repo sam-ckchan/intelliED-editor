@@ -584,10 +584,11 @@ impl Editor {
     }
 
     pub(crate) fn set_visible_line_count(&mut self, lines: f64, window: &mut Window, cx: &mut Context<Self>) {
-        let opened_first_time = self.scroll_manager.visible_line_count.is_none();
-        self.scroll_manager.visible_line_count = Some(lines);
-        if opened_first_time {
+        let previous = self.scroll_manager.visible_line_count.replace(lines);
+        if previous.is_none() {
             self.update_data_on_scroll(false, window, cx);
+        } else if previous.is_some_and(|previous| previous < lines) {
+            self.load_visible_diffs(cx);
         }
     }
 

@@ -604,6 +604,7 @@ impl Editor {
         }
 
         cx.emit(EditorEvent::BufferFoldToggled { ids: ids_to_fold, folded: true });
+        self.load_visible_diffs(cx);
         self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }
@@ -619,6 +620,7 @@ impl Editor {
         }
         self.display_map.update(cx, |display_map, cx| display_map.unfold_buffers(ids.clone(), cx));
         cx.emit(EditorEvent::BufferFoldToggled { ids, folded: false });
+        self.load_visible_diffs(cx);
         self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }
