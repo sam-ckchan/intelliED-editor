@@ -19,4 +19,5 @@ file, so numbers can be compared. Rules that come out of one go in `spec/`.
 
 ## Investigations
 
-- [2026-12-30 Memory](2026-12-30-memory.md): why the app grows to about 550 MB, and whether it grows while idle
+- [2026-12-30 Memory](2026-12-30-memory.md): why the app grows to about 550 MB, and whether it grows while idle or
+  asleep. [Short version with charts](2026-12-30-memory.html), for a browser

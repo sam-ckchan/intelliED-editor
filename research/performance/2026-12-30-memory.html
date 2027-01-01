@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>intelliED: what uses the memory</title>
+<style>
+  :root { --bg:#2b2b2b; --panel:#3c3f41; --fg:#bbbbbb; --strong:#dfe1e5; --muted:#8c8c8c; --border:#4c5052;
+          --blue:#589df6; --green:#6a8759; --orange:#cc7832; --yellow:#ffc66d; --red:#ff6b68; --purple:#9876aa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 40px 28px 80px; }
+  h1 { color:var(--strong); font-size:28px; margin:0 0 4px; }
+  h2 { color:var(--strong); font-size:21px; margin:44px 0 12px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+  h3 { color:var(--strong); font-size:16px; margin:24px 0 8px; }
+  p, li { max-width: 78ch; }
+  .sub { color:var(--muted); margin:0 0 28px; }
+  code { font:13px "JetBrains Mono", Menlo, monospace; background:#323232; padding:1px 5px; border-radius:4px; color:var(--strong); }
+  table { border-collapse:collapse; width:100%; margin:12px 0 18px; font-size:14px; }
+  th, td { border:1px solid var(--border); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:var(--panel); color:var(--strong); font-weight:600; }
+  td.num { text-align:right; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px 20px; margin:14px 0; }
+  .decision { border-left:4px solid var(--blue); }
+  .warn { border-left:4px solid var(--orange); }
+  .ok { color:var(--green); font-weight:600; } .bad { color:var(--red); font-weight:600; } .mid { color:var(--yellow); font-weight:600; }
+  .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap:14px; }
+  .stat { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .stat b { display:block; font-size:26px; color:var(--strong); font-variant-numeric: tabular-nums; }
+  .stat span { color:var(--muted); font-size:13px; }
+  .legend { color:var(--muted); font-size:13px; }
+  a { color:var(--blue); }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  figure { margin:16px 0 6px; position:relative; }
+  svg { display:block; width:100%; height:auto; }
+  svg .ax { fill:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+  svg .lb { fill:var(--strong); font-size:13px; }
+  .segs { display:flex; gap:2px; height:28px; }
+  .seg { border-radius:4px; color:#fff; font-size:13px; line-height:28px; padding-left:7px; min-width:0; }
+  .seg:hover, .seg:focus { filter:brightness(1.15); outline:none; }
+  .key { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:8px; }
+  .b { display:flex; align-items:center; gap:8px; font-size:13px; line-height:1.3; margin:2px 0; font-variant-numeric:tabular-nums; }
+  .b i { display:block; height:10px; border-radius:0 4px 4px 0; }
+  .b b { color:var(--strong); }
+  #tip { position:absolute; pointer-events:none; visibility:hidden; background:#1e1f22; border:1px solid var(--border); border-radius:6px;
+         padding:5px 9px; font-size:13px; line-height:1.4; white-space:nowrap; z-index:1; }
+  #tip b { display:block; color:var(--strong); }
+  @media (max-width: 760px) { table { display:block; overflow-x:auto; } svg { min-width:760px; } figure { overflow-x:auto; } }
+  details { margin:6px 0 18px; } summary { color:var(--blue); cursor:pointer; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>What uses intelliED's memory</h1>
+<p class="sub">Measured from 2026-12-30 to 2027-01-01 · full record: <a href="2026-12-30-memory.md">2026-12-30-memory.md</a></p>
+
+<div class="card decision">
+  <h3 style="margin-top:0">The answer</h3>
+  <p>The app starts at about 110 MB and was seen at 552 MB on an external 4K monitor. <b>That is most likely normal use, not a leak:</b> two windows in
+  4K size, the open projects, and freed memory that macOS keeps ready for a while.</p>
+  <p style="margin-bottom:0">Leaving the app alone, or closing the lid for 43 hours, added nothing that stays.</p>
+</div>
+
+<table>
+  <tr><th>Finding</th><th>How sure</th><th>Why</th></tr>
+  <tr><td>Use made it reach about 550 MB</td><td class="mid">likely</td><td>In use, the app grew by about 70 MB an hour until its windows and files were open. The process with 552 MB had been awake for only about two hours, but it kept no record of what it loaded.</td></tr>
+  <tr><td>Idle time adds almost nothing</td><td class="ok">sure</td><td>About 1 MB for each hour awake in the daily app and in an untouched copy, about 5 with background work such as builds and Git fetches. That is freed memory, not more data.</td></tr>
+  <tr><td>Sleep and wake add nothing that stays</td><td class="ok">sure</td><td>514 MB before on the 4K monitor, 379 while the lid was closed, 423 after the wake on the built-in screen. The heap, where the app's data lives, stayed at 227 to 229 MB.</td></tr>
+  <tr><td>There is no leak</td><td class="mid">none found</td><td>Opening, using and closing everything again levels off, also after 100 fast rounds. The database console, language servers other than the built-in Java support, and days of use were not tested.</td></tr>
+</table>
+
+<h2>The app in daily use</h2>
+<p>One run of the version before the savings, in MB. The scale counts only the hours the Mac was awake, so the 43 hours with the lid closed are narrow.</p>
+<figure>
+<svg id="time" viewBox="0 0 960 352" role="img" tabindex="0" aria-label="Memory of the app in daily use over the hours the Mac was awake. All values are in the table below.">
+<text x="85.0" y="46" text-anchor="middle" class="ax">in use</text>
+<rect x="122.1" y="56" width="150.0" height="256" fill="#353739"/>
+<text x="197.1" y="46" text-anchor="middle" class="ax">idle</text>
+<text x="451.7" y="46" text-anchor="middle" class="ax">in use</text>
+<rect x="631.3" y="56" width="89.8" height="256" fill="#353739"/>
+<text x="676.2" y="46" text-anchor="middle" class="ax">idle</text>
+<rect x="721.1" y="56" width="58.8" height="256" fill="#43474a"/>
+<text x="750.5" y="46" text-anchor="middle" class="ax">lid closed</text>
+<text x="827.9" y="46" text-anchor="middle" class="ax">in use</text>
+<line x1="50.0" x2="719.1" y1="22" y2="22" stroke="#8c8c8c"/><text x="384.5" y="15" text-anchor="middle" class="lb">on the external 4K monitor</text>
+<line x1="723.1" x2="944.0" y1="22" y2="22" stroke="#8c8c8c"/><text x="833.5" y="15" text-anchor="middle" class="lb">on the built-in screen</text>
+<line x1="48" x2="946" y1="312.0" y2="312.0" stroke="#6b6f71"/><text x="40" y="316.0" text-anchor="end" class="ax">0</text>
+<line x1="48" x2="946" y1="248.0" y2="248.0" stroke="#4c5052"/><text x="40" y="252.0" text-anchor="end" class="ax">250</text>
+<line x1="48" x2="946" y1="184.0" y2="184.0" stroke="#4c5052"/><text x="40" y="188.0" text-anchor="end" class="ax">500</text>
+<line x1="48" x2="946" y1="120.0" y2="120.0" stroke="#4c5052"/><text x="40" y="124.0" text-anchor="end" class="ax">750</text>
+<line x1="48" x2="946" y1="56.0" y2="56.0" stroke="#4c5052"/><text x="40" y="60.0" text-anchor="end" class="ax">1,000</text>
+<text x="48.0" y="330" text-anchor="middle" class="ax">0</text>
+<text x="137.8" y="330" text-anchor="middle" class="ax">1</text>
+<text x="227.6" y="330" text-anchor="middle" class="ax">2</text>
+<text x="317.4" y="330" text-anchor="middle" class="ax">3</text>
+<text x="407.2" y="330" text-anchor="middle" class="ax">4</text>
+<text x="497.0" y="330" text-anchor="middle" class="ax">5</text>
+<text x="586.8" y="330" text-anchor="middle" class="ax">6</text>
+<text x="676.6" y="330" text-anchor="middle" class="ax">7</text>
+<text x="766.4" y="330" text-anchor="middle" class="ax">8</text>
+<text x="856.2" y="330" text-anchor="middle" class="ax">9</text>
+<text x="946.0" y="330" text-anchor="middle" class="ax">10</text>
+<text x="497.0" y="348" text-anchor="middle" class="ax">hours the Mac was awake since the app started</text>
+<polyline fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="49.8,290.0 57.0,247.2 94.7,245.4 103.7,249.8 110.9,217.3 118.0,220.4 126.1,220.4 268.0,219.8 276.1,219.1 283.3,188.9 290.5,202.4 335.4,201.4 343.4,172.2 373.1,173.2 380.3,167.4 395.5,180.7 410.8,167.1 418.0,155.1 425.2,169.2 433.2,174.0 462.9,173.5 470.1,150.7 478.1,61.9 485.3,88.0 492.5,98.8 500.6,179.9 507.8,176.8 515.0,164.0 537.4,164.3 545.5,169.2 597.6,168.9 604.8,180.4 627.2,180.4 635.3,180.4 717.0,180.4 725.1,215.0 770.0,215.0 789.7,198.3 790.6,203.7 805.0,203.7 876.0,207.6"/>
+<circle cx="478.1" cy="61.9" r="4" fill="#338ced" stroke="#2b2b2b" stroke-width="2"/><text x="490.1" y="79.9" class="lb">977 MB, a 17 MB web page in the project</text>
+<circle cx="876.0" cy="207.6" r="4" fill="#338ced" stroke="#2b2b2b" stroke-width="2"/><text x="884.0" y="211.6" class="lb">408</text>
+<line id="cross" y1="56" y2="312" stroke="#8c8c8c" visibility="hidden"/><circle id="cdot" r="4" fill="#338ced" stroke="#2b2b2b" stroke-width="2" visibility="hidden"/></svg>
+</figure>
+<details><summary>The values of this chart</summary>
+<table>
+  <tr><th>Phase</th><th>Hours awake: MB</th></tr>
+  <tr><td>in use</td><td>0.0&nbsp;h:&nbsp;86, 0.1&nbsp;h:&nbsp;253, 0.5&nbsp;h:&nbsp;260, 0.6&nbsp;h:&nbsp;243, 0.7&nbsp;h:&nbsp;370, 0.8&nbsp;h:&nbsp;358</td></tr>
+  <tr><td>idle</td><td>0.9&nbsp;h:&nbsp;358, 2.5&nbsp;h:&nbsp;360</td></tr>
+  <tr><td>in use</td><td>2.5&nbsp;h:&nbsp;363, 2.6&nbsp;h:&nbsp;481, 2.7&nbsp;h:&nbsp;428, 3.2&nbsp;h:&nbsp;432, 3.3&nbsp;h:&nbsp;546, 3.6&nbsp;h:&nbsp;542, 3.7&nbsp;h:&nbsp;565, 3.9&nbsp;h:&nbsp;513, 4.0&nbsp;h:&nbsp;566, 4.1&nbsp;h:&nbsp;613, 4.2&nbsp;h:&nbsp;558, 4.3&nbsp;h:&nbsp;539, 4.6&nbsp;h:&nbsp;541, 4.7&nbsp;h:&nbsp;630, 4.8&nbsp;h:&nbsp;977, 4.9&nbsp;h:&nbsp;875, 5.0&nbsp;h:&nbsp;833, 5.0&nbsp;h:&nbsp;516, 5.1&nbsp;h:&nbsp;528, 5.2&nbsp;h:&nbsp;578, 5.5&nbsp;h:&nbsp;577, 5.5&nbsp;h:&nbsp;558, 6.1&nbsp;h:&nbsp;559, 6.2&nbsp;h:&nbsp;514, 6.5&nbsp;h:&nbsp;514</td></tr>
+  <tr><td>idle</td><td>6.5&nbsp;h:&nbsp;514, 7.5&nbsp;h:&nbsp;514</td></tr>
+  <tr><td>lid closed</td><td>7.5&nbsp;h:&nbsp;379, 8.0&nbsp;h:&nbsp;379</td></tr>
+  <tr><td>after the wake</td><td>8.3&nbsp;h:&nbsp;444, 8.3&nbsp;h:&nbsp;423, 8.4&nbsp;h:&nbsp;423</td></tr>
+  <tr><td>in use</td><td>9.2&nbsp;h:&nbsp;408</td></tr>
+</table></details>
+<ul>
+  <li><b>Steps up come with use:</b> for example a second window or more open files. While nobody touched it, the line is flat.</li>
+  <li><b>The peak</b> is almost certainly one web page of 17 MB in the project. In a test, closing such a file gave its memory back.</li>
+  <li><b>With the lid closed</b> macOS takes the window pictures away together with the external displays. A window gets
+    them again when it draws.</li>
+</ul>
+
+<h2>What the 552 MB were</h2>
+<p>Two windows on the external 4K monitor, version before the savings.</p>
+<figure>
+  <div class="segs" role="group" aria-label="Parts of the 552 MB, in the order of the table below"><div class="seg" tabindex="0" style="flex:200;background:#338ced" data-v="200 MB, 36%" data-n="Data in use">200</div><div class="seg" tabindex="0" style="flex:85;background:#e76624" data-v="85 MB, 15%" data-n="Freed, but kept">85</div><div class="seg" tabindex="0" style="flex:127;background:#00a888" data-v="127 MB, 23%" data-n="Window pictures">127</div><div class="seg" tabindex="0" style="flex:65;background:#d28e05" data-v="65 MB, 12%" data-n="Curve drawing">65</div><div class="seg" tabindex="0" style="flex:63;background:#e24d8b" data-v="63 MB, 11%" data-n="Graphics buffers and letters">63</div><div class="seg" tabindex="0" style="flex:12;background:#8c8c8c" data-v="12 MB, 2%" data-n="Other"></div></div>
+</figure>
+<table>
+  <tr><th>Part</th><th>What it is</th><th>Memory</th><th>Share</th></tr>
+  <tr><td><i class="key" style="background:#338ced"></i>Data in use</td><td>projects, open files, the Git log</td><td class="num">200 MB</td><td class="num">36%</td></tr>
+  <tr><td><i class="key" style="background:#e76624"></i>Freed, but kept</td><td>memory macOS keeps ready for a while</td><td class="num">85 MB</td><td class="num">15%</td></tr>
+  <tr><td><i class="key" style="background:#00a888"></i>Window pictures</td><td>four pictures of 3840 x 2160 pixels for two windows</td><td class="num">127 MB</td><td class="num">23%</td></tr>
+  <tr><td><i class="key" style="background:#d28e05"></i>Curve drawing</td><td>one picture for each window that shows the Git graph</td><td class="num">65 MB</td><td class="num">12%</td></tr>
+  <tr><td><i class="key" style="background:#e24d8b"></i>Graphics buffers and letters</td><td>working memory of the graphics driver, drawn letters</td><td class="num">63 MB</td><td class="num">11%</td></tr>
+  <tr><td><i class="key" style="background:#8c8c8c"></i>Other</td><td>the program itself and small things</td><td class="num">12 MB</td><td class="num">2%</td></tr>
+</table>
+<p>Nearly half is graphics, and it depends on the number of windows and the size of the screen, not on how long the app runs.</p>
+
+<h2>Three savings, before and after</h2>
+<ol>
+  <li><b>An idle window keeps one picture</b> instead of up to three.</li>
+  <li><b>It also gives back the picture for drawing curves</b>, which the Git graph needs.</li>
+  <li><b>Files over 5 MB aren't compared with Git in the editor.</b> So they have no change bars, and single lines can't be rolled
+    back there. The diff in the Commit window works as before.</li>
+</ol>
+<p class="legend"><i class="key" style="background:#8c8c8c"></i>before &nbsp; <i class="key" style="background:#338ced"></i>after, in MB</p>
+<table>
+  <tr><th style="width:34%">Hidden test windows, same size before and after</th><th>Memory</th><th style="width:90px">Saved</th></tr>
+  <tr><td>One window, idle</td><td><div class="b"><i style="width:20.8%;background:#8c8c8c"></i>154</div><div class="b"><i style="width:13.1%;background:#338ced"></i><b>97</b></div></td><td class="num">57 MB</td></tr>
+  <tr><td>Git window with its graph, idle</td><td><div class="b"><i style="width:27.6%;background:#8c8c8c"></i>204</div><div class="b"><i style="width:16.5%;background:#338ced"></i><b>122</b></div></td><td class="num">82 MB</td></tr>
+  <tr><td>Two windows with a graph, one in use</td><td><div class="b"><i style="width:43.5%;background:#8c8c8c"></i>322</div><div class="b"><i style="width:32.2%;background:#338ced"></i><b>238</b></div></td><td class="num">84 MB</td></tr>
+  <tr><td>Two windows with a graph, both idle</td><td><div class="b"><i style="width:41.1%;background:#8c8c8c"></i>304</div><div class="b"><i style="width:22.2%;background:#338ced"></i><b>164</b></div></td><td class="num">140 MB</td></tr>
+  <tr><td>A changed web page of 17 MB open</td><td><div class="b"><i style="width:85.7%;background:#8c8c8c"></i>634</div><div class="b"><i style="width:46.5%;background:#338ced"></i><b>344</b></div></td><td class="num">290 MB</td></tr>
+</table>
+<p>Scrolling costs about the same processor time as before. The window you type in saves less, because its blinking caret needs two
+pictures.</p>
+
+<div class="card warn">
+  <h3 style="margin-top:0">Still open</h3>
+  <ul style="margin-bottom:0">
+    <li><b>The savings in daily use.</b> The new version runs since 2027-01-01 and is being measured on the built-in screen.</li>
+    <li><b>The external 4K monitor.</b> What connecting it again does, and how much the new version uses on it.</li>
+    <li><b>What made up the 200 MB of data</b> in the process with 552 MB. It can't be found out any more.</li>
+  </ul>
+</div>
+
+</main>
+<div id="tip"></div>
+<script>
+const P=[[49.8,290.0,"86 MB","0.0 h awake, in use"],[57.0,247.2,"253 MB","0.1 h awake, in use"],[94.7,245.4,"260 MB","0.5 h awake, in use"],[103.7,249.8,"243 MB","0.6 h awake, in use"],[110.9,217.3,"370 MB","0.7 h awake, in use"],[118.0,220.4,"358 MB","0.8 h awake, in use"],[126.1,220.4,"358 MB","0.9 h awake, idle"],[268.0,219.8,"360 MB","2.5 h awake, idle"],[276.1,219.1,"363 MB","2.5 h awake, in use"],[283.3,188.9,"481 MB","2.6 h awake, in use"],[290.5,202.4,"428 MB","2.7 h awake, in use"],[335.4,201.4,"432 MB","3.2 h awake, in use"],[343.4,172.2,"546 MB","3.3 h awake, in use"],[373.1,173.2,"542 MB","3.6 h awake, in use"],[380.3,167.4,"565 MB","3.7 h awake, in use"],[395.5,180.7,"513 MB","3.9 h awake, in use"],[410.8,167.1,"566 MB","4.0 h awake, in use"],[418.0,155.1,"613 MB","4.1 h awake, in use"],[425.2,169.2,"558 MB","4.2 h awake, in use"],[433.2,174.0,"539 MB","4.3 h awake, in use"],[462.9,173.5,"541 MB","4.6 h awake, in use"],[470.1,150.7,"630 MB","4.7 h awake, in use"],[478.1,61.9,"977 MB","4.8 h awake, in use"],[485.3,88.0,"875 MB","4.9 h awake, in use"],[492.5,98.8,"833 MB","5.0 h awake, in use"],[500.6,179.9,"516 MB","5.0 h awake, in use"],[507.8,176.8,"528 MB","5.1 h awake, in use"],[515.0,164.0,"578 MB","5.2 h awake, in use"],[537.4,164.3,"577 MB","5.5 h awake, in use"],[545.5,169.2,"558 MB","5.5 h awake, in use"],[597.6,168.9,"559 MB","6.1 h awake, in use"],[604.8,180.4,"514 MB","6.2 h awake, in use"],[627.2,180.4,"514 MB","6.5 h awake, in use"],[635.3,180.4,"514 MB","6.5 h awake, idle"],[717.0,180.4,"514 MB","7.5 h awake, idle"],[725.1,215.0,"379 MB","7.5 h awake, lid closed"],[770.0,215.0,"379 MB","8.0 h awake, lid closed"],[789.7,198.3,"444 MB","8.3 h awake, after the wake"],[790.6,203.7,"423 MB","8.3 h awake, after the wake"],[805.0,203.7,"423 MB","8.4 h awake, after the wake"],[876.0,207.6,"408 MB","9.2 h awake, in use"]];
+const tip=document.getElementById('tip'),svg=document.getElementById('time'),cross=document.getElementById('cross'),dot=document.getElementById('cdot');
+let at=P.length-1;
+function show(box,x,y,value,name){
+  tip.replaceChildren(Object.assign(document.createElement('b'),{textContent:value}),name);
+  tip.style.visibility='visible';
+  const left=box.left+x+14+tip.offsetWidth>innerWidth?box.left+x-14-tip.offsetWidth:box.left+x+14;
+  tip.style.left=Math.max(4,left)+scrollX+'px'; tip.style.top=box.top+y-20+scrollY+'px';
+}
+function hide(){ tip.style.visibility='hidden'; cross.setAttribute('visibility','hidden'); dot.setAttribute('visibility','hidden'); }
+function point(i){
+  at=i; const [x,y,v,n]=P[i],b=svg.getBoundingClientRect(),k=b.width/960;
+  cross.setAttribute('x1',x); cross.setAttribute('x2',x); dot.setAttribute('cx',x); dot.setAttribute('cy',y);
+  cross.setAttribute('visibility','visible'); dot.setAttribute('visibility','visible'); show(b,x*k,y*k,v,n);
+}
+svg.addEventListener('pointermove',e=>{ const b=svg.getBoundingClientRect(),x=(e.clientX-b.left)*960/b.width;
+  point(P.reduce((m,p,i)=>Math.abs(p[0]-x)<Math.abs(P[m][0]-x)?i:m,0)); });
+svg.addEventListener('pointerleave',hide); svg.addEventListener('blur',hide); svg.addEventListener('focus',()=>point(at));
+svg.addEventListener('keydown',e=>{ const d={ArrowLeft:-1,ArrowRight:1}[e.key]; if(d){ e.preventDefault(); point(Math.min(P.length-1,Math.max(0,at+d))); } });
+for(const s of document.querySelectorAll('.seg')){
+  const on=()=>show(s.getBoundingClientRect(),0,-16,s.dataset.v,s.dataset.n);
+  s.setAttribute('aria-label',s.dataset.n+', '+s.dataset.v);
+  s.addEventListener('pointerenter',on); s.addEventListener('focus',on); s.addEventListener('pointerleave',hide); s.addEventListener('blur',hide);
+}
+</script>
+</body>
+</html>
