@@ -1,5 +1,5 @@
-//! Keymap > Show All Shortcuts: what every shortcut does, by group, with a filter. Read only; built when it is
-//! opened and dropped when it is closed.
+//! Keymap in the menu bar: what every shortcut does, by group, with a filter. Read only; built when it is opened and
+//! dropped when it is closed.
 
 use std::ops::Range;
 
@@ -15,21 +15,23 @@ use gpui::FocusHandle;
 use gpui::Focusable;
 use gpui::Keystroke;
 use gpui::Render;
-use gpui::ScrollStrategy;
+use gpui::ScrollHandle;
 use gpui::Subscription;
 use gpui::UniformListScrollHandle;
 use gpui::Window;
 use gpui::actions;
+use gpui::point;
 use gpui::uniform_list;
 use settings::Shortcut;
 use settings::ShortcutGroup;
 use settings::shortcut_groups;
-use ui::Disclosure;
 use ui::WithScrollbar;
 use ui::prelude::*;
-use ui::vh;
+use util::ResultExt as _;
 use workspace::ModalView;
 use workspace::Workspace;
+use workspace::with_active_or_new_workspace;
+use workspace::workspace_windows;
 
 actions!(
     keymap,
@@ -40,6 +42,9 @@ actions!(
 );
 
 const ROW_HEIGHT: Rems = Rems(1.75);
+const GROUP_NAME_HEIGHT: Rems = Rems(1.5);
+/// The most of the window's height that the list takes; the rows shown are whole ones.
+const LIST_HEIGHT: f32 = 0.72;
 /// How many rows PageUp and PageDown scroll.
 const PAGE: f32 = 15.;
 
@@ -48,9 +53,25 @@ const SHIFTED: &[(&str, &str)] =
     &[("{", "["), ("}", "]"), ("|", "\\"), ("\"", "'"), ("_", "-"), ("+", "="), (")", "0"), ("(", "9"), ("?", "/")];
 
 pub(super) fn register(workspace: &mut Workspace) {
-    workspace.register_action(|workspace, _: &ShowAllShortcuts, window, cx| {
-        workspace.toggle_modal(window, cx, KeymapCheatsheet::new);
+    workspace.register_action(|workspace, _: &ShowAllShortcuts, window, cx| toggle(workspace, window, cx));
+}
+
+/// The menu bar also works when no window is in front: with a minimized one, or with none at all.
+pub(super) fn init(cx: &mut App) {
+    cx.on_action(|_: &ShowAllShortcuts, cx| match workspace_windows(cx).first().copied() {
+        Some(window) => cx.defer(move |cx| {
+            let shown = window.update(cx, |workspace, window, cx| {
+                window.activate_window();
+                toggle(workspace, window, cx);
+            });
+            shown.log_err();
+        }),
+        None => with_active_or_new_workspace(cx, toggle),
     });
+}
+
+fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    workspace.toggle_modal(window, cx, KeymapCheatsheet::new);
 }
 
 /// The keys as macOS shows them: `cmd-shift-f` is ⇧⌘F.
@@ -193,32 +214,70 @@ fn is_match(query: &str, group: &str, shortcut: &Shortcut) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Row {
+    Space,
     Group(usize),
     Shortcut(usize, usize),
 }
 
-/// The groups with the lines that match. The last group is shown folded until it is opened or something is typed.
-fn rows(groups: &[ShortcutGroup], query: &str, shows_basics: bool) -> Vec<Row> {
+/// A group with lines that match.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    group: usize,
+    /// Of its header.
+    row: usize,
+    count: usize,
+}
+
+/// The groups with the lines that match, with space between them.
+fn find(groups: &[ShortcutGroup], query: &str) -> (Vec<Row>, Vec<Found>) {
     let query = query.trim();
     let mut rows = Vec::new();
+    let mut found = Vec::new();
     for (group_ix, group) in groups.iter().enumerate() {
-        let is_folded = group.is_basic && !shows_basics && query.is_empty();
-        let found = group.shortcuts.iter().enumerate().filter(|(_, line)| is_match(query, group.name, line));
-        let mut found = found.map(|(ix, _)| Row::Shortcut(group_ix, ix)).peekable();
-        if found.peek().is_some() {
-            rows.push(Row::Group(group_ix));
-            rows.extend(found.filter(|_| !is_folded));
+        let lines = group.shortcuts.iter().enumerate().filter(|(_, line)| is_match(query, group.name, line));
+        let lines = lines.map(|(ix, _)| Row::Shortcut(group_ix, ix)).collect::<Vec<_>>();
+        if lines.is_empty() {
+            continue;
         }
+        if !rows.is_empty() {
+            rows.push(Row::Space);
+        }
+        found.push(Found { group: group_ix, row: rows.len(), count: lines.len() });
+        rows.push(Row::Group(group_ix));
+        rows.extend(lines);
     }
-    rows
+    (rows, found)
+}
+
+/// The place more than half of the group's shortcuts work in. It is named once, next to the group.
+fn main_place(group: &ShortcutGroup) -> Option<&'static str> {
+    let count = |place: &str| group.shortcuts.iter().filter(|shortcut| shortcut.place == place).count();
+    group.shortcuts.iter().map(|shortcut| shortcut.place).find(|place| count(place) * 2 > group.shortcuts.len())
+}
+
+const fn place_label(place: &'static str) -> &'static str {
+    if place.is_empty() { "everywhere" } else { place }
+}
+
+/// Which of the found groups the row belongs to.
+fn group_at(found: &[Found], row: usize) -> usize {
+    found.partition_point(|group| group.row <= row).saturating_sub(1)
+}
+
+/// Empty rows after the last one, so that the last group can be scrolled to the top too.
+const fn rows_below(rows: usize, last_group: usize, visible: usize) -> usize {
+    if rows <= visible { 0 } else { visible.saturating_sub(rows - last_group) }
 }
 
 pub(super) struct KeymapCheatsheet {
     groups: Vec<ShortcutGroup>,
     rows: Vec<Row>,
-    shows_basics: bool,
+    found: Vec<Found>,
     filter: Entity<Editor>,
     scroll_handle: UniformListScrollHandle,
+    names_scroll_handle: ScrollHandle,
+    /// In `found`; the one at the top of the list.
+    current: usize,
     _filter_changes: Subscription,
 }
 
@@ -229,80 +288,126 @@ impl KeymapCheatsheet {
             editor.set_placeholder_text("Filter by what it does or by keys, such as ⇧⌘F or cmd shift f", window, cx);
             editor
         });
-        let changes = cx.subscribe(&filter, |this, _, event: &EditorEvent, cx| {
+        let changes = cx.subscribe(&filter, |this, filter, event: &EditorEvent, cx| {
             if matches!(event, EditorEvent::BufferEdited) {
-                this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-                this.update_rows(cx);
+                (this.rows, this.found) = find(&this.groups, &filter.read(cx).text(cx));
+                this.scroll_to(px(0.), cx);
             }
         });
         let groups = shortcut_groups();
+        let (rows, found) = find(&groups, "");
         Self {
-            rows: rows(&groups, "", false),
             groups,
-            shows_basics: false,
+            rows,
+            found,
             filter,
             scroll_handle: UniformListScrollHandle::new(),
+            names_scroll_handle: ScrollHandle::new(),
+            current: 0,
             _filter_changes: changes,
         }
     }
 
-    fn update_rows(&mut self, cx: &mut Context<Self>) {
-        self.rows = rows(&self.groups, &self.filter.read(cx).text(cx), self.shows_basics);
+    fn scrolled(&self) -> Pixels {
+        -self.scroll_handle.0.borrow().base_handle.offset().y
+    }
+
+    fn scroll_to(&self, top: Pixels, cx: &mut Context<Self>) {
+        let handle = self.scroll_handle.0.borrow().base_handle.clone();
+        handle.set_offset(point(px(0.), -top.clamp(px(0.), handle.max_offset().y)));
         cx.notify();
     }
 
     fn scroll(&self, rows: f32, window: &Window, cx: &mut Context<Self>) {
-        let handle = self.scroll_handle.0.borrow().base_handle.clone();
-        let mut offset = handle.offset();
-        offset.y = (offset.y - ROW_HEIGHT.to_pixels(window.rem_size()) * rows).clamp(-handle.max_offset().y, px(0.));
-        handle.set_offset(offset);
-        cx.notify();
+        self.scroll_to(self.scrolled() + ROW_HEIGHT.to_pixels(window.rem_size()) * rows, cx);
     }
 
-    fn render_row(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
-        let row = h_flex().h(ROW_HEIGHT).w_full().px_3().gap_2();
-        Some(match *self.rows.get(ix)? {
-            Row::Group(group_ix) => {
-                let group = &self.groups[group_ix];
-                let can_fold = group.is_basic && self.filter.read(cx).text(cx).trim().is_empty();
-                let toggle = cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| {
-                    this.shows_basics = !this.shows_basics;
-                    this.update_rows(cx);
-                });
-                row.id(("keymap-group", group_ix))
-                    .items_end()
-                    .pb_0p5()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(Label::new(group.name).weight(gpui::FontWeight::SEMIBOLD))
-                    .when(can_fold, |row| {
-                        row.child(Disclosure::new("keymap-basics", self.shows_basics)).cursor_pointer().on_click(toggle)
-                    })
-                    .into_any_element()
-            }
-            Row::Shortcut(group_ix, ix) => {
-                let shortcut = &self.groups[group_ix].shortcuts[ix];
-                let keys = key_labels(shortcut).into_iter().map(|keys| {
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(cx.theme().colors().border)
-                        .bg(cx.theme().colors().element_background)
-                        .child(Label::new(keys).size(LabelSize::Small))
-                });
-                row.child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .child(Label::new(shortcut.text).truncate())
-                        .child(Label::new(shortcut.place).color(Color::Muted).size(LabelSize::Small)),
-                )
-                .child(h_flex().flex_none().gap_1().children(keys))
-                .into_any_element()
-            }
-        })
+    fn render_header(&self, group_ix: usize, cx: &App) -> Div {
+        let group = &self.groups[group_ix];
+        let colors = cx.theme().colors();
+        h_flex()
+            .h(ROW_HEIGHT)
+            .w_full()
+            .px_3()
+            .gap_2()
+            .bg(colors.editor_subheader_background)
+            .border_y_1()
+            .border_color(colors.border)
+            .child(Label::new(group.name).weight(gpui::FontWeight::SEMIBOLD))
+            .children(
+                main_place(group)
+                    .map(|place| Label::new(place_label(place)).color(Color::Muted).size(LabelSize::Small)),
+            )
+    }
+
+    fn render_row(&self, ix: usize, cx: &App) -> Div {
+        let row = h_flex().h(ROW_HEIGHT).w_full();
+        let (group_ix, ix) = match self.rows.get(ix) {
+            None | Some(Row::Space) => return row,
+            Some(Row::Group(group_ix)) => return self.render_header(*group_ix, cx),
+            Some(Row::Shortcut(group_ix, ix)) => (*group_ix, *ix),
+        };
+        let colors = cx.theme().colors();
+        let group = &self.groups[group_ix];
+        let shortcut = &group.shortcuts[ix];
+        let keys = key_labels(shortcut).into_iter().map(|keys| {
+            div()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.element_background)
+                .child(Label::new(keys).size(LabelSize::Small))
+        });
+        row.px_3()
+            .gap_3()
+            .child(div().flex_1().min_w_0().child(Label::new(shortcut.text).truncate()))
+            .when(main_place(group) != Some(shortcut.place), |row| {
+                let place = Label::new(place_label(shortcut.place)).color(Color::Muted).size(LabelSize::Small);
+                row.child(div().flex_none().child(place))
+            })
+            .child(h_flex().flex_none().min_w(rems(9.)).justify_end().gap_1().children(keys))
+    }
+
+    /// The header of the group at the top. It stays while the rows scroll, until the next one pushes it away.
+    fn render_top_header(&self, row_height: Pixels, cx: &App) -> Option<Div> {
+        let group = self.found.get(self.current)?;
+        let next = self.found.get(self.current + 1).map(|next| row_height * next.row as f32 - self.scrolled());
+        let top = next.map_or(px(0.), |next| (next - row_height).min(px(0.)));
+        Some(self.render_header(group.group, cx).absolute().top(top).left_0())
+    }
+
+    fn render_names(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        v_flex()
+            .id("keymap-groups")
+            .w(rems(14.))
+            .flex_none()
+            .h_full()
+            .p_1()
+            .border_r_1()
+            .border_color(colors.border)
+            .overflow_y_scroll()
+            .track_scroll(&self.names_scroll_handle)
+            .children(self.found.iter().enumerate().map(|(ix, found)| {
+                let is_current = ix == self.current;
+                let row = found.row;
+                h_flex()
+                    .id(("keymap-group", found.group))
+                    .h(GROUP_NAME_HEIGHT)
+                    .flex_none()
+                    .px_2()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(is_current, |name| name.bg(colors.element_selected))
+                    .when(!is_current, |name| name.hover(|name| name.bg(colors.element_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.scroll_to(ROW_HEIGHT.to_pixels(window.rem_size()) * row as f32, cx);
+                    }))
+                    .child(div().flex_1().min_w_0().child(Label::new(self.groups[found.group].name).truncate()))
+                    .child(Label::new(found.count.to_string()).color(Color::Muted).size(LabelSize::Small))
+            }))
     }
 }
 
@@ -318,6 +423,15 @@ impl Focusable for KeymapCheatsheet {
 impl Render for KeymapCheatsheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().colors().border;
+        let row_height = ROW_HEIGHT.to_pixels(window.rem_size());
+        let visible_rows = (window.viewport_size().height * LIST_HEIGHT / row_height).floor().max(1.);
+        let current = group_at(&self.found, (self.scrolled() / row_height) as usize);
+        if current != self.current {
+            self.current = current;
+            self.names_scroll_handle.scroll_to_item(current);
+        }
+        let last_group = self.found.last().map_or(0, |group| group.row);
+        let row_count = self.rows.len() + rows_below(self.rows.len(), last_group, visible_rows as usize);
         v_flex()
             .key_context("KeymapCheatsheet")
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
@@ -326,8 +440,8 @@ impl Render for KeymapCheatsheet {
             .on_action(cx.listener(|this, _: &editor::actions::MovePageDown, window, cx| this.scroll(PAGE, window, cx)))
             .on_action(cx.listener(|this, _: &editor::actions::MovePageUp, window, cx| this.scroll(-PAGE, window, cx)))
             .elevation_2(cx)
-            .w(rems(52.))
-            .h(vh(0.75, window))
+            .overflow_hidden()
+            .w(rems(64.).to_pixels(window.rem_size()).min(window.viewport_size().width * 0.94))
             .child(
                 h_flex()
                     .p_2()
@@ -340,22 +454,32 @@ impl Render for KeymapCheatsheet {
             .child(if self.rows.is_empty() {
                 div().p_3().child(Label::new("No shortcut found").color(Color::Muted)).into_any_element()
             } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .pb_2()
+                h_flex()
+                    .h(row_height * visible_rows)
+                    .items_start()
+                    .child(self.render_names(cx))
                     .child(
-                        uniform_list(
-                            "keymap-rows",
-                            self.rows.len(),
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.filter_map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.scroll_handle),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .bg(cx.theme().colors().editor_background)
+                            .child(
+                                uniform_list(
+                                    "keymap-rows",
+                                    row_count,
+                                    cx.processor(|this, range: Range<usize>, _, cx| {
+                                        range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                                    }),
+                                )
+                                .size_full()
+                                .track_scroll(&self.scroll_handle),
+                            )
+                            .children(self.render_top_header(row_height, cx))
+                            .vertical_scrollbar_for(&self.scroll_handle, window, cx),
                     )
-                    .vertical_scrollbar_for(&self.scroll_handle, window, cx)
                     .into_any_element()
             })
     }
@@ -425,14 +549,48 @@ mod tests {
         }
     }
 
+    fn group(name: &'static str, lines: &[(&'static str, &'static str)]) -> ShortcutGroup {
+        let shortcuts = lines.iter().map(|(text, place)| Shortcut { place, ..shortcut(text, &["cmd-s"], &[]) });
+        ShortcutGroup { name, shortcuts: shortcuts.collect() }
+    }
+
     #[test]
-    fn test_the_basics_are_folded_until_something_is_typed() {
-        let group =
-            |name, is_basic, text| ShortcutGroup { name, is_basic, shortcuts: vec![shortcut(text, &["cmd-s"], &[])] };
-        let groups = [group("Git", false, "Commit"), group("Basics", true, "Save")];
-        assert_eq!(rows(&groups, "", false), [Row::Group(0), Row::Shortcut(0, 0), Row::Group(1)]);
-        assert_eq!(rows(&groups, "", true).len(), 4);
-        assert_eq!(rows(&groups, "save", false), [Row::Group(1), Row::Shortcut(1, 0)]);
-        assert_eq!(rows(&groups, "nothing", false), []);
+    fn test_find_leaves_out_groups_without_a_match() {
+        let groups = [group("Git", &[("Commit", ""), ("Push", "")]), group("Basics", &[("Save", "")])];
+        let (rows, found) = find(&groups, "");
+        assert_eq!(
+            rows,
+            [Row::Group(0), Row::Shortcut(0, 0), Row::Shortcut(0, 1), Row::Space, Row::Group(1), Row::Shortcut(1, 0)]
+        );
+        assert_eq!(found, [Found { group: 0, row: 0, count: 2 }, Found { group: 1, row: 4, count: 1 }]);
+        let (rows, found) = find(&groups, " save ");
+        assert_eq!(rows, [Row::Group(1), Row::Shortcut(1, 0)]);
+        assert_eq!(found, [Found { group: 1, row: 0, count: 1 }]);
+        assert_eq!(find(&groups, "nothing"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn test_main_place_is_shared_by_more_than_half() {
+        let editor = "in the editor";
+        assert_eq!(main_place(&group("", &[("a", ""), ("b", editor), ("c", editor)])), Some(editor));
+        assert_eq!(main_place(&group("", &[("a", ""), ("b", "")])), Some(""));
+        assert_eq!(main_place(&group("", &[("a", ""), ("b", editor)])), None);
+        assert_eq!(place_label(""), "everywhere");
+        assert_eq!(place_label(editor), editor);
+    }
+
+    #[test]
+    fn test_group_at() {
+        let found = [Found { group: 2, row: 0, count: 2 }, Found { group: 5, row: 4, count: 1 }];
+        // The space before a group still belongs to the one above.
+        assert_eq!([0, 3, 4, 9].map(|row| group_at(&found, row)), [0, 0, 1, 1]);
+        assert_eq!(group_at(&[], 0), 0);
+    }
+
+    #[test]
+    fn test_rows_below_let_the_last_group_reach_the_top() {
+        assert_eq!(rows_below(100, 90, 20), 10);
+        assert_eq!(rows_below(100, 70, 20), 0);
+        assert_eq!(rows_below(15, 10, 20), 0);
     }
 }

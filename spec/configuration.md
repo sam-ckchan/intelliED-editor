@@ -184,10 +184,14 @@ migrator, or Vim/Helix mode.
   layout is supported: macOS has no per-layout key-equivalent remapping, so
   shortcuts always bind to the literal key. The keymap, menu bar, and dock menu
   are built once at startup.
-- Keymap > Show All Shortcuts (right of Window in the menu bar, no shortcut of its own) lists what every shortcut does, by
-  group: one plain line, where it works if not everywhere, and the keys as macOS shows them. It is read only, filters by
-  words or by keys (`⇧⌘F`, `cmd shift f`), and closes with Escape. Mouse gestures and double Shift are in the list too.
-  The basics every Mac app has are a folded last group. The menu also holds ten common actions.
+- Keymap (right of Window in the menu bar, no shortcut of its own) lists what every shortcut does: one plain line, where
+  it works, and the keys as macOS shows them. It is read only and closes with Escape or a second call. Mouse gestures and
+  double Shift are in the list too. It is also in Find Action.
+  - Groups are short enough to scan (a test sets the limit). A column on the left names them with their number of
+    shortcuts, marks the one at the top of the list and jumps to a group on a click. The header of the group stays at the
+    top while its rows scroll.
+  - The place more than half of a group shares is named once, in its header; only rows that differ name their own.
+  - The filter takes words or keys (`⇧⌘F`, `cmd shift f`) and leaves only groups with matches, with their number.
   - The keys come from the built-in keymap; only the lines are written by hand (`settings::shortcuts`). Tests fail when a
     binding has no line, when a line has no binding left, and when two bindings in the same context have the same keys.
     Plain arrows, Enter, Tab and Escape, bindings without effect and accepted clashes are listed there by name.

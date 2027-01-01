@@ -128,6 +128,7 @@ pub fn init(cx: &mut App) {
 
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(quit);
+    keymap_cheatsheet::init(cx);
 
     // When ed logs to stdout rather than the log file, avoid registering
     // handlers for both `OpenLog` and `RevealLogInFileManager`, as the log file

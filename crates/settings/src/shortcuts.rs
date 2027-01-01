@@ -8,8 +8,6 @@ use crate::built_in_keymap;
 
 pub struct ShortcutGroup {
     pub name: &'static str,
-    /// Shown folded: what one knows from other Mac apps.
-    pub is_basic: bool,
     pub shortcuts: Vec<Shortcut>,
 }
 
@@ -153,25 +151,31 @@ const FIND: &[Line] = &[
     line("Open a file by name", &[(WORKSPACE, "file_finder::Toggle")]).or(&["shift-twice"]),
     line("Go to a class, method or other symbol by name", &[(WORKSPACE, "project_symbols::Toggle")]),
     line("Find text in all files", &[(WORKSPACE, "pane::DeploySearch"), (PANE, "pane::DeploySearch")]),
-    line("Find text in the selected folders", &[(WORKSPACE, "pane::DeploySearch")]).at("in the Project panel"),
+    line("Find text in all files, in a pop-up", &[(CODE, "text_finder::Toggle"), (FIND_BAR, "text_finder::Toggle")]),
     line("Replace text in all files", &[(WORKSPACE, "pane::DeploySearch {\"replace_enabled\":true}")]),
-    line("Replace text in the selected folders", &[(WORKSPACE, "pane::DeploySearch {\"replace_enabled\":true}")])
-        .at("in the Project panel"),
     line(
         "Find text in this file",
         &[(CODE, "buffer_search::Deploy"), (GIT_LOG, "buffer_search::Deploy"), (MARKDOWN, "buffer_search::Deploy")],
     )
     .at(""),
     line("Replace text in this file", &[(CODE, "buffer_search::Deploy {\"replace_enabled\":true}")]),
-    line("Find text in all files, in a pop-up", &[(CODE, "text_finder::Toggle"), (FIND_BAR, "text_finder::Toggle")]),
+    line("Find text in the selected folders", &[(WORKSPACE, "pane::DeploySearch")]).at("in the Project panel"),
+    line("Replace text in the selected folders", &[(WORKSPACE, "pane::DeploySearch {\"replace_enabled\":true}")])
+        .at("in the Project panel"),
+    line("Find and run any command", &[(WORKSPACE, "command_palette::Toggle")]),
+    line("Open a recent project", &[(WORKSPACE, "projects::OpenRecent")]),
+];
+
+const GO_TO: &[Line] = &[
     line("Go to the declaration; on a declaration, to its usages", &[(EDITOR, "editor::GoToDefinition")])
         .or(&["cmd-click"]),
     line("Show all usages", &[(EDITOR, "editor::FindAllReferences")]),
     line("Go to the implementations", &[(EDITOR, "editor::GoToImplementation")]),
     line("Go to the class of a variable", &[(EDITOR, "editor::GoToTypeDefinition")]).at(NOT_IN_JAVA),
+    line("Go to the declaration, never to the usages", &[(EDITOR, "editor::GoToDeclaration")]).at(NOT_IN_JAVA),
+    line("The same, in the pane beside", &[(EDITOR, "editor::GoToDeclarationSplit")]).at(NOT_IN_JAVA),
     line("Go back to where you were", &[(ANY, "workspace::GoBack")]),
     line("Go forward again", &[(ANY, "workspace::GoForward")]),
-    line("Switch to a recent tab", &[(WORKSPACE, "tab_switcher::Toggle")]),
     line("Go to a line by number", &[(CODE, "go_to_line::Toggle")]),
     line("Go to the next problem", &[(EDITOR, "editor::GoToDiagnostic")]),
     line("Go to the previous problem", &[(EDITOR, "editor::GoToPreviousDiagnostic")]),
@@ -180,11 +184,6 @@ const FIND: &[Line] = &[
     line("Go to the place of the last edit in this file", &[(CODE, "editor::GoToPreviousChange")]),
     line("Go to the next edit again", &[(CODE, "editor::GoToNextChange")]),
     line("Go to the matching bracket", &[(EDITOR, "editor::MoveToEnclosingBracket")]),
-    line("Show this file in the Project panel", &[(CODE, "pane::RevealInProjectPanel")]),
-    line("Find and run any command", &[(WORKSPACE, "command_palette::Toggle")]),
-    line("Open a recent project", &[(WORKSPACE, "projects::OpenRecent")]),
-    line("Go to the declaration, never to the usages", &[(EDITOR, "editor::GoToDeclaration")]).at(NOT_IN_JAVA),
-    line("The same, in the pane beside", &[(EDITOR, "editor::GoToDeclarationSplit")]).at(NOT_IN_JAVA),
 ];
 
 const EDIT: &[Line] = &[
@@ -200,19 +199,11 @@ const EDIT: &[Line] = &[
     line("Switch between upper and lower case", &[(EDITOR, "editor::ToggleCase")]),
     line("Indent, or complete what is typed", &[(EDITOR, "editor::Tab")]),
     line("Outdent", &[(EDITOR, "editor::Backtab"), (EDITOR, "editor::Outdent")]),
-    line("Fold the code block", &[(EDITOR, "editor::Fold")]),
-    line("Unfold the code block", &[(EDITOR, "editor::UnfoldLines")]),
-    line("Fold everything", &[(EDITOR, "editor::FoldAll")]),
-    line("Unfold everything", &[(EDITOR, "editor::UnfoldAll")]),
     line("Delete to the end of the line", &[(EDITOR, "editor::DeleteToEndOfLine")]),
     line("Delete the word before the caret", &[(EDITOR, "editor::DeleteToPreviousWordStart")]),
     line("Delete the word after the caret", &[(EDITOR, "editor::DeleteToNextWordEnd")]),
     line("Delete part of a camelCase word, backward", &[(EDITOR, "editor::DeleteToPreviousSubwordStart")]),
     line("Delete part of a camelCase word, forward", &[(EDITOR, "editor::DeleteToNextSubwordEnd")]),
-    line("Put the line of the caret in the middle of the window", &[(EDITOR, "editor::ScrollCursorCenter")]),
-    line("Open the Markdown or SVG preview", &[(EDITOR, "preview::OpenPreview")]),
-    line("Move the tab to a pane on the right", &[(EDITOR, "pane::SplitRight")]),
-    gesture("Scroll fast", "in the editor", &["alt-scroll"]),
 ];
 
 const SELECT: &[Line] = &[
@@ -234,6 +225,19 @@ const SELECT: &[Line] = &[
     line("Select the previous argument, statement or member", &[(EDITOR, "editor::SelectPreviousSyntaxNode")]),
     line("Select the next argument, statement or member", &[(EDITOR, "editor::SelectNextSyntaxNode")]),
     line("Undo the last change of the selection", &[(EDITOR, "editor::UndoSelection")]),
+];
+
+const FOLD: &[Line] = &[
+    line("Fold the code block", &[(EDITOR, "editor::Fold")]),
+    line("Unfold the code block", &[(EDITOR, "editor::UnfoldLines")]),
+    line("Fold everything", &[(EDITOR, "editor::FoldAll")]),
+    line("Unfold everything", &[(EDITOR, "editor::UnfoldAll")]),
+    line("Put the line of the caret in the middle of the window", &[(EDITOR, "editor::ScrollCursorCenter")]),
+    gesture("Scroll fast", "in the editor", &["alt-scroll"]),
+    line("Scroll a page up", &[(EDITOR, "editor::PageUp")]),
+    line("Scroll a page down", &[(EDITOR, "editor::PageDown")]),
+    line("Scroll a line up", &[(EDITOR, "editor::LineUp")]),
+    line("Scroll a line down", &[(EDITOR, "editor::LineDown")]),
 ];
 
 const CODE_HELP: &[Line] = &[
@@ -266,10 +270,9 @@ const CODE_HELP: &[Line] = &[
         &[("Editor && in_snippet && has_previous_tabstop && !showing_completions", "editor::PreviousSnippetTabstop")],
     ),
     line("Show the language servers", &[(ANY, "lsp_tool::ToggleMenu")]),
-    line("Go to the arguments of the command", &[(LSP_COMMANDS, "lsp_command_selector::ToggleArgumentsFocus")]),
 ];
 
-const GIT: &[Line] = &[
+const COMMIT: &[Line] = &[
     line("Open the Commit panel", &[(WORKSPACE, "git_panel::ToggleFocus")]),
     line("Show or hide the Commit panel", &[(WORKSPACE, "git_panel::Toggle")]),
     line("Commit", &[(COMMIT_MESSAGE, "git::Commit"), (COMMIT_PANEL, "git::Commit"), (DIFF, "git::Commit")])
@@ -281,21 +284,6 @@ const GIT: &[Line] = &[
     .at("in the Commit panel and its diff"),
     line("Push", &[(WORKSPACE, "git::Push")]),
     line("Update the project (pull)", &[(WORKSPACE, "git::Pull")]),
-    line(
-        "Show or hide the Git log",
-        &[(WORKSPACE, "mode::GitHistory"), ("Workspace && workspace_mode == git_history", "mode::Editor")],
-    ),
-    line("Switch or make a branch", &[(WORKSPACE, "git::Branch")]),
-    line("Show the worktrees", &[(WORKSPACE, "git::Worktree")]),
-    line("Roll back the change at the caret", &[(EDITOR, "git::Restore")]),
-    line("Roll back the change and go to the next", &[(DIFF, "git::RestoreAndNext")]),
-    line("Go to the next change", &[(CODE, "editor::GoToHunk")]),
-    line("Go to the previous change", &[(CODE, "editor::GoToPreviousHunk")]),
-    line("Show what the change at the caret replaced", &[(EDITOR, "editor::ToggleSelectedDiffHunks")]),
-    line("Show what all changes replaced", &[(EDITOR, "editor::ExpandAllDiffHunks")]),
-    line("Stage or unstage the change at the caret", &[(EDITOR, "git::ToggleStaged")]),
-    line("Stage the change and go to the next", &[(EDITOR, "git::StageAndNext")]),
-    line("Unstage the change and go to the next", &[(EDITOR, "git::UnstageAndNext")]),
     line("Tick or untick the file for the commit", &[(CHANGES, "git::ToggleStaged")]),
     line("Tick all files from the last one to this", &[(CHANGES, "git::StageRange")]),
     line("Tick the file", &[(CHANGES, "git::StageFile")]),
@@ -311,6 +299,25 @@ const GIT: &[Line] = &[
     line("Go to the commit message", &[(CHANGES, "git_panel::FocusEditor")]),
     line("Go to the list of changes", &[(COMMIT_MESSAGE, "git_panel::FocusChanges")]),
     line("Make the commit message box large or small", &[(COMMIT_MESSAGE, "git::ToggleFillCommitEditor")]),
+];
+
+const CHANGED_LINES: &[Line] = &[
+    line("Go to the next change", &[(CODE, "editor::GoToHunk")]),
+    line("Go to the previous change", &[(CODE, "editor::GoToPreviousHunk")]),
+    line("Show what the change at the caret replaced", &[(EDITOR, "editor::ToggleSelectedDiffHunks")]),
+    line("Show what all changes replaced", &[(EDITOR, "editor::ExpandAllDiffHunks")]),
+    line("Roll back the change at the caret", &[(EDITOR, "git::Restore")]),
+    line("Roll back the change and go to the next", &[(DIFF, "git::RestoreAndNext")]),
+    line("Stage or unstage the change at the caret", &[(EDITOR, "git::ToggleStaged")]),
+    line("Stage the change and go to the next", &[(EDITOR, "git::StageAndNext")]),
+    line("Unstage the change and go to the next", &[(EDITOR, "git::UnstageAndNext")]),
+];
+
+const LOG: &[Line] = &[
+    line(
+        "Show or hide the Git log",
+        &[(WORKSPACE, "mode::GitHistory"), ("Workspace && workspace_mode == git_history", "mode::Editor")],
+    ),
     line("Reload the log", &[(GIT_LOG, "git_graph::Refresh")]),
     line("Copy the commit's hash", &[(GIT_LOG, "git_graph::CopyCommitSha")]),
     line("Make a branch at the commit", &[(GIT_LOG, "git_graph::NewBranch")]),
@@ -320,12 +327,20 @@ const GIT: &[Line] = &[
     line("Select one more commit below", &[(GIT_LOG, "git_graph::ExtendSelectionDown")]),
     gesture("Select up to this commit, for one diff", "in the Git log", &["shift-click"]),
     gesture("Add a commit to the selection, or take it out", "in the Git log", &["cmd-click"]),
+];
+
+const BRANCHES_AND_WORKTREES: &[Line] = &[
+    line("Switch or make a branch", &[(WORKSPACE, "git::Branch")]),
+    line("Show the worktrees", &[(WORKSPACE, "git::Worktree")]),
     line("Delete the branch", &[(BRANCHES, "branch_picker::DeleteBranch")]),
     line("Delete the branch even if it isn't merged", &[(BRANCHES, "branch_picker::ForceDeleteBranch")]),
     line("Show all, local or remote branches", &[(BRANCHES, "branch_picker::CycleBranchFilter")]),
     line("Open the filter menu", &[(BRANCHES, "branch_picker::ToggleFilterMenu")]),
     line("Delete the worktree", &[(WORKTREES, "worktree_picker::DeleteWorktree")]),
     line("Delete the worktree even with changes in it", &[(WORKTREES, "worktree_picker::ForceDeleteWorktree")]),
+];
+
+const IN_STASHES: &[Line] = &[
     line("Show the stash's changes", &[(STASHES, "stash_picker::ShowStashItem")]),
     line("Delete the stash", &[(STASHES, "stash_picker::DropStashItem"), (STASH_DIFF, "git::DropCurrentStash")])
         .at("in the stash list and a stash's diff"),
@@ -333,10 +348,9 @@ const GIT: &[Line] = &[
     line("Apply the stash and delete it", &[(STASH_DIFF, "git::PopCurrentStash")]),
 ];
 
-const WINDOWS: &[Line] = &[
-    line("Show or hide the Project panel", &[(WORKSPACE, "project_panel::Toggle")]),
-    line("Show or hide the Structure panel", &[(WORKSPACE, "outline_panel::Toggle")]),
-    line("Show all problems", &[(WORKSPACE, "diagnostics::Deploy")]),
+const TABS: &[Line] = &[
+    line("Switch to a recent tab", &[(WORKSPACE, "tab_switcher::Toggle")]),
+    line("Recent tabs, from the oldest", &[(WORKSPACE, "tab_switcher::Toggle {\"select_last\":true}")]),
     line("Close the tab", &[(PANE, "pane::CloseActiveItem"), (WORKSPACE, "pane::CloseActiveItem")]),
     line("Open the closed tab again", &[(WORKSPACE, "pane::ReopenClosedItem")]),
     line("Close all other tabs", &[(PANE, "pane::CloseOtherItems")]),
@@ -347,11 +361,31 @@ const WINDOWS: &[Line] = &[
     line("Go to the last tab", &[(PANE, "pane::ActivateLastItem")]),
     line("Move the tab to the left", &[(PANE, "pane::SwapItemLeft")]),
     line("Move the tab to the right", &[(PANE, "pane::SwapItemRight")]),
+    line("Move the tab to a pane on the right", &[(EDITOR, "pane::SplitRight")]),
+    line("Close the selected tab", &[(TABS_LIST, "tab_switcher::CloseSelectedItem")]),
+];
+
+const WINDOW: &[Line] = &[
+    line("Open a new window", &[(WORKSPACE, "workspace::NewWindow")]),
+    line("Close the window", &[(ANY, "workspace::CloseWindow")]),
+    line("Put the window into the Dock", &[(ANY, "intellied::Minimize")]),
+    line("Full screen on or off", &[(WORKSPACE, "intellied::ToggleFullScreen")]),
+    line("Larger text", &[(ANY, "intellied::IncreaseBufferFontSize")]).at("outside the editor"),
+    line("Smaller text", &[(ANY, "intellied::DecreaseBufferFontSize")]).at("outside the editor"),
+    line("Press the button of the message in the corner", &[(WORKSPACE, "toast::RunAction")]),
+    line("Hide intelliED", &[(ANY, "intellied::Hide")]),
+    line("Hide the other apps", &[(ANY, "intellied::HideOthers")]),
+    line("Quit", &[(ANY, "intellied::Quit")]),
+];
+
+const PANELS: &[Line] = &[
+    line("Show or hide the Project panel", &[(WORKSPACE, "project_panel::Toggle")]),
+    line("Show or hide the Structure panel", &[(WORKSPACE, "outline_panel::Toggle")]),
+    line("Show all problems", &[(WORKSPACE, "diagnostics::Deploy")]),
     line(
         "Make this part fill the window, or small again",
         &[(WORKSPACE, "workspace::ToggleZoom"), (ANY, "workspace::ToggleZoom")],
     ),
-    line("Full screen on or off", &[(WORKSPACE, "intellied::ToggleFullScreen")]),
     line(
         "Hide the panel you are in",
         &[(ANY, "workspace::CloseActiveDock"), (WORKSPACE, "workspace::CloseActiveDock")],
@@ -359,16 +393,13 @@ const WINDOWS: &[Line] = &[
     line("Go to the next part of the window", &[(WORKSPACE, "workspace::FocusNextPart")]),
     line("Go to the previous part of the window", &[(WORKSPACE, "workspace::FocusPreviousPart")])
         .at("outside the editor and the Project panel"),
-    line("Larger text", &[(ANY, "intellied::IncreaseBufferFontSize")]).at("outside the editor"),
-    line("Smaller text", &[(ANY, "intellied::DecreaseBufferFontSize")]).at("outside the editor"),
     line("Make the panel larger", &[(WORKSPACE, "workspace::IncreaseActiveDockSize")]).at("in a panel"),
     line("Make the panel smaller", &[(WORKSPACE, "workspace::DecreaseActiveDockSize")]).at("in a panel"),
     line("Give the panel its normal size", &[(WORKSPACE, "workspace::ResetActiveDockSize")]).at("in a panel"),
     line("Make all panels larger", &[(WORKSPACE, "workspace::IncreaseOpenDocksSize")]),
     line("Make all panels smaller", &[(WORKSPACE, "workspace::DecreaseOpenDocksSize")]),
     line("Give all panels their normal size", &[(WORKSPACE, "workspace::ResetOpenDocksSize")]),
-    line("Open a new window", &[(WORKSPACE, "workspace::NewWindow")]),
-    line("Press the button of the message in the corner", &[(WORKSPACE, "toast::RunAction")]),
+    line("Go to the symbol", &[(STRUCTURE, "outline_panel::OpenSelectedEntry")]),
 ];
 
 const PROJECT: &[Line] = &[
@@ -394,7 +425,7 @@ const PROJECT: &[Line] = &[
         "Copy the path",
         &[(PROJECT_PANEL, "workspace::CopyPath"), (STRUCTURE, "workspace::CopyPath"), (CHANGES, "workspace::CopyPath")],
     )
-    .at("in the Project panel, Structure and the list of changes"),
+    .at("in the Project, Structure and Commit panels"),
     line(
         "Copy the path inside the project",
         &[
@@ -403,12 +434,12 @@ const PROJECT: &[Line] = &[
             (CHANGES, "workspace::CopyRelativePath"),
         ],
     )
-    .at("in the Project panel, Structure and the list of changes"),
+    .at("in the Project, Structure and Commit panels"),
     line(
         "Show in Finder",
         &[(PROJECT_PANEL, "project_panel::RevealInFileManager"), (STRUCTURE, "outline_panel::RevealInFileManager")],
     )
-    .at("in the Project panel and Structure"),
+    .at("in the Project and Structure panels"),
     line("Open with the default Mac app", &[(PROJECT_PANEL, "workspace::OpenWithSystem")]),
     line("Find text in the folder", &[(PROJECT_PANEL, "project_panel::NewSearchInDirectory")]),
     line("Open all folders", &[(PROJECT_PANEL, "project_panel::ExpandAllEntries")]),
@@ -416,7 +447,7 @@ const PROJECT: &[Line] = &[
     line("Compare two selected files", &[(PROJECT_PANEL, "project_panel::CompareMarkedFiles")]),
     line("Open the right-click menu", &[(PROJECT_PANEL, "project_panel::OpenContextMenu")]),
     gesture("Select several files", "in the Project panel", &["cmd-click", "shift-click"]),
-    line("Go to the symbol", &[(STRUCTURE, "outline_panel::OpenSelectedEntry")]),
+    line("Show this file in the Project panel", &[(CODE, "pane::RevealInProjectPanel")]),
 ];
 
 const SEARCHING: &[Line] = &[
@@ -515,7 +546,6 @@ const SEARCHING: &[Line] = &[
     ),
     line("Show more lines around the result", &[(CODE, "editor::ExpandExcerpts")])
         .at("in search results and other lists of code"),
-    gesture("Open the place in the pane beside", "in lists and search results", &["cmd-click"]),
 ];
 
 const LISTS: &[Line] = &[
@@ -535,12 +565,12 @@ const LISTS: &[Line] = &[
     line("Open in a new pane to the right", &[(TEXT_FINDER, "pane::SplitRight")]),
     line("Open in a new pane above", &[(TEXT_FINDER, "pane::SplitUp")]),
     line("Open in a new pane below", &[(TEXT_FINDER, "pane::SplitDown")]),
-    line("Recent tabs, from the oldest", &[(WORKSPACE, "tab_switcher::Toggle {\"select_last\":true}")]),
-    line("Close the tab", &[(TABS_LIST, "tab_switcher::CloseSelectedItem")]),
     line("Add a folder to this window", &[(RECENT_PROJECTS, "workspace::AddFolderToProject")]),
     line("Add the project to this window", &[(RECENT_PROJECTS, "recent_projects::AddToWorkspace")]),
     line("Take the project off the list", &[(RECENT_PROJECTS, "recent_projects::RemoveSelected")]),
     line("Save the patterns", &[("TodoPresetsModal > Editor && mode == auto_height", "menu::Confirm")]),
+    line("Go to the arguments of the command", &[(LSP_COMMANDS, "lsp_command_selector::ToggleArgumentsFocus")]),
+    gesture("Open the place in the pane beside", "in lists and search results", &["cmd-click"]),
 ];
 
 const IN_TERMINAL: &[Line] = &[
@@ -552,21 +582,26 @@ const IN_TERMINAL: &[Line] = &[
     line("Open a new terminal", &[(TERMINAL, "workspace::NewTerminal")]),
     line("Clear", &[(TERMINAL, "terminal::Clear")]),
     line("Stop the running command", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-c\"")]),
-    line("Search the earlier commands", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-r\"")]),
     line("Find in the output", &[(TERMINAL, "buffer_search::Deploy")]),
     line("Split to the right", &[(TERMINAL, "pane::SplitRight")]),
     line("Split below", &[(TERMINAL, "pane::SplitDown")]),
     line("Split to the left", &[(TERMINAL, "pane::SplitLeft")]),
     line("Split above", &[(TERMINAL, "pane::SplitUp")]),
     line("Run the task again", &[(TERMINAL, "terminal::RerunTask")]),
-    line("New line without running the command", &[(TERMINAL, "terminal::SendText \"\\u001b\\r\"")]),
-    line("Paste as plain text", &[(TERMINAL, "terminal::PasteText")]),
     line("Scroll a page up", &[(TERMINAL, "terminal::ScrollPageUp")]),
     line("Scroll a page down", &[(TERMINAL, "terminal::ScrollPageDown")]),
     line("Scroll a line up", &[(TERMINAL, "terminal::ScrollLineUp")]),
     line("Scroll a line down", &[(TERMINAL, "terminal::ScrollLineDown")]),
     line("Scroll to the top", &[(TERMINAL, "terminal::ScrollToTop")]),
     line("Scroll to the end", &[(TERMINAL, "terminal::ScrollToBottom")]),
+    line("Move and select with the keys of vi", &[(TERMINAL, "terminal::ToggleViMode")]),
+    gesture("Open the link or file", "in the terminal", &["cmd-click"]),
+];
+
+const COMMAND_LINE: &[Line] = &[
+    line("Search the earlier commands", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-r\"")]),
+    line("New line without running the command", &[(TERMINAL, "terminal::SendText \"\\u001b\\r\"")]),
+    line("Paste as plain text", &[(TERMINAL, "terminal::PasteText")]),
     line("Delete the whole command", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-u\"")]),
     line("Delete to the end of the command", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-k\"")]),
     line("Go to the start of the command", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-a\"")]),
@@ -575,14 +610,13 @@ const IN_TERMINAL: &[Line] = &[
     line("Go forward a word", &[(TERMINAL, "terminal::SendText \"\\u001bf\"")]),
     line("Delete the word before the caret", &[(TERMINAL, "terminal::SendKeystroke \"ctrl-w\"")]),
     line("Delete the word after the caret", &[(TERMINAL, "terminal::SendText \"\\u001bd\"")]),
-    line("Move and select with the keys of vi", &[(TERMINAL, "terminal::ToggleViMode")]),
-    gesture("Open the link or file", "in the terminal", &["cmd-click"]),
 ];
 
 const DATABASE: &[Line] =
     &[line("Run the statement at the caret, or the selection", &[(DB_CONSOLE, "database::RunStatement")])];
 
 const PREVIEWS: &[Line] = &[
+    line("Open the Markdown or SVG preview", &[(EDITOR, "preview::OpenPreview")]),
     line("Larger", &[(IMAGE, "image_viewer::ZoomIn")]),
     line("Smaller", &[(IMAGE, "image_viewer::ZoomOut")]),
     line("Real size", &[(IMAGE, "image_viewer::ResetZoom")]),
@@ -608,6 +642,15 @@ const BASICS: &[Line] = &[
         .at("in the terminal and Markdown previews"),
     line("Paste", &[(EDITOR, "editor::Paste"), (TERMINAL, "terminal::Paste")]).at(""),
     line("Select all", &[(EDITOR, "editor::SelectAll"), (TERMINAL, "editor::SelectAll")]).at(""),
+    line("Start a new line", &[(TEXT_FIELD, "editor::Newline"), (TEXT_FIELD, "editor::NewlineBelow")]),
+    line(
+        "Emoji and symbols",
+        &[(EDITOR, "editor::ShowCharacterPalette"), (TERMINAL, "terminal::ShowCharacterPalette")],
+    )
+    .at(""),
+];
+
+const MOVE: &[Line] = &[
     line("Go to the start of the line", &[(EDITOR, "editor::MoveToBeginningOfLine")]),
     line("Go to the end of the line", &[(EDITOR, "editor::MoveToEndOfLine")]),
     line("Go to the start of the file", &[(EDITOR, "editor::MoveToBeginning")]),
@@ -620,10 +663,11 @@ const BASICS: &[Line] = &[
     line("Go to the end of the paragraph", &[(EDITOR, "editor::MoveToEndOfParagraph")]),
     line("Go a page up", &[(EDITOR, "editor::MovePageUp")]),
     line("Go a page down", &[(EDITOR, "editor::MovePageDown")]),
-    line("Scroll a page up", &[(EDITOR, "editor::PageUp")]),
-    line("Scroll a page down", &[(EDITOR, "editor::PageDown")]),
-    line("Scroll a line up", &[(EDITOR, "editor::LineUp")]),
-    line("Scroll a line down", &[(EDITOR, "editor::LineDown")]),
+    line("Go to the start of this piece of code, then of the one above", &[(EXCERPTS, "editor::MoveToStartOfExcerpt")]),
+    line("Go to the next piece of code", &[(EXCERPTS, "editor::MoveToStartOfNextExcerpt")]),
+];
+
+const SELECT_BY: &[Line] = &[
     line("Select to the start of the line", &[(EDITOR, "editor::SelectToBeginningOfLine")]),
     line("Select to the end of the line", &[(EDITOR, "editor::SelectToEndOfLine")]),
     line("Select a word back", &[(EDITOR, "editor::SelectToPreviousWordStart")]),
@@ -632,41 +676,37 @@ const BASICS: &[Line] = &[
     line("Select forward a part of a camelCase word", &[(EDITOR, "editor::SelectToNextSubwordEnd")]),
     line("Select a page up", &[(EDITOR, "editor::SelectPageUp")]),
     line("Select a page down", &[(EDITOR, "editor::SelectPageDown")]),
-    line("Go to the start of this piece of code, then of the one above", &[(EXCERPTS, "editor::MoveToStartOfExcerpt")]),
-    line("Go to the next piece of code", &[(EXCERPTS, "editor::MoveToStartOfNextExcerpt")]),
     line("Select to the start of this piece of code", &[(EXCERPTS, "editor::SelectToStartOfExcerpt")]),
     line("Select to the next piece of code", &[(EXCERPTS, "editor::SelectToStartOfNextExcerpt")]),
-    line("Start a new line", &[(TEXT_FIELD, "editor::Newline"), (TEXT_FIELD, "editor::NewlineBelow")]),
-    line(
-        "Emoji and symbols",
-        &[(EDITOR, "editor::ShowCharacterPalette"), (TERMINAL, "terminal::ShowCharacterPalette")],
-    )
-    .at(""),
-    line("Close the window", &[(ANY, "workspace::CloseWindow")]),
-    line("Put the window into the Dock", &[(ANY, "intellied::Minimize")]),
-    line("Hide intelliED", &[(ANY, "intellied::Hide")]),
-    line("Hide the other apps", &[(ANY, "intellied::HideOthers")]),
-    line("Quit", &[(ANY, "intellied::Quit")]),
 ];
 
 /// The groups in the order of the cheatsheet.
 const GROUPS: &[(&str, &[Line])] = &[
-    ("Find and navigate", FIND),
-    ("Edit", EDIT),
-    ("Select and several carets", SELECT),
-    ("Java and other code", CODE_HELP),
-    ("Git and commit", GIT),
-    ("Windows, tabs and panels", WINDOWS),
+    ("Find and open", FIND),
+    ("Go to code", GO_TO),
+    ("Edit text", EDIT),
+    ("Select and add carets", SELECT),
+    ("Fold and scroll", FOLD),
+    ("Code help", CODE_HELP),
+    ("Git: commit", COMMIT),
+    ("Git: changed lines", CHANGED_LINES),
+    ("Git: log", LOG),
+    ("Git: branches, worktrees", BRANCHES_AND_WORKTREES),
+    ("Git: stashes", IN_STASHES),
+    ("Tabs and panes", TABS),
+    ("Window and app", WINDOW),
+    ("Panels", PANELS),
     ("Project panel", PROJECT),
-    ("While finding and replacing", SEARCHING),
-    ("In pop-up lists", LISTS),
+    ("While finding", SEARCHING),
+    ("Pop-up lists", LISTS),
     ("Terminal", IN_TERMINAL),
+    ("Terminal: type a command", COMMAND_LINE),
     ("Database", DATABASE),
     ("Images and previews", PREVIEWS),
-    (BASICS_NAME, BASICS),
+    ("Save, copy and undo", BASICS),
+    ("Move the caret", MOVE),
+    ("Select by word, line, page", SELECT_BY),
 ];
-
-const BASICS_NAME: &str = "Basics: save, copy, move the caret";
 
 impl Line {
     /// How exactly the line names the binding: with the input, without it, or not at all.
@@ -721,7 +761,6 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
         .iter()
         .map(|(name, lines)| ShortcutGroup {
             name,
-            is_basic: *name == BASICS_NAME,
             shortcuts: lines
                 .iter()
                 .map(|line| Shortcut {
@@ -861,6 +900,16 @@ mod tests {
             .map(describe)
             .collect();
         assert!(twice.is_empty(), "two lines for:\n{}", twice.join("\n"));
+    }
+
+    #[test]
+    fn test_groups_are_short_enough_to_scan() {
+        let mut names = Vec::new();
+        for group in shortcut_groups() {
+            assert!(group.shortcuts.len() <= 22, "split the group {}", group.name);
+            assert!(!names.contains(&group.name), "two groups are called {}", group.name);
+            names.push(group.name);
+        }
     }
 
     #[test]
