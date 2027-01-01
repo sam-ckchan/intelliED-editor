@@ -159,22 +159,7 @@ pub fn app_menus() -> Vec<Menu> {
         Menu {
             name: "Keymap".into(),
             disabled: false,
-            items: vec![
-                MenuItem::action("Show All Shortcuts", ShowAllShortcuts),
-                MenuItem::separator(),
-                MenuItem::action("Open File by Name", workspace::ToggleFileFinder::default()),
-                MenuItem::action("Switch to Recent Tab", tab_switcher::Toggle::default()),
-                MenuItem::action("Find in All Files", workspace::DeploySearch::default()),
-                MenuItem::action("Find and Run Any Command", command_palette::Toggle),
-                MenuItem::separator(),
-                MenuItem::action("Go to Declaration or Usages", actions::GoToDefinition::default()),
-                MenuItem::action("Show All Usages", actions::FindAllReferences::default()),
-                MenuItem::action("Show Fixes and Refactorings", actions::ToggleCodeActions::default()),
-                MenuItem::action("Rename Everywhere", actions::Rename),
-                MenuItem::action("Reformat Code", actions::Format),
-                MenuItem::separator(),
-                MenuItem::action("Open Commit Panel", git_panel::ToggleFocus),
-            ],
+            items: vec![MenuItem::action("Show All Shortcuts", ShowAllShortcuts)],
         },
     ]
 }
@@ -188,9 +173,10 @@ mod tests {
         let menus = app_menus();
         let names = menus.iter().map(|menu| menu.name.as_ref()).collect::<Vec<_>>();
         assert!(names.ends_with(&["Window", "Keymap"]), "{names:?}");
-        let Some(MenuItem::Action { name, .. }) = menus.last().and_then(|menu| menu.items.first()) else {
-            panic!("the Keymap menu has no entry");
+        // With a single entry, a click opens the list instead of a menu.
+        let [MenuItem::Action { action, .. }] = menus[menus.len() - 1].items.as_slice() else {
+            panic!("the Keymap menu has more than one entry");
         };
-        assert_eq!(name.as_ref(), "Show All Shortcuts");
+        assert!(action.partial_eq(&ShowAllShortcuts));
     }
 }

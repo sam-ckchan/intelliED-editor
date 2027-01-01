@@ -187,6 +187,8 @@ migrator, or Vim/Helix mode.
 - Keymap (right of Window in the menu bar, no shortcut of its own) lists what every shortcut does: one plain line, where
   it works, and the keys as macOS shows them. It is read only and closes with Escape or a second call. Mouse gestures and
   double Shift are in the list too. It is also in Find Action.
+  - A click opens the list, not a menu: a menu in the menu bar with a single action does it on mouse down. Moving along
+    the open menu bar, or the keyboard, only opens the menu with that one entry, so the list never opens by accident.
   - Groups are short enough to scan (a test sets the limit). A column on the left names them with their number of
     shortcuts, marks the one at the top of the list and jumps to a group on a click. The header of the group stays at the
     top while its rows scroll.

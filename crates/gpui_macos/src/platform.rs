@@ -61,6 +61,7 @@ use objc2::runtime::Sel;
 use objc2::sel;
 use objc2_app_kit::NSApplication;
 use objc2_app_kit::NSEventModifierFlags;
+use objc2_app_kit::NSEventType;
 use objc2_app_kit::NSModalResponse;
 use objc2_app_kit::NSModalResponseOK;
 use objc2_app_kit::NSOpenPanel;
@@ -1272,8 +1273,47 @@ fn validate_menu_item(this: &AnyObject, item: id) -> bool {
     }
 }
 
-fn menu_will_open(this: &AnyObject, _: id) {
+/// The only item of a menu in the menu bar, if it is an action.
+unsafe fn single_action(menu: id) -> Option<id> {
     unsafe {
+        let app: id = msg_send![GPUIApplication::class(), sharedApplication];
+        let main_menu: id = msg_send![app, mainMenu];
+        let parent: id = msg_send![menu, supermenu];
+        let count: NSInteger = msg_send![menu, numberOfItems];
+        if main_menu == nil || parent != main_menu || count != 1 {
+            return None;
+        }
+        let item: id = msg_send![menu, itemAtIndex: 0 as NSInteger];
+        let action: Option<Sel> = msg_send![item, action];
+        (action == Some(sel!(handleGPUIMenuItem:))).then_some(item)
+    }
+}
+
+/// A click on a menu with a single action does it at once. The menu still opens when the pointer moves along the open
+/// menu bar, or from the keyboard, where nobody has chosen it yet.
+unsafe fn skip_menu_with_single_action(this: &AnyObject, menu: id) {
+    unsafe {
+        let app: id = msg_send![GPUIApplication::class(), sharedApplication];
+        let event: id = msg_send![app, currentEvent];
+        if event == nil {
+            return;
+        }
+        let event_type: NSEventType = msg_send![event, type];
+        if event_type != NSEventType::LeftMouseDown {
+            return;
+        }
+        if let Some(item) = single_action(menu) {
+            let _: () = msg_send![menu, cancelTrackingWithoutAnimation];
+            // After the menu bar has let go of the mouse.
+            let _: () =
+                msg_send![this, performSelector: sel!(handleGPUIMenuItem:), withObject: item, afterDelay: 0.0f64];
+        }
+    }
+}
+
+fn menu_will_open(this: &AnyObject, menu: id) {
+    unsafe {
+        skip_menu_with_single_action(this, menu);
         let platform = get_mac_platform(this);
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.will_open_menu.take() {

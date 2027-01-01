@@ -8,7 +8,7 @@ pub struct Menu {
     /// The name of the menu.
     pub name: SharedString,
 
-    /// The items in the menu.
+    /// The items in the menu. In the menu bar, a click on a menu with a single action does it without opening the menu.
     pub items: Vec<MenuItem>,
 
     /// Whether this menu is disabled.
