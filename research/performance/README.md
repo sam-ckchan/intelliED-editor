@@ -13,7 +13,10 @@ file, so numbers can be compared. Rules that come out of one go in `spec/`.
   measured.
 - **Very large files:** 5 to 10 MB for each MB of an open file, twice that while its diff is open. Given back when it is
   closed.
+- **Big project searches:** 140 KB for a small file with a match, 330 for a large one, so hundreds of MB for a word that is
+  everywhere. Given back when the tab is closed, not when its files are folded.
 - **Normal size:** 250 to 400 MB with one 4K window in use, about 130 MB more for each further window.
+  With the savings 180 to 320 MB on the built-in screen; not measured on a 4K screen yet.
 - **Decided:** idle windows give back the pictures they don't show, and files over 5 MB aren't compared with Git in the
   editor. The other savings that were looked at are skipped.
 

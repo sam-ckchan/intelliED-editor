@@ -160,10 +160,24 @@
 <p>Scrolling costs about the same processor time as before. The window you type in saves less, because its blinking caret needs two
 pictures.</p>
 
+<h2>The new version in daily use</h2>
+<p>Both versions on the built-in screen, on the same day. The 4K figures above belong to the other screen and don't compare with these.</p>
+<table>
+  <tr><th>Version and state, built-in screen</th><th>Memory</th></tr>
+  <tr><td>Old version, 10 minutes after the wake</td><td class="num">423 MB</td></tr>
+  <tr><td>Old version, in use</td><td class="num">408 MB</td></tr>
+  <tr><td>New version, 10 minutes nearly idle</td><td class="num">248 to 251 MB</td></tr>
+  <tr><td>New version, with a search of 4,604 results open</td><td class="num">658 to 736 MB</td></tr>
+  <tr><td>New version, in use after that</td><td class="num">179 to 322 MB</td></tr>
+</table>
+<p>The new process was younger and had fewer things loaded, so the difference is not all from the savings.</p>
+<p><b>A big project search is the largest single cost.</b> Every file with a match stays open in full, together with Git's version of it:
+about 140 KB for a small file and 330 KB for a large one. Closing the tab gives it back, folding its files doesn't.</p>
+
 <div class="card warn">
   <h3 style="margin-top:0">Still open</h3>
   <ul style="margin-bottom:0">
-    <li><b>The savings in daily use.</b> The new version runs since 2027-01-01 and is being measured on the built-in screen.</li>
+    <li><b>The exact share of the savings in daily use.</b> The old and the new process had not loaded the same things.</li>
     <li><b>The external 4K monitor.</b> What connecting it again does, and how much the new version uses on it.</li>
     <li><b>What made up the 200 MB of data</b> in the process with 552 MB. It can't be found out any more.</li>
   </ul>
