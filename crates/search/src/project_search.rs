@@ -413,6 +413,8 @@ pub struct ProjectSearchView {
     included_opened_only: bool,
     debounced_search: Option<Task<()>>,
     last_search_signature: Option<SearchSignature>,
+    /// Someone went back to the query, or changed it, after Enter: results that come in later leave the focus there.
+    returned_to_query: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -601,6 +603,11 @@ impl ProjectSearch {
         }));
         cx.notify();
     }
+}
+
+/// Whether the first results of a search take the focus. Else what is typed next would replace the first match.
+fn goes_to_results(phase: SearchPhase, in_query: bool, returned_to_query: bool) -> bool {
+    phase == SearchPhase::Confirmed && in_query && !returned_to_query
 }
 
 /// Drain a search result stream into the project search's multibuffer.
@@ -1347,6 +1354,9 @@ impl ProjectSearchView {
         });
         // Subscribe to query_editor in order to reraise editor events for workspace item activation purposes
         subscriptions.push(cx.subscribe_in(&query_editor, window, |this, _, event: &EditorEvent, window, cx| {
+            if matches!(event, EditorEvent::Edited { .. } | EditorEvent::SelectionsChanged { local: true }) {
+                this.returned_to_query = true;
+            }
             if let EditorEvent::Edited { .. } = event
                 && !this.is_dirty(cx)
             {
@@ -1461,6 +1471,7 @@ impl ProjectSearchView {
             included_opened_only: false,
             debounced_search: None,
             last_search_signature: None,
+            returned_to_query: false,
             _subscriptions: subscriptions,
         };
 
@@ -1937,7 +1948,8 @@ impl ProjectSearchView {
         }
     }
 
-    fn focus_query_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_query_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.returned_to_query = true;
         self.query_editor.update(cx, |query_editor, cx| {
             query_editor.select_all(&SelectAll, window, cx);
         });
@@ -2053,7 +2065,8 @@ impl ProjectSearchView {
                         });
                         editor.scroll(Point::default(), window, cx);
                     });
-                    if phase == SearchPhase::Confirmed && self.query_editor.focus_handle(cx).is_focused(window) {
+                    let in_query = self.query_editor.focus_handle(cx).is_focused(window);
+                    if goes_to_results(phase, in_query, self.returned_to_query) {
                         self.focus_results_editor(window, cx);
                     }
                 }
@@ -2239,6 +2252,7 @@ impl ProjectSearchBar {
                     return;
                 }
                 search_view.debounced_search = None;
+                search_view.returned_to_query = false;
                 if search_view.is_dirty(cx) {
                     search_view.prompt_to_save_if_dirty_then_search(window, cx).detach_and_log_err(cx);
                 } else {
@@ -2916,5 +2930,18 @@ fn is_buffer_stale(workspace: Option<&Entity<Workspace>>, buffer: &Entity<Buffer
         })
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_results_take_the_focus_only_if_nobody_went_back_to_the_query() {
+        assert!(goes_to_results(SearchPhase::Confirmed, true, false));
+        assert!(!goes_to_results(SearchPhase::Confirmed, true, true));
+        assert!(!goes_to_results(SearchPhase::Confirmed, false, false));
+        assert!(!goes_to_results(SearchPhase::Typing, true, false));
     }
 }

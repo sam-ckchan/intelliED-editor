@@ -74,6 +74,8 @@
   - Search: starts with no options set, searches as you type, wraps around,
     no smartcase, and the status bar search button is always shown. Search
     seeds its query from the word under the cursor.
+  - Enter in project search goes to the first match once there are results, unless the query was changed or
+    `cmd-shift-f` was pressed in the meantime: a key typed then would replace the match, in the file.
   - Navigation: go to definition shows the usages when it finds nothing else
     than the name itself, and centers the target. Results open in a multibuffer
     unless the action asks for the picker (`open_results_in`).
