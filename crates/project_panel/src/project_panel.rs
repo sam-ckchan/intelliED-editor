@@ -172,6 +172,7 @@ use util::paths::PathExt;
 use util::paths::compare_paths;
 use util::rel_path::RelPath;
 use util::rel_path::RelPathBuf;
+use workspace::DeploySearch;
 use workspace::DraggedSelection;
 use workspace::OpenInTerminal;
 use workspace::OpenOptions;
@@ -199,6 +200,50 @@ const DEFAULT_WIDTH: Pixels = px(360.);
 const INDENT_SIZE: Pixels = px(20.);
 const TITLE_TOOLTIP_DELAY: Duration = Duration::from_millis(1500);
 const NEW_ENTRY_ID: ProjectEntryId = ProjectEntryId::MAX;
+/// What a search from the panel finds selected.
+enum Selected {
+    File,
+    Project,
+    /// As the search's include field needs it.
+    Folder(String),
+    Library,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SearchScope {
+    Project,
+    Folders(String),
+    Libraries,
+}
+
+/// The path alone would also match folders of that name deeper in the project.
+fn folder_glob(path: &str) -> String {
+    let mut glob = String::new();
+    for character in path.chars() {
+        if "\\*?[]{},".contains(character) {
+            glob.push('\\');
+        }
+        glob.push(character);
+    }
+    glob + "/**"
+}
+
+/// A library among the selected folders would be left out without a word, so it stops the search.
+fn search_scope(selected: Vec<Selected>) -> SearchScope {
+    if selected.iter().any(|it| matches!(it, Selected::Library)) {
+        return SearchScope::Libraries;
+    }
+    if selected.iter().any(|it| matches!(it, Selected::Project)) {
+        return SearchScope::Project;
+    }
+    let folders = selected.into_iter().filter_map(|it| match it {
+        Selected::Folder(folder) => Some(folder),
+        _ => None,
+    });
+    let folders = folders.collect::<Vec<_>>().join(", ");
+    if folders.is_empty() { SearchScope::Project } else { SearchScope::Folders(folders) }
+}
+
 /// The "External Libraries" group row is a one-entry section with ids that no
 /// worktree uses, so row indexing, selection and scrolling treat it like any other row.
 const LIBRARIES_WORKTREE_ID: WorktreeId = WorktreeId::from_usize(usize::MAX);
@@ -3358,28 +3403,71 @@ impl ProjectPanel {
     }
 
     pub fn new_search_in_directory(&mut self, _: &NewSearchInDirectory, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((worktree, entry)) = self.selected_sub_entry(cx) {
-            let dir_path = if entry.is_dir() {
-                entry.path.clone()
-            } else {
-                // entry is a file, use its parent directory
-                match entry.path.parent() {
-                    Some(parent) => Arc::from(parent),
-                    None => {
-                        // File at root, open search with empty filter
-                        window.dispatch_action(Box::new(search_actions::NewSearchInDirectory::default()), cx);
-                        return;
-                    }
-                }
-            };
-
-            let include_root = self.project.read(cx).visible_worktrees(cx).count() > 1;
-            let dir_path =
-                if include_root { worktree.read(cx).root_name().join(&dir_path) } else { dir_path.to_rel_path_buf() };
-
-            let directory = dir_path.display().to_string();
-            window.dispatch_action(Box::new(search_actions::NewSearchInDirectory { directory }), cx);
+        let Some((worktree, entry)) = self.selected_sub_entry(cx) else {
+            return;
+        };
+        if worktree.read(cx).library_name().is_some() {
+            self.show_libraries_not_searched(cx);
+            return;
         }
+        let folder = if entry.is_dir() { Some(&*entry.path) } else { entry.path.parent() };
+        // All of the project for a file at its top.
+        let folder =
+            folder.filter(|folder| !folder.is_empty() || self.project.read(cx).visible_worktrees(cx).count() > 1);
+        let directory = folder.map(|folder| self.search_filter(&worktree, folder, cx)).unwrap_or_default();
+        window.dispatch_action(Box::new(search_actions::NewSearchInDirectory { directory }), cx);
+    }
+
+    /// Searches, or replaces, in the selected folders. With anything else selected, in the whole project.
+    fn search_in_selection(&mut self, action: &DeploySearch, window: &mut Window, cx: &mut Context<Self>) {
+        // It is on its way to the workspace.
+        if action.included_files.is_some() {
+            cx.propagate();
+            return;
+        }
+        let project = self.project.read(cx);
+        let has_several_roots = project.visible_worktrees(cx).count() > 1;
+        let selected = self.effective_entries().into_iter().filter_map(|selected| {
+            if selected.entry_id == LIBRARIES_ENTRY_ID {
+                return Some(Selected::Library);
+            }
+            let worktree = project.worktree_for_id(selected.worktree_id, cx)?;
+            let entry = worktree.read(cx).entry_for_id(selected.entry_id)?;
+            Some(if entry.is_file() {
+                Selected::File
+            } else if worktree.read(cx).library_name().is_some() {
+                Selected::Library
+            } else if entry.path.is_empty() && !has_several_roots {
+                Selected::Project
+            } else {
+                Selected::Folder(self.search_filter(&worktree, &entry.path, cx))
+            })
+        });
+        match search_scope(selected.collect()) {
+            SearchScope::Project => cx.propagate(),
+            SearchScope::Folders(folders) => {
+                let action = DeploySearch { included_files: Some(folders), ..action.clone() };
+                window.dispatch_action(Box::new(action), cx);
+            }
+            SearchScope::Libraries => self.show_libraries_not_searched(cx),
+        }
+    }
+
+    /// What the search's include field needs for a folder.
+    fn search_filter(&self, worktree: &Entity<Worktree>, folder: &RelPath, cx: &App) -> String {
+        let has_several_roots = self.project.read(cx).visible_worktrees(cx).count() > 1;
+        let path =
+            if has_several_roots { worktree.read(cx).root_name().join(folder) } else { folder.to_rel_path_buf() };
+        folder_glob(path.display())
+    }
+
+    fn show_libraries_not_searched(&self, cx: &mut Context<Self>) {
+        let message = "External Libraries can't be searched. Select a folder of the project";
+        let toast = StatusToast::new(message, cx, |this, _| this);
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace.update(cx, |workspace, cx| workspace.toggle_status_toast(toast, cx)).log_err();
+        });
     }
 
     fn move_worktree_root(&self, entry_to_move: ProjectEntryId, destination: ProjectEntryId, cx: &mut Context<Self>) {
@@ -6041,6 +6129,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::copy_path))
                 .on_action(cx.listener(Self::copy_relative_path))
                 .on_action(cx.listener(Self::new_search_in_directory))
+                .on_action(cx.listener(Self::search_in_selection))
                 .on_action(cx.listener(Self::unfold_directory))
                 .on_action(cx.listener(Self::fold_directory))
                 .on_action(cx.listener(Self::remove_from_project))
@@ -6604,16 +6693,46 @@ mod tests {
     use super::GitSummary;
     use super::ProjectEntryId;
     use super::RelPath;
+    use super::SearchScope;
+    use super::Selected;
     use super::context_menu_placement;
+    use super::folder_glob;
     use super::last_entry_in_subtree;
     use super::libraries_header_entry;
     use super::main_project_label;
     use super::par_sort_worktree_entries;
     use super::point;
     use super::px;
+    use super::search_scope;
     use super::size;
     use super::sort_worktree_entries;
     use super::strongest_diagnostic_severity;
+
+    #[test]
+    fn test_folder_glob_matches_only_that_folder() {
+        let matches = |folder: &str, file: &str| {
+            let file = RelPath::new(std::path::Path::new(file)).unwrap().into_arc();
+            util::paths::PathMatcher::new([folder_glob(folder)]).unwrap().is_match(&*file)
+        };
+        assert_eq!(folder_glob("a/src"), "a/src/**");
+        let root = RelPath::new(std::path::Path::new("root")).unwrap().join(RelPath::empty());
+        assert_eq!(folder_glob(root.display()), "root/**");
+        assert!(matches("src", "src/b/C.java"));
+        assert!(!matches("src", "module/src/C.java"));
+        assert!(!matches("src", "src2/C.java"));
+        assert!(matches("app/[id]", "app/[id]/page.tsx") && !matches("app/[id]", "app/i/page.tsx"));
+    }
+
+    #[test]
+    fn test_search_scope() {
+        let folder = |name: &str| Selected::Folder(name.to_string());
+        assert_eq!(search_scope(vec![]), SearchScope::Project);
+        assert_eq!(search_scope(vec![Selected::File]), SearchScope::Project);
+        assert_eq!(search_scope(vec![folder("a/b")]), SearchScope::Folders("a/b".into()));
+        assert_eq!(search_scope(vec![folder("a"), Selected::File, folder("c")]), SearchScope::Folders("a, c".into()));
+        assert_eq!(search_scope(vec![folder("a"), Selected::Project]), SearchScope::Project);
+        assert_eq!(search_scope(vec![folder("a"), Selected::Library]), SearchScope::Libraries);
+    }
 
     #[test]
     fn test_main_project_label() {

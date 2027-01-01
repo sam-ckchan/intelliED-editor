@@ -76,6 +76,12 @@
     seeds its query from the word under the cursor.
   - Enter in project search goes to the first match once there are results, unless the query was changed or
     `cmd-shift-f` was pressed in the meantime: a key typed then would replace the match, in the file.
+  - `cmd-shift-f` and `cmd-shift-r` in the Project panel search the selected folders, like Find in Folder
+    (`cmd-alt-shift-f`, always a new tab): they are in the include field, as `folder/**`, since a plain path would match
+    at any depth. A selected file or the project itself searches everything. Libraries can't be searched; that is said.
+    Pressed elsewhere, the shortcuts take a folder's filter out again and put back what was there; a typed filter
+    stays. Only `cmd-shift-r` inside of the search tab keeps the folder, so that it replaces in what is shown. A filter
+    only works while the filter row is shown.
   - Navigation: go to definition shows the usages when it finds nothing else
     than the name itself, and centers the target. Results open in a multibuffer
     unless the action asks for the picker (`open_results_in`).

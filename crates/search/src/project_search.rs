@@ -204,6 +204,9 @@ pub fn init(cx: &mut App) {
             search_bar.focus_search(window, cx);
         });
         register_workspace_action(workspace, move |search_bar, _: &FocusSearch, window, cx| {
+            if let Some(search) = &search_bar.active_project_search {
+                search.update(cx, |search, cx| search.leave_folder(window, cx));
+            }
             search_bar.focus_search(window, cx);
         });
         register_workspace_action(workspace, move |search_bar, _: &ToggleFilters, window, cx| {
@@ -415,7 +418,31 @@ pub struct ProjectSearchView {
     last_search_signature: Option<SearchSignature>,
     /// Someone went back to the query, or changed it, after Enter: results that come in later leave the focus there.
     returned_to_query: bool,
+    folder_filter: Option<FolderFilter>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// An include filter that came from a folder in the Project panel, and what was there before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderFilter {
+    text: String,
+    before: String,
+    was_enabled: bool,
+}
+
+impl FolderFilter {
+    /// The filter for another folder. `current` is what the include field has now.
+    fn next(last: Option<Self>, text: String, current: String, is_enabled: bool) -> Self {
+        match last.filter(|last| last.text == current) {
+            Some(last) => Self { text, ..last },
+            None => Self { text, before: current, was_enabled: is_enabled },
+        }
+    }
+
+    /// What to put back into the include field, unless someone changed the filter since.
+    fn restored(self, current: &str) -> Option<(String, bool)> {
+        (self.text == current).then_some((self.before, self.was_enabled))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1472,6 +1499,7 @@ impl ProjectSearchView {
             debounced_search: None,
             last_search_signature: None,
             returned_to_query: false,
+            folder_filter: None,
             _subscriptions: subscriptions,
         };
 
@@ -1492,10 +1520,33 @@ impl ProjectSearchView {
         let search = cx.new(|cx| ProjectSearchView::new(weak_workspace, entity, window, cx, None));
         workspace.add_item_to_active_pane(Box::new(search.clone()), None, true, window, cx);
         search.update(cx, |search, cx| {
-            search.included_files_editor.update(cx, |editor, cx| editor.set_text(filter_str, window, cx));
+            if !filter_str.is_empty() {
+                search.filter_by_folder(filter_str, window, cx);
+            }
             search.filters_enabled = true;
             search.focus_query_editor(window, cx)
         });
+    }
+
+    fn filter_by_folder(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.included_files_editor.read(cx).text(cx);
+        let last = self.folder_filter.take();
+        self.folder_filter = Some(FolderFilter::next(last, folder.clone(), current, self.filters_enabled));
+        self.filters_enabled = true;
+        self.included_files_editor.update(cx, |editor, cx| editor.set_text(folder, window, cx));
+    }
+
+    /// A search of the whole project after one in a folder. A filter that was typed stays.
+    fn leave_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.included_files_editor.read(cx).text(cx);
+        let restored = self.folder_filter.take().and_then(|filter| filter.restored(&current));
+        let Some((before, was_enabled)) = restored else {
+            return;
+        };
+        self.included_files_editor.update(cx, |editor, cx| editor.set_text(before, window, cx));
+        // The search on a changed filter needs it enabled, and one that is in use stays in view.
+        self.filters_enabled = was_enabled || !self.excluded_files_editor.read(cx).is_empty(cx);
+        self.schedule_search_on_type(cx);
     }
 
     /// Re-activate the most recently activated search in this pane or the most recent if it has been closed.
@@ -1515,7 +1566,7 @@ impl ProjectSearchView {
         if let Some(search_view) = workspace.active_item(cx).and_then(|item| item.downcast::<ProjectSearchView>()) {
             let new_query = search_view.update(cx, |search_view, cx| {
                 let open_buffers =
-                    if search_view.included_opened_only { Some(search_view.open_buffers(cx, workspace)) } else { None };
+                    if search_view.is_opened_only() { Some(search_view.open_buffers(cx, workspace)) } else { None };
                 let new_query = search_view.build_search_query(cx, open_buffers);
                 if new_query.is_some()
                     && let Some(old_query) = search_view.entity.read(cx).active_query.clone()
@@ -1573,6 +1624,12 @@ impl ProjectSearchView {
             if query.is_empty() { None } else { Some(QuerySeed::Text(query)) }
         });
 
+        // It adds the replacement to the search in view, whose scope can be seen.
+        let is_replacing_here = action.replace_enabled
+            && existing.as_ref().is_some_and(|existing| {
+                workspace.active_item(cx).is_some_and(|item| item.item_id() == existing.entity_id())
+                    && workspace.active_pane().focus_handle(cx).contains_focused(window, cx)
+            });
         let search = if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
             existing
@@ -1612,9 +1669,10 @@ impl ProjectSearchView {
                 let query = query_seed.into_query(search.search_options);
                 search.set_query(&query, window, cx);
             }
-            if let Some(included_files) = action.included_files.as_deref() {
-                search.included_files_editor.update(cx, |editor, cx| editor.set_text(included_files, window, cx));
-                search.filters_enabled = true;
+            match &action.included_files {
+                Some(folders) => search.filter_by_folder(folders.clone(), window, cx),
+                None if is_replacing_here => {}
+                None => search.leave_folder(window, cx),
             }
             if let Some(excluded_files) = action.excluded_files.as_deref() {
                 search.excluded_files_editor.update(cx, |editor, cx| editor.set_text(excluded_files, window, cx));
@@ -1757,8 +1815,13 @@ impl ProjectSearchView {
         self.search_signature_for(open_buffers.as_deref(), cx)
     }
 
+    /// Like the other filters, it counts only while the filters are in view.
+    const fn is_opened_only(&self) -> bool {
+        self.filters_enabled && self.included_opened_only
+    }
+
     fn open_buffers_for_search(&self, cx: &App) -> Option<Vec<Entity<Buffer>>> {
-        self.included_opened_only
+        self.is_opened_only()
             .then(|| self.workspace.read_with(cx, |workspace, cx| self.open_buffers(cx, workspace)).unwrap_or_default())
     }
 
@@ -1777,8 +1840,8 @@ impl ProjectSearchView {
             },
             options: self.search_options,
             filters_enabled: self.filters_enabled,
-            included_opened_only: self.included_opened_only,
-            opened_buffers: self.included_opened_only.then(|| {
+            included_opened_only: self.is_opened_only(),
+            opened_buffers: self.is_opened_only().then(|| {
                 let mut buffer_ids =
                     open_buffers.unwrap_or_default().iter().map(|buffer| buffer.entity_id()).collect::<Vec<_>>();
                 buffer_ids.sort_unstable();
@@ -2953,5 +3016,17 @@ mod tests {
         assert!(!goes_to_results(SearchPhase::Confirmed, true, true));
         assert!(!goes_to_results(SearchPhase::Confirmed, false, false));
         assert!(!goes_to_results(SearchPhase::Typing, true, false));
+    }
+
+    #[test]
+    fn test_a_folder_filter_goes_and_a_typed_one_stays() {
+        let folder = |last, text: &str, current: &str| FolderFilter::next(last, text.into(), current.into(), false);
+        let first = folder(None, "src", "*.java");
+        // The typed filter comes back, also after a second folder.
+        let second = folder(Some(first.clone()), "test", "src");
+        assert_eq!(second.restored("test"), Some(("*.java".to_string(), false)));
+        assert_eq!(first.clone().restored("src, docs"), None);
+        // Changed in between, the changed one is what was typed.
+        assert_eq!(folder(Some(first), "test", "src, docs").before, "src, docs");
     }
 }
