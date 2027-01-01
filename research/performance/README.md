@@ -8,8 +8,9 @@ file, so numbers can be compared. Rules that come out of one go in `spec/`.
 - **What uses memory:** the window pictures first (about 95 MB for each window on a 4K screen, plus about 32 MB while a
   Git graph is shown), then the data of the open projects, then freed memory that macOS' allocator keeps for a while.
 - **Leaks:** none found so far. Opening, using and closing everything again levels off.
-- **Idle:** 0 to 5 MB for each hour awake, freed memory that is kept and not more data. What sleep and wake add is still
-  being measured.
+- **Idle:** 0 to 5 MB for each hour awake, freed memory that is kept and not more data.
+- **Sleep and wake:** nothing that stays. Without the external displays the app uses less. Connecting them again is not
+  measured.
 - **Very large files:** 5 to 10 MB for each MB of an open file, twice that while its diff is open. Given back when it is
   closed.
 - **Normal size:** 250 to 400 MB with one 4K window in use, about 130 MB more for each further window.
