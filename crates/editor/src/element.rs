@@ -210,6 +210,7 @@ use crate::hover_popover::MIN_POPOVER_CHARACTER_WIDTH;
 use crate::hover_popover::MIN_POPOVER_LINE_HEIGHT;
 use crate::hover_popover::POPOVER_RIGHT_OFFSET;
 use crate::hover_popover::{self};
+use crate::lock::register_locked_actions;
 use crate::scroll::ActiveScrollbarState;
 use crate::scroll::ScrollOffset;
 use crate::scroll::ScrollPixelOffset;
@@ -726,7 +727,9 @@ impl EditorElement {
                 }
             });
         }
-        if !editor.read(cx).read_only(cx) {
+        if editor.read(cx).is_locked() {
+            register_locked_actions(editor, window);
+        } else if !editor.read(cx).read_only(cx) {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
@@ -5773,7 +5776,7 @@ impl Element for EditorElement {
             window.with_text_style(Some(text_style), |window| {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let (mut snapshot, is_read_only) =
-                        self.editor.update(cx, |editor, cx| (editor.snapshot(window, cx), editor.read_only(cx)));
+                        self.editor.update(cx, |editor, cx| (editor.snapshot(window, cx), editor.is_view_only(cx)));
                     let style = &self.style;
 
                     let rem_size = window.rem_size();

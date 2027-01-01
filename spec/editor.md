@@ -75,7 +75,11 @@
     no smartcase, and the status bar search button is always shown. Search
     seeds its query from the word under the cursor.
   - Enter in project search goes to the first match once there are results, unless the query was changed or
-    `cmd-shift-f` was pressed in the meantime: a key typed then would replace the match, in the file.
+    `cmd-shift-f` was pressed in the meantime.
+  - Project search results can't be edited until a plain click into a line or Enter on one, so that a stray key changes
+    no file. An ignored key shows a small hint. Going back to a search field or a new search locks them again. Dragging,
+    shift, alt and cmd clicks, the gutter, folding and next / previous match don't unlock. Replace, Replace All, undo,
+    redo and Save work while locked. The usages' "Show Code" is not locked: nothing but a click or Enter leads there.
   - `cmd-shift-f` and `cmd-shift-r` in the Project panel search the selected folders, like Find in Folder
     (`cmd-alt-shift-f`, always a new tab): they are in the include field, as `folder/**`, since a plain path would match
     at any depth. A selected file or the project itself searches everything. Libraries can't be searched; that is said.

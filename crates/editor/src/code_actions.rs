@@ -60,6 +60,9 @@ impl Editor {
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
     pub fn toggle_code_actions(&mut self, action: &ToggleCodeActions, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ignores_key(cx) {
+            return;
+        }
         let quick_launch = action.quick_launch;
         let mut context_menu = self.context_menu.borrow_mut();
         if let Some(CodeContextMenu::CodeActions(code_actions)) = context_menu.as_ref() {

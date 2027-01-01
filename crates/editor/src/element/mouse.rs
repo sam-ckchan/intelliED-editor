@@ -25,6 +25,7 @@ use gpui::anchored;
 use gpui::deferred;
 use gpui::point;
 use gpui::px;
+use language::Point;
 use multi_buffer::MultiBufferRow;
 use rustc_hash::FxHashMap;
 use sum_tree::Bias;
@@ -47,6 +48,7 @@ use crate::SelectPhase;
 use crate::display_map::ToDisplayPoint;
 use crate::hover_popover::hover_at;
 use crate::inlays::inlay_hints::HintTarget;
+use crate::lock::click_unlocks;
 use crate::mouse_context_menu;
 use crate::scroll::ScrollPixelOffset;
 
@@ -659,6 +661,15 @@ impl EditorElement {
                 }
                 cx.stop_propagation();
                 return;
+            }
+
+            if let ClickEvent::Mouse(MouseClickEvent { down, up }) = event
+                && click_unlocks(
+                    down.modifiers.modified() || up.modifiers.modified(),
+                    !editor.selections.newest::<Point>(&editor.display_snapshot(cx)).is_empty(),
+                )
+            {
+                editor.unlock(cx);
             }
 
             if hovered_link_modifier && mouse_down_hovered_link_modifier {

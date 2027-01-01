@@ -2299,6 +2299,9 @@ impl EntityInputHandler for Editor {
             cx.emit(EditorEvent::InputIgnored { text: text.into() });
             return;
         }
+        if self.ignores_key(cx) {
+            return;
+        }
 
         self.transact(window, cx, |this, window, cx| {
             let new_selected_ranges = if let Some(range_utf16) = range_utf16 {
@@ -2383,7 +2386,7 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_enabled {
+        if !self.input_enabled || self.ignores_key(cx) {
             return;
         }
 

@@ -294,6 +294,8 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+const LOCK_HINT: &str = "Click into a line or press Enter to edit";
+const LOCK_HINT_DURATION: Duration = Duration::from_secs(3);
 const SEARCH_ON_TYPE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub struct ProjectSearch {
@@ -419,6 +421,8 @@ pub struct ProjectSearchView {
     /// Someone went back to the query, or changed it, after Enter: results that come in later leave the focus there.
     returned_to_query: bool,
     folder_filter: Option<FolderFilter>,
+    /// While it runs the results say how to edit them, after a key that did nothing.
+    lock_hint: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1002,7 +1006,23 @@ impl Render for ProjectSearchView {
                 .flex_1()
                 .size_full()
                 .track_focus(&self.focus_handle(cx))
+                .relative()
                 .child(self.results_editor.clone())
+                .when(self.lock_hint.is_some() && self.results_editor.read(cx).is_locked(), |this| {
+                    let colors = cx.theme().colors();
+                    this.child(
+                        h_flex().absolute().bottom_3().left_0().right_0().justify_center().child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.elevated_surface_background)
+                                .child(Label::new(LOCK_HINT).size(LabelSize::Small).color(Color::Muted)),
+                        ),
+                    )
+                })
         } else {
             let model = self.entity.read(cx);
 
@@ -1274,7 +1294,7 @@ impl ProjectSearchView {
             let mat = self.entity.read(cx).match_ranges.get(active_index).cloned();
             self.results_editor.update(cx, |editor, cx| {
                 if let Some(mat) = mat.as_ref() {
-                    editor.replace(mat, &query, SearchToken::default(), window, cx);
+                    editor.while_unlocked(|editor| editor.replace(mat, &query, SearchToken::default(), window, cx));
                 }
             });
             self.select_match(Direction::Next, window, cx)
@@ -1310,7 +1330,9 @@ impl ProjectSearchView {
         }
 
         self.results_editor.update(cx, |editor, cx| {
-            editor.replace_all(&mut match_ranges.iter(), &query, SearchToken::default(), window, cx);
+            editor.while_unlocked(|editor| {
+                editor.replace_all(&mut match_ranges.iter(), &query, SearchToken::default(), window, cx);
+            });
         });
 
         self.entity.update(cx, |model, _cx| {
@@ -1424,6 +1446,7 @@ impl ProjectSearchView {
             let mut editor = Editor::for_multibuffer(excerpts, Some(project.clone()), window, cx);
             editor.set_searchable(false);
             editor.set_in_project_search(true);
+            editor.lock(cx);
             editor
         });
         subscriptions.push(cx.observe(&results_editor, |_, _, cx| cx.emit(ViewEvent::UpdateTab)));
@@ -1432,8 +1455,10 @@ impl ProjectSearchView {
         }));
 
         subscriptions.push(cx.subscribe(&results_editor, |this, _, event: &EditorEvent, cx| {
-            if matches!(event, editor::EditorEvent::SelectionsChanged { .. }) {
-                this.update_match_index(cx);
+            match event {
+                EditorEvent::SelectionsChanged { .. } => this.update_match_index(cx),
+                EditorEvent::InputIgnored { .. } => this.show_lock_hint(cx),
+                _ => {}
             }
             // Reraise editor events for workspace item activation purposes
             cx.emit(ViewEvent::EditorEvent(event.clone()));
@@ -1463,6 +1488,10 @@ impl ProjectSearchView {
             this.schedule_search_on_type_for_filter_edit(event, cx);
             cx.emit(ViewEvent::EditorEvent(event.clone()))
         }));
+
+        for field in [&query_editor, &replacement_editor, &included_files_editor, &excluded_files_editor] {
+            subscriptions.push(cx.on_focus(&field.focus_handle(cx), window, |this, _, cx| this.lock_results(cx)));
+        }
 
         let focus_handle = cx.focus_handle();
         subscriptions.push(cx.on_focus(&focus_handle, window, |_, window, cx| {
@@ -1500,6 +1529,7 @@ impl ProjectSearchView {
             last_search_signature: None,
             returned_to_query: false,
             folder_filter: None,
+            lock_hint: None,
             _subscriptions: subscriptions,
         };
 
@@ -1754,6 +1784,7 @@ impl ProjectSearchView {
     ) {
         if let Some(query) = self.build_search_query(cx, open_buffers) {
             self.debounced_search = None;
+            self.lock_results(cx);
             let same_inputs = self.last_search_signature.as_ref() == Some(&signature);
             if !same_inputs {
                 self.pending_replace_next = false;
@@ -1762,6 +1793,22 @@ impl ProjectSearchView {
             self.last_search_signature = Some(signature);
             self.entity.update(cx, |model, cx| model.search(query, mode, same_inputs, cx));
         }
+    }
+
+    fn lock_results(&self, cx: &mut Context<Self>) {
+        self.results_editor.update(cx, |editor, cx| editor.lock(cx));
+    }
+
+    fn show_lock_hint(&mut self, cx: &mut Context<Self>) {
+        self.lock_hint = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOCK_HINT_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.lock_hint = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     fn confirm_active_search(&mut self, cx: &mut Context<Self>) {
@@ -2126,6 +2173,7 @@ impl ProjectSearchView {
                 let is_new_search = self.search_id != prev_search_id;
                 if is_new_search {
                     self.results_editor.update(cx, |editor, cx| {
+                        editor.lock(cx);
                         let range_to_select = match_ranges.first().map(|range| editor.range_for_match(range));
                         editor.change_selections(SelectionEffects::default(), window, cx, |s| {
                             s.select_ranges(range_to_select)

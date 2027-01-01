@@ -38,6 +38,7 @@ mod inline_preview;
 pub mod items;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
+mod lock;
 mod lsp_ext;
 mod mouse_context_menu;
 pub mod movement;
@@ -1323,6 +1324,7 @@ pub struct Editor {
     expects_character_input: bool,
     use_modal_editing: bool,
     read_only: bool,
+    locked: bool,
 
     pub hover_state: HoverState,
     pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
@@ -2215,6 +2217,7 @@ impl Editor {
             expects_character_input: !is_minimap,
             use_modal_editing: full_mode,
             read_only: is_minimap,
+            locked: false,
             use_autoclose: true,
             use_auto_surround: true,
             use_selection_highlight: true,
@@ -2884,6 +2887,11 @@ impl Editor {
     }
 
     pub fn read_only(&self, cx: &App) -> bool {
+        self.locked || self.is_view_only(cx)
+    }
+
+    /// Unlike a locked one it can't have unsaved changes.
+    pub(crate) fn is_view_only(&self, cx: &App) -> bool {
         self.read_only || self.buffer.read(cx).read_only()
     }
 
@@ -5815,6 +5823,9 @@ impl Editor {
         use language::ToOffset as _;
 
         let provider = self.semantics_provider.clone()?;
+        if self.ignores_key(cx) {
+            return None;
+        }
         if self.read_only(cx) {
             return Some(Task::ready(Err(anyhow!("This file is read-only, so nothing can be renamed"))));
         }

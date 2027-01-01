@@ -327,7 +327,7 @@ impl Item for Editor {
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        if self.read_only(cx) {
+        if self.is_view_only(cx) {
             return false;
         }
         let buffer = &self.buffer().read(cx);
@@ -341,7 +341,7 @@ impl Item for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if self.read_only(cx) {
+        if self.is_view_only(cx) {
             return Task::ready(Ok(()));
         }
         let buffers = self.buffer().read(cx).all_buffers();

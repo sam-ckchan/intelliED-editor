@@ -1127,7 +1127,9 @@ pub fn render_diff_hunk_controls(
                             editor.update(cx, |editor, cx| {
                                 let snapshot = editor.snapshot(window, cx);
                                 let point = hunk_range.start.to_point(snapshot.buffer_snapshot());
-                                editor.restore_hunks_in_ranges(vec![point..point], window, cx);
+                                editor.while_unlocked(|editor| {
+                                    editor.restore_hunks_in_ranges(vec![point..point], window, cx);
+                                });
                             });
                         }
                     })
