@@ -747,6 +747,11 @@ impl SearchableItem for Editor {
     ) -> String {
         let setting = seed_query_override.unwrap_or(SeedQuerySetting::Always);
         let snapshot = self.snapshot(window, cx);
+        let caret = snapshot.buffer_snapshot().anchor_to_buffer_anchor(self.selections.newest_anchor().head());
+        if caret.is_some_and(|(caret, _)| self.is_buffer_folded(caret.buffer_id, cx)) {
+            // The caret stands for the whole file there.
+            return String::new();
+        }
         let selection = self.selections.newest_adjusted(&snapshot.display_snapshot);
         let buffer_snapshot = snapshot.buffer_snapshot();
 

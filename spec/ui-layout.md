@@ -145,7 +145,8 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   (`Panel::has_hide_button`), which hide with their key or stripe button. The
   bottom dock holds panes, which draw their own islands.
 - Expand All and Collapse All are one pair of buttons (`ui::expand_collapse_buttons`) in the Commit,
-  Structure and TODO headers, the Changed Files trees, the diff tabs and the tabs that list code locations. In Structure
+  Structure and TODO headers, the Changed Files trees, the diff tabs, project search and the tabs that list code
+  locations. In Structure
   and TODO, Collapse All leaves the top-level symbols and the file rows. Folding there survives edits,
   refreshes and hiding the window. As in IntelliJ, Structure opens a folded symbol when the caret moves to a
   symbol in it; folded again, it stays folded until the caret moves to another symbol. A search in Structure
@@ -395,9 +396,9 @@ first and dropped: it read like the old fork rather than OpenIDEA.
   `preview::ShowSourceAndPreview` and `preview::ShowPreview` (unbound) pick a
   mode. Following previews (`markdown::OpenFollowingPreview`,
   `svg::OpenFollowingPreview`) stay type-specific.
-  Zoom stays rightmost. Project search has no collapse/expand all files button:
-  that is `editor::ToggleFoldAll` (cmd-shift-enter in search bars) or View >
-  Fold All / Unfold All. While a buffer or project search input has
+  Zoom stays rightmost. Project search also has `editor::ToggleFoldAll`
+  (cmd-shift-enter in search bars) and View > Fold All / Unfold All. A file folded there stays folded when more
+  results arrive or the search runs again; the next and previous match open it. While a buffer or project search input has
   focus, these fold actions go to the searched editor or results, not the input.
   Only the terminal panel has a `+`: a plain button that opens a terminal in
   that pane. Center and Git History panes have no `+` or new-item menu; new

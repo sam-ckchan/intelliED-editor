@@ -1939,6 +1939,10 @@ impl ProjectSearchView {
             self.results_editor.update(cx, |editor, cx| {
                 let range_to_select = editor.range_for_match(&range_to_select);
                 let autoscroll = Autoscroll::fit();
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                if let Some((anchor, _)) = snapshot.anchor_to_buffer_anchor(range_to_select.start) {
+                    editor.unfold_buffer(anchor.buffer_id, cx);
+                }
                 editor.unfold_ranges(slice::from_ref(&range_to_select), false, true, cx);
                 editor.change_selections(SelectionEffects::scroll(autoscroll), window, cx, |s| {
                     s.select_ranges([range_to_select])
@@ -2647,6 +2651,12 @@ impl Render for ProjectSearchBar {
                 cx,
                 Self::select_next_match,
             ))
+            .children(ui::expand_collapse_buttons({
+                let results_editor = search.results_editor.downgrade();
+                move |expand, window, cx| {
+                    results_editor.update(cx, |editor, cx| editor.fold_all_files(!expand, window, cx)).ok();
+                }
+            }))
             .child(
                 div()
                     .id("matches")

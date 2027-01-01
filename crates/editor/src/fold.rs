@@ -322,9 +322,7 @@ impl Editor {
                 editor
                     .update_in(cx, |editor, _, cx| {
                         let snapshot = editor.buffer.read(cx).snapshot(cx);
-                        for buffer_id in snapshot.all_buffer_ids() {
-                            editor.fold_buffer(buffer_id, cx);
-                        }
+                        editor.fold_buffers(snapshot.all_buffer_ids(), cx);
                     })
                     .ok();
             });
@@ -475,9 +473,7 @@ impl Editor {
                 editor
                     .update(cx, |editor, cx| {
                         let snapshot = editor.buffer.read(cx).snapshot(cx);
-                        for buffer_id in snapshot.all_buffer_ids() {
-                            editor.unfold_buffer(buffer_id, cx);
-                        }
+                        editor.unfold_buffers(snapshot.all_buffer_ids(), cx);
                     })
                     .ok();
             });
@@ -613,13 +609,16 @@ impl Editor {
     }
 
     pub fn unfold_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
-        if self.buffer().read(cx).is_singleton() || !self.is_buffer_folded(buffer_id, cx) {
+        self.unfold_buffers([buffer_id], cx);
+    }
+
+    pub fn unfold_buffers(&mut self, buffer_ids: impl IntoIterator<Item = BufferId>, cx: &mut Context<Self>) {
+        let ids: Vec<BufferId> = buffer_ids.into_iter().filter(|id| self.is_buffer_folded(*id, cx)).collect();
+        if self.buffer().read(cx).is_singleton() || ids.is_empty() {
             return;
         }
-        self.display_map.update(cx, |display_map, cx| {
-            display_map.unfold_buffers([buffer_id], cx);
-        });
-        cx.emit(EditorEvent::BufferFoldToggled { ids: vec![buffer_id], folded: false });
+        self.display_map.update(cx, |display_map, cx| display_map.unfold_buffers(ids.clone(), cx));
+        cx.emit(EditorEvent::BufferFoldToggled { ids, folded: false });
         self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }
