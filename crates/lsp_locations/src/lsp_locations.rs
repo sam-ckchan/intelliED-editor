@@ -1,4 +1,5 @@
 mod popup_size;
+mod usages_tab;
 mod visible_part;
 
 use std::cmp::Reverse;
@@ -11,6 +12,7 @@ use editor::GotoDefinitionKind;
 use editor::ListKind;
 use editor::OpenResultsIn;
 use editor::ReferencesPicker;
+use editor::UsagesOpener;
 use editor::actions::FindAllReferences;
 use editor::actions::GoToDeclaration;
 use editor::actions::GoToDefinition;
@@ -71,15 +73,19 @@ use text::Point;
 use ui::Button;
 use ui::Divider;
 use ui::FluentBuilder;
+use ui::IconButton;
 use ui::ListItem;
 use ui::ListItemSpacing;
 use ui::TextSize;
+use ui::Tooltip;
 use ui::font;
 use ui::prelude::ActiveTheme;
+use ui::prelude::ButtonCommon as _;
 use ui::prelude::Clickable as _;
 use ui::prelude::Color;
 use ui::prelude::DynamicSpacing;
 use ui::prelude::Icon;
+use ui::prelude::IconName;
 use ui::prelude::IconSize;
 use ui::prelude::Label;
 use ui::prelude::LabelCommon;
@@ -92,6 +98,7 @@ use ui::prelude::h_flex;
 use ui::prelude::relative;
 use ui::prelude::rems;
 use ui::tooltip_container;
+use usages_tab::UsagesTab;
 use util::ResultExt as _;
 use visible_part::ELLIPSIS;
 use visible_part::shown_range;
@@ -104,11 +111,12 @@ use workspace::pane::NavigationEntry;
 
 pub fn init(cx: &mut App) {
     popup_size::init(cx);
-    cx.set_global(ReferencesPicker(|references, kind, editor, window, cx| {
+    cx.set_global(ReferencesPicker(|references, kind, name, editor, window, cx| {
         let Some(workspace) = editor.upgrade().and_then(|editor| editor.read(cx).workspace()) else {
             return;
         };
-        let matches = build_location_matches(&references, cx);
+        let matches = build_location_matches(&references, false, cx);
+        let found = Found { references, name };
         let kind = match kind {
             ListKind::Usages => LspPickerKind::References,
             ListKind::Implementations => LspPickerKind::Implementation,
@@ -116,9 +124,12 @@ pub fn init(cx: &mut App) {
         };
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                LspLocationsPicker::new(kind, matches, editor, None, window, cx)
+                LspLocationsPicker::new(kind, found, matches, editor, None, window, cx)
             });
         });
+    }));
+    cx.set_global(UsagesOpener(|references, name, workspace, window, cx| {
+        UsagesTab::open(LspPickerKind::References, Found { references, name }, workspace, window, cx);
     }));
     cx.observe_new(register).detach();
 }
@@ -215,9 +226,21 @@ async fn run_picker_matches(
     editor: &WeakEntity<Editor>,
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncWindowContext,
-) -> Option<Vec<LocationMatch>> {
-    let locations = run_picker_query(kind, editor, workspace, cx).await?;
-    editor.update(cx, |_, cx| build_location_matches(&locations, cx)).ok()
+) -> Option<(Found, Vec<LocationMatch>)> {
+    let references = run_picker_query(kind, editor, workspace, cx).await?;
+    editor
+        .update(cx, |editor, cx| {
+            let matches = build_location_matches(&references, false, cx);
+            (Found { references, name: editor.name_at_caret(cx) }, matches)
+        })
+        .ok()
+}
+
+/// What a list shows, kept to show it in a tab too.
+struct Found {
+    references: References,
+    /// The name that it is about.
+    name: String,
 }
 
 fn show_no_results_toast(workspace: &WeakEntity<Workspace>, kind: LspPickerKind, cx: &mut AsyncWindowContext) {
@@ -240,6 +263,17 @@ pub enum LspPickerKind {
 }
 
 impl LspPickerKind {
+    /// How one result is called, and several.
+    const fn nouns(self) -> [&'static str; 2] {
+        match self {
+            LspPickerKind::References => ["usage", "usages"],
+            LspPickerKind::Definition => ["definition", "definitions"],
+            LspPickerKind::Declaration => ["declaration", "declarations"],
+            LspPickerKind::Implementation => ["implementation", "implementations"],
+            LspPickerKind::TypeDefinition => ["type definition", "type definitions"],
+        }
+    }
+
     const fn placeholder(self) -> &'static str {
         match self {
             LspPickerKind::References => "Filter references…",
@@ -319,7 +353,7 @@ impl LspLocationsPicker {
             // range and exclude fileless results, so a single distinct result
             // jumps directly and a fileless-only result reports "no results"
             // instead of opening a blank picker.
-            let Some(mut matches) = run_picker_matches(kind, &editor, &workspace, cx).await else {
+            let Some((mut found, mut matches)) = run_picker_matches(kind, &editor, &workspace, cx).await else {
                 return;
             };
 
@@ -328,7 +362,7 @@ impl LspLocationsPicker {
                 let Some(references) = run_picker_matches(kind, &editor, &workspace, cx).await else {
                     return;
                 };
-                matches = references;
+                (found, matches) = references;
             }
 
             if matches.is_empty() {
@@ -350,7 +384,9 @@ impl LspLocationsPicker {
 
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    workspace.toggle_modal(window, cx, |window, cx| Self::new(kind, matches, editor, None, window, cx));
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        Self::new(kind, found, matches, editor, None, window, cx)
+                    });
                 })
                 .log_err();
         })
@@ -359,13 +395,14 @@ impl LspLocationsPicker {
 
     fn new(
         kind: LspPickerKind,
+        found: Found,
         matches: Vec<LocationMatch>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = LspLocationsDelegate::new(kind, matches, editor, origin, window, cx);
+        let delegate = LspLocationsDelegate::new(kind, found, matches, editor, origin, window, cx);
         let picker = cx.new(|cx| Picker::list(delegate, window, cx));
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
@@ -450,11 +487,14 @@ impl LspLocationsPicker {
 }
 
 /// A part of the list with a title of its own, in the order that they are shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Group {
     Kind(Option<UsageKind>),
     /// It may not belong to the results.
     Unsure,
+    // These two are no usages, and only in the tab.
+    Import,
+    Declaration,
 }
 
 struct LocationMatch {
@@ -483,6 +523,8 @@ enum Entry {
 
 struct LspLocationsDelegate {
     kind: LspPickerKind,
+    /// `None` once it was handed to the tab.
+    found: Option<Found>,
     editor: WeakEntity<Editor>,
     origin: Option<NavigationEntry>,
     all_matches: Vec<LocationMatch>,
@@ -501,6 +543,7 @@ struct LspLocationsDelegate {
 impl LspLocationsDelegate {
     fn new(
         kind: LspPickerKind,
+        found: Found,
         all_matches: Vec<LocationMatch>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
@@ -523,6 +566,7 @@ impl LspLocationsDelegate {
         let has_kinds = has_several_kinds(all_matches.iter().map(|it| it.group));
         let mut this = Self {
             kind,
+            found: Some(found),
             editor,
             origin,
             all_matches,
@@ -606,6 +650,16 @@ impl LspLocationsDelegate {
         }
     }
 
+    fn open_in_tab(&mut self, window: &Window, cx: &mut Context<Picker<Self>>) {
+        let workspace = self.editor.upgrade().and_then(|editor| editor.read(cx).workspace());
+        let Some((workspace, found)) = workspace.zip(self.found.take()) else {
+            return;
+        };
+        let kind = self.kind;
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| UsagesTab::open(kind, found, &workspace, window, cx));
+    }
+
     fn open_selected(&mut self, split: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(location_match) = self.selected_location_match() else {
             return;
@@ -634,7 +688,8 @@ impl LspLocationsDelegate {
     }
 }
 
-fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatch> {
+/// `in_tab`: with the imports and the declaration, and without places whose text was deleted since.
+fn build_location_matches(references: &References, in_tab: bool, cx: &App) -> Vec<LocationMatch> {
     use gpui::EntityId;
     let mut snapshots: FxHashMap<EntityId, language::BufferSnapshot> = FxHashMap::default();
     let count = references.usages.len() + references.unsure.len();
@@ -645,8 +700,11 @@ fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatc
     // A single usage is gone to, not listed.
     let initial = references.initial_value.iter().filter(|_| count > 1);
     let initial = initial.map(|location| (location, Group::Kind(Some(UsageKind::Write)), true, true));
+    let imports = references.imports.iter().map(|location| (location, Group::Import, false, false));
+    let declared_at = references.declared_at.iter().map(|location| (location, Group::Declaration, false, false));
+    let named = imports.chain(declared_at).filter(|_| in_tab);
 
-    for (location, group, is_write, is_initial_value) in certain.chain(unsure).chain(initial) {
+    for (location, group, is_write, is_initial_value) in certain.chain(unsure).chain(initial).chain(named) {
         let snapshot =
             snapshots.entry(location.buffer.entity_id()).or_insert_with(|| location.buffer.read(cx).snapshot());
 
@@ -657,6 +715,9 @@ fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatc
 
         let start_offset: usize = snapshot.summary_for_anchor(&location.range.start);
         let end_offset: usize = snapshot.summary_for_anchor(&location.range.end);
+        if in_tab && start_offset == end_offset && location.range.start != location.range.end {
+            continue;
+        }
         let row = snapshot.offset_to_point(start_offset).row;
         let line_start = snapshot.point_to_offset(Point::new(row, 0));
         let line_end = snapshot.point_to_offset(Point::new(row, snapshot.line_len(row)));
@@ -708,7 +769,7 @@ fn build_location_matches(references: &References, cx: &App) -> Vec<LocationMatc
     // Group by file and order by position so the grouped display list is stable,
     // then drop exact-duplicate ranges a server may report more than once.
     matches.sort_by(|a, b| (a.group, &a.path, a.range.start).cmp(&(b.group, &b.path, b.range.start)));
-    matches.dedup_by(|a, b| a.path == b.path && a.range == b.range);
+    matches.dedup_by(|a, b| a.group == b.group && a.path == b.path && a.range == b.range);
     matches
 }
 
@@ -722,7 +783,7 @@ const fn kind_title(kind: UsageKind) -> &'static str {
     match kind {
         UsageKind::Write => "Write",
         UsageKind::Read => "Read",
-        UsageKind::Declaration => "Used in a declaration",
+        UsageKind::Declaration => "Declared as type",
         UsageKind::New => "New instance",
         UsageKind::Call => "Call",
         UsageKind::Reference => "Method reference",
@@ -731,14 +792,22 @@ const fn kind_title(kind: UsageKind) -> &'static str {
     }
 }
 
-impl LspLocationsDelegate {
-    fn render_title(&self, group: Group, count: usize) -> impl IntoElement + use<> {
-        let (title, color) = match group {
+impl Group {
+    fn title(self, kind: LspPickerKind) -> (&'static str, Color) {
+        match self {
             Group::Kind(Some(UsageKind::Write)) => (kind_title(UsageKind::Write), Color::Accent),
             Group::Kind(Some(UsageKind::Unknown)) => (kind_title(UsageKind::Unknown), Color::Warning),
             Group::Kind(kind) => (kind.map_or("Other", kind_title), Color::Default),
-            Group::Unsure => (self.kind.unsure_title(), Color::Warning),
-        };
+            Group::Unsure => (kind.unsure_title(), Color::Warning),
+            Group::Import => ("Import", Color::Default),
+            Group::Declaration => ("Declaration", Color::Default),
+        }
+    }
+}
+
+impl LspLocationsDelegate {
+    fn render_title(&self, group: Group, count: usize) -> impl IntoElement + use<> {
+        let (title, color) = group.title(self.kind);
         h_flex()
             .px_2()
             .gap_1p5()
@@ -767,7 +836,7 @@ impl PickerDelegate for LspLocationsDelegate {
 
     fn searchbar_trailer(&self, _window: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         let has_writes = self.has_kinds && self.all_matches.iter().any(|it| it.is_write);
-        has_writes.then(|| {
+        let only_writes = has_writes.then(|| {
             Button::new("only-writes", "Only Writes")
                 .label_size(LabelSize::Small)
                 .toggle_state(self.only_writes)
@@ -776,8 +845,12 @@ impl PickerDelegate for LspLocationsDelegate {
                     picker.refresh(window, cx);
                     picker.focus(window, cx);
                 }))
-                .into_any_element()
-        })
+        });
+        let open_in_tab = IconButton::new("open-in-tab", IconName::ArrowUpRight)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text("Open in New Tab"))
+            .on_click(cx.listener(|picker, _, window, cx| picker.delegate.open_in_tab(window, cx)));
+        Some(h_flex().gap_1().children(only_writes).child(open_in_tab).into_any_element())
     }
 
     fn match_count(&self) -> usize {
@@ -1008,8 +1081,10 @@ mod tests {
     }
 
     #[test]
-    fn test_writes_come_first_and_uncertain_places_last() {
+    fn test_writes_come_first_and_what_is_no_usage_last() {
         let mut groups = [
+            Group::Declaration,
+            Group::Import,
             Group::Unsure,
             Group::Kind(Some(UsageKind::Unknown)),
             Group::Kind(Some(UsageKind::Read)),
@@ -1017,7 +1092,7 @@ mod tests {
         ];
         groups.sort();
         assert_eq!(groups[0], Group::Kind(Some(UsageKind::Write)));
-        assert_eq!(groups[3], Group::Unsure);
+        assert_eq!(groups[3..], [Group::Unsure, Group::Import, Group::Declaration]);
     }
 
     #[test]

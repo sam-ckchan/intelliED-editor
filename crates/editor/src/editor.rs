@@ -602,6 +602,7 @@ use project::rename::RenameReport;
 use rand::seq::SliceRandom;
 pub use references::ListKind;
 pub use references::ReferencesPicker;
+pub use references::UsagesOpener;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;

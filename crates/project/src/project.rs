@@ -766,7 +766,7 @@ impl From<Location> for Usage {
 }
 
 /// Where a symbol is used.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct References {
     pub usages: Vec<Usage>,
     /// Where it may be used, but that isn't certain.
@@ -777,6 +777,10 @@ pub struct References {
     pub called_by_library: bool,
     /// Its declaration, if that is known and isn't the place that was asked about.
     pub declaration: Option<Location>,
+    /// Where it is declared, also if that is the place that was asked about. Empty if it isn't known for the language.
+    pub declared_at: Vec<Location>,
+    /// Imports of it, which are no usages.
+    pub imports: Vec<Location>,
     /// There may be more than were looked for.
     pub is_cut_off: bool,
 }

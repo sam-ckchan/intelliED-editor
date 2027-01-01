@@ -29,7 +29,8 @@ pub(crate) fn visible_part(
     let mut left = 0.;
     if needed > width {
         let cut = needed + ellipsis - width;
-        start = indices[indices.partition_point(|index| x(*index) < cut)].min(matched.start);
+        let first = indices.get(indices.partition_point(|index| x(*index) < cut));
+        start = first.copied().unwrap_or(text.len()).min(matched.start);
         left = x(start) - if start > 0 { ellipsis } else { 0. };
     }
     if whole - left <= width {
@@ -100,6 +101,7 @@ mod tests {
     #[test]
     fn test_a_row_without_room() {
         assert_eq!(visible_part("abc.find()", &(4..8), 0., 1., |index| index as f32), 4..4);
+        assert_eq!(visible_part("return count", &(7..12), 0., 1., |index| index as f32), 7..7);
     }
 
     #[test]

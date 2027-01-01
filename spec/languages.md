@@ -351,19 +351,20 @@
   - The new name is then selected at all its places (`editor::java_naming`) and what is typed there belongs to the same
     undo step. Enter ends that and asks for another name if it isn't valid or taken; Escape or selecting something else
     ends it as it is.
-- Usages (`alt-f7`) open in the references tab (`editor.md`), from a declaration or a usage. Java needs no language
+- Usages (`alt-f7`) open in the usages tab (`editor.md`), from a declaration or a usage. Java needs no language
   server for it (`project::java_usages`); it reads the source as the rename does and keeps nothing in memory.
   - It covers methods, classes, fields, constructors, enum constants, record components, parameters, local variables
-    and type parameters. The declaration itself, imports and comments aren't usages.
+    and type parameters. The declaration itself, imports and comments aren't usages; the tab lists
+    the first two apart.
   - A method's usages include calls through the interface or superclass methods it overrides or implements, as in
     IntelliJ, not calls to the methods that override it. A class's usages include `new`; a constructor's are its calls,
     with `this(…)` and `super(…)`.
-  - Places that can't be resolved for certain are never mixed in: the tab has a yellow "3 places are uncertain" that
-    lists them in their own tab, and the list below shows them in a group of their own.
+  - Places that can't be resolved for certain are never mixed in: they have a group of their own, and the
+    code tab has a yellow "3 places are uncertain" that lists them.
   - The kinds of Java usages come from the syntax around the name (`project::java_usage_kinds`), in this order:
     - Fields, variables, parameters: Write (assignment, compound assignment, `++`, `--`, an annotation's element) and
       Read. `x += 1` is only a write. Storing into an array or into a member of `x` reads `x`.
-    - Types: used in a declaration (extends, implements, `throws`, the type of a field, parameter, variable or
+    - Types: declared as type (extends, implements, `throws`, the type of a field, parameter, variable or
       result), new instance, and other (casts, `instanceof`, static access, class literals, annotations, new arrays).
     - Methods and constructors: call and method reference.
     - Code that doesn't parse has an unknown kind, in a group that says so. The kind of an uncertain place is only

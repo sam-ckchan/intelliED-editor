@@ -242,6 +242,7 @@ pub(crate) struct Occurrence {
     pub(crate) meaning: Meaning,
     /// In an import or a constructor's declaration.
     pub(crate) only_named: bool,
+    pub(crate) is_import: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,7 +817,8 @@ pub(crate) fn occurrences(
                     let meaning = meaning(&index, file, ambiguous, found);
                     let role = Role::Constructor(arguments);
                     let kind = usage_kind(node, role);
-                    all.push(Occurrence { name, range: range.clone(), role, kind, meaning, only_named: false });
+                    let range = range.clone();
+                    all.push(Occurrence { name, range, role, kind, meaning, only_named: false, is_import: false });
                 }
                 if !matches!(node.kind(), "identifier" | "type_identifier") {
                     continue;
@@ -826,7 +828,8 @@ pub(crate) fn occurrences(
                 let meaning = meaning(&index, file, ambiguous, found);
                 let role = role(node);
                 let kind = usage_kind(node, role);
-                all.push(Occurrence { name, range, role, kind, meaning, only_named: is_only_named(node) });
+                let (only_named, is_import) = (is_only_named(node), is_import(node));
+                all.push(Occurrence { name, range, role, kind, meaning, only_named, is_import });
             }
             found.lock().unwrap_or_else(|error| error.into_inner()).push((path.clone(), all));
         }
@@ -861,17 +864,19 @@ fn meaning(index: &Index, file: FileId, ambiguous: usize, found: Res) -> Meaning
 }
 
 fn is_only_named(node: Node) -> bool {
+    is_import(node)
+        || node.parent().is_some_and(|parent| {
+            matches!(parent.kind(), "constructor_declaration" | "compact_constructor_declaration")
+                && field(parent, "name").is_some_and(|name| name.id() == node.id())
+        })
+}
+
+fn is_import(node: Node) -> bool {
     let mut parent = node.parent();
     while let Some(outer) = parent.filter(|parent| parent.kind() == "scoped_identifier") {
         parent = outer.parent();
     }
-    parent.is_some_and(|parent| match parent.kind() {
-        "import_declaration" => true,
-        "constructor_declaration" | "compact_constructor_declaration" => {
-            field(parent, "name").is_some_and(|name| name.id() == node.id())
-        }
-        _ => false,
-    })
+    parent.is_some_and(|parent| parent.kind() == "import_declaration")
 }
 
 pub(crate) enum Belongs {

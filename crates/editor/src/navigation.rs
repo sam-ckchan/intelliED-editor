@@ -95,7 +95,6 @@ use super::PathKey;
 use super::Point;
 use super::Project;
 use super::Range;
-use super::RangeExt;
 use super::References;
 use super::RelationDirection;
 use super::Result;
@@ -142,14 +141,10 @@ use super::future;
 use super::hover_links;
 use super::movement;
 use super::references::NOTHING_HERE;
-use super::references::PlacesApart;
-use super::references::by_buffer;
+use super::references::UsagesOpener;
+use super::references::name_at;
 use super::references::show_message;
 use super::references::show_no_usages;
-use super::references::unsure_label;
-use super::references::writes;
-use super::references::writes_label;
-use super::rename_review;
 
 impl Editor {
     pub fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -1175,23 +1170,20 @@ impl Editor {
 
         let (buffer, head) = self.semantics_position(head, cx)?;
         let references = provider.references(&buffer, head, cx)?;
-        // Keep every reference, including the one under the cursor, to match the
-        // default `find_all_references` multibuffer (`always_open_multibuffer`).
+        // Keep every reference, including the one under the cursor, like `find_all_references`.
         Some(cx.spawn(async move |_, _| Ok(references.await?.unwrap_or_default())))
     }
 
     pub fn find_all_references(
         &mut self,
-        action: &FindAllReferences,
+        _: &FindAllReferences,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Navigated>>> {
-        let always_open_multibuffer = action.always_open_multibuffer;
         let selection = self.selections.newest_anchor();
         let multi_buffer = self.buffer.read(cx);
         let multi_buffer_snapshot = multi_buffer.snapshot(cx);
         let selection_offset = selection.map(|anchor| anchor.to_offset(&multi_buffer_snapshot));
-        let selection_point = selection.map(|anchor| anchor.to_point(&multi_buffer_snapshot));
         let head = selection_offset.head();
 
         let head_anchor = multi_buffer_snapshot
@@ -1231,118 +1223,13 @@ impl Editor {
                     return Err(error);
                 }
             };
-            let writes = writes(&found);
-            let References { usages, unsure, called_by_library, .. } = found;
-            let unsure = by_buffer(unsure.into_iter().map(|usage| usage.location).collect());
-            let mut locations = cx.update(|_, cx| {
-                usages
-                    .into_iter()
-                    .map(|Usage { location, .. }| {
-                        let buffer = location.buffer.read(cx);
-                        (location.buffer, location.range.to_point(buffer))
-                    })
-                    // if special-casing the single-match case, remove ranges
-                    // that intersect current selection
-                    .filter(|(location_buffer, location)| {
-                        if always_open_multibuffer || &buffer != location_buffer {
-                            return true;
-                        }
-
-                        !location.contains_inclusive(&selection_point.range())
-                    })
-                    .into_group_map()
-            })?;
-            if locations.is_empty() && unsure.is_empty() {
-                cx.update(|_, cx| show_no_usages(&buffer, head, called_by_library, &workspace.downgrade(), cx))?;
-                return anyhow::Ok(Navigated::No);
-            }
-            for ranges in locations.values_mut() {
-                ranges.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
-                ranges.dedup();
-            }
-            let mut num_locations = 0;
-            for ranges in locations.values_mut() {
-                ranges.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
-                ranges.dedup();
-                num_locations += ranges.len();
-            }
-
-            if num_locations == 1 && unsure.is_empty() && !always_open_multibuffer {
-                let Some((target_buffer, target_ranges)) = locations.into_iter().next() else {
-                    return anyhow::Ok(Navigated::No);
-                };
-                let Some(target_range) = target_ranges.first().cloned() else {
-                    return anyhow::Ok(Navigated::No);
-                };
-
-                return editor.update_in(cx, |editor, window, cx| {
-                    let range = target_range.to_point(target_buffer.read(cx));
-                    let range = editor.range_for_match(&range);
-                    let range = range.start..range.start;
-
-                    if Some(&target_buffer) == editor.buffer.read(cx).as_singleton().as_ref() {
-                        editor.go_to_singleton_buffer_range(range, window, cx);
-                    } else {
-                        let pane = workspace.read(cx).active_pane().clone();
-                        window.defer(cx, move |window, cx| {
-                            let target_editor: Entity<Self> = workspace.update(cx, |workspace, cx| {
-                                workspace.open_project_item(
-                                    None,
-                                    target_buffer.clone(),
-                                    true,
-                                    true,
-                                    false,
-                                    true,
-                                    window,
-                                    cx,
-                                )
-                            });
-                            target_editor.update(cx, |target_editor, cx| {
-                                // When selecting a definition in a different buffer, disable the nav history
-                                // to avoid creating a history entry at the previous cursor location.
-                                pane.update(cx, |pane, _| pane.disable_history());
-                                target_editor.go_to_singleton_buffer_range(range, window, cx);
-                                pane.update(cx, |pane, _| pane.enable_history());
-                            });
-                        });
-                    }
-                    Navigated::No
-                });
-            }
-
-            workspace.update_in(cx, |workspace, window, cx| {
-                let snapshot = buffer.read(cx).snapshot();
-                let (range, _) = snapshot.surrounding_word(head, None);
-                let name: String = snapshot.text_for_range(range).collect();
-                let certain = !locations.is_empty();
-                let uncertain_title = format!("Uncertain usages of {name}");
-                let title = if certain { format!("References to {name}") } else { uncertain_title.clone() };
-                let locations = if certain { locations } else { rename_review::locations(&unsure, cx) };
-                let mode = MultibufferSelectionMode::First;
-                let opened = Self::open_locations_in_multibuffer(workspace, locations, title, false, mode, window, cx);
-                if let Some((editor, _)) = opened.filter(|_| certain) {
-                    editor.update(cx, |editor, cx| {
-                        if let Some((places, count)) = writes {
-                            let writes = PlacesApart {
-                                label: writes_label(count),
-                                places: by_buffer(places),
-                                title: format!("Writes of {name}"),
-                                tooltip: "Show only where the value changes",
-                            };
-                            editor.set_written_occurrences(writes, cx);
-                        }
-                        if !unsure.is_empty()
-                            && let Some(occurrences) = &mut editor.occurrences
-                        {
-                            occurrences.unsure = Some(PlacesApart {
-                                label: unsure_label(unsure.iter().map(|(_, ranges)| ranges.len()).sum()),
-                                places: unsure,
-                                title: uncertain_title,
-                                tooltip: "The name may mean the same thing there",
-                            });
-                        }
-                        cx.notify();
-                    });
+            cx.update(|window, cx| {
+                if found.usages.is_empty() && found.unsure.is_empty() {
+                    show_no_usages(&buffer, head, found.called_by_library, &workspace.downgrade(), cx);
+                    return Navigated::No;
+                }
+                if let Some(UsagesOpener(open)) = cx.try_global::<UsagesOpener>().copied() {
+                    open(found, name_at(&buffer, head, cx), &workspace, window, cx);
                 }
                 Navigated::Yes
             })

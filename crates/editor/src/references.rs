@@ -29,11 +29,17 @@ use crate::MultibufferSelectionMode;
 use crate::Navigated;
 use crate::rename_review::locations;
 
-/// Opens the list. The picker is in a crate that builds on this one.
+/// Opens the list of places for a name. The picker is in a crate that builds on this one.
 #[derive(Clone, Copy)]
-pub struct ReferencesPicker(pub fn(References, ListKind, WeakEntity<Editor>, &mut Window, &mut App));
+pub struct ReferencesPicker(pub fn(References, ListKind, String, WeakEntity<Editor>, &mut Window, &mut App));
 
 impl Global for ReferencesPicker {}
+
+/// Opens the tab that lists the usages of a name.
+#[derive(Clone, Copy)]
+pub struct UsagesOpener(pub fn(References, String, &Entity<Workspace>, &mut Window, &mut App));
+
+impl Global for UsagesOpener {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListKind {
@@ -177,7 +183,8 @@ impl Editor {
                     Next::Declaration => found.declaration.map(|it| editor.open_location(it, false, window, cx)),
                     Next::Only => found.usages.pop().map(|it| editor.open_location(it.location, false, window, cx)),
                     Next::List => {
-                        Self::open_list(found, ListKind::Usages, window, cx);
+                        let name = name_at(&buffer, position, cx);
+                        Self::open_list(found, ListKind::Usages, name, window, cx);
                         Some(Task::ready(Ok(Navigated::Yes)))
                     }
                     Next::Nothing => {
@@ -197,11 +204,69 @@ impl Editor {
         })
     }
 
-    pub(crate) fn open_list(found: References, kind: ListKind, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_list(found: References, kind: ListKind, name: String, window: &Window, cx: &mut Context<Self>) {
         if let Some(ReferencesPicker(open)) = cx.try_global::<ReferencesPicker>().copied() {
             let editor = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| open(found, kind, editor, window, cx));
+            window.defer(cx, move |window, cx| open(found, kind, name, editor, window, cx));
         }
+    }
+
+    pub fn name_at_caret(&self, cx: &App) -> String {
+        let caret = self.semantics_position(self.selections.newest_anchor().head(), cx);
+        caret.map(|(buffer, position)| name_at(&buffer, position, cx)).unwrap_or_default()
+    }
+
+    /// Lists the places in a tab with the code around them, which can be edited there.
+    pub fn open_references_as_code(
+        workspace: &mut Workspace,
+        found: References,
+        title: String,
+        uncertain_title: String,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let writes = writes(&found);
+        let places = |usages: Vec<Usage>| by_buffer(usages.into_iter().map(|usage| usage.location).collect());
+        let (certain, unsure) = (places(found.usages), places(found.unsure));
+        let mode = MultibufferSelectionMode::First;
+        if certain.is_empty() {
+            let places = locations(&unsure, cx);
+            Self::open_locations_in_multibuffer(workspace, places, uncertain_title, false, mode, window, cx);
+            return;
+        }
+        let writes_title = format!("Writes: {title}");
+        let mut places = locations(&certain, cx);
+        for ranges in places.values_mut() {
+            // Several language servers may find the same.
+            ranges.sort_unstable_by_key(|range| (range.start, range.end));
+            ranges.dedup();
+        }
+        let opened = Self::open_locations_in_multibuffer(workspace, places, title, false, mode, window, cx);
+        let Some((editor, _)) = opened else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            if let Some((places, count)) = writes {
+                let writes = PlacesApart {
+                    label: writes_label(count),
+                    places: by_buffer(places),
+                    title: writes_title,
+                    tooltip: "Show only where the value changes",
+                };
+                editor.set_written_occurrences(writes, cx);
+            }
+            if !unsure.is_empty()
+                && let Some(occurrences) = &mut editor.occurrences
+            {
+                occurrences.unsure = Some(PlacesApart {
+                    label: unsure_label(unsure.iter().map(|(_, ranges)| ranges.len()).sum()),
+                    places: unsure,
+                    title: uncertain_title,
+                    tooltip: "The name may mean the same thing there",
+                });
+            }
+            cx.notify();
+        });
     }
 
     /// Lists places that belong, or may belong, to this tab.
@@ -219,6 +284,12 @@ impl Editor {
     }
 }
 
+pub(crate) fn name_at(buffer: &Entity<Buffer>, position: text::Anchor, cx: &App) -> String {
+    let snapshot = buffer.read(cx).snapshot();
+    let (range, _) = snapshot.surrounding_word(position, None);
+    snapshot.text_for_range(range).collect()
+}
+
 /// Says that the name at `position` isn't used.
 pub(crate) fn show_no_usages(
     buffer: &Entity<Buffer>,
@@ -227,10 +298,8 @@ pub(crate) fn show_no_usages(
     workspace: &WeakEntity<Workspace>,
     cx: &mut App,
 ) {
-    let snapshot = buffer.read(cx).snapshot();
-    let (range, _) = snapshot.surrounding_word(position, None);
-    let name: String = snapshot.text_for_range(range).collect();
-    let library = workspace.upgrade().zip(snapshot.file()).and_then(|(workspace, file)| {
+    let name = name_at(buffer, position, cx);
+    let library = workspace.upgrade().zip(buffer.read(cx).file()).and_then(|(workspace, file)| {
         let worktree = workspace.read(cx).project().read(cx).worktree_for_id(file.worktree_id(cx), cx)?;
         worktree.read(cx).library_name().cloned()
     });

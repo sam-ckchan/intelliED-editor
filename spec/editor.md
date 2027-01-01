@@ -89,8 +89,14 @@
     kind only has no title. Writes have their own title color and the background of a write in the editor. "Only
     Writes" beside the filter hides the rest, but not uncertain writes. The first usage is selected, not the initial
     value.
-  - The references tab keeps the files whole, so it isn't grouped: writes have the background of a write there, and
-    "5 writes" in the toolbar lists them in a tab of their own.
+  - The usages tab (`alt-f7`, or the arrow beside the filter of the popup, which shows the same list in a tab) is a
+    light list: kind, file, line. Groups and files fold by their header, Left and Right, or Expand All and Collapse All.
+    A file is in every group that it has places of. Imports and the declaration come last, after the uncertain places:
+    they are no usages and aren't counted. Without kinds (other languages, implementations, definitions) it is by file.
+    - A click or Enter goes to a place, with cmd in the pane beside. The lines follow edits. The same search again
+      takes the place of the earlier list and keeps what is folded.
+    - "Show Code" opens the places with the code around them, to edit or search it there. That tab keeps the files
+      whole, as a file can't be in it twice: writes have the background of a write, and "5 writes" lists them apart.
   - Show Code Actions says "No code actions here" in a toast when there are none.
   - LSP: diagnostics down to hints; inline code actions; document colors as
     inlays only; document links on.

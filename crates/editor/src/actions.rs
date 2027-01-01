@@ -947,18 +947,11 @@ pub struct GoToTypeDefinition {
 }
 
 /// Finds all references to the symbol at cursor.
-#[derive(PartialEq, Clone, Deserialize, Action)]
+#[derive(PartialEq, Clone, Default, Deserialize, Action)]
 #[action(namespace = editor)]
 #[serde(deny_unknown_fields, default)]
 pub struct FindAllReferences {
-    pub always_open_multibuffer: bool,
     /// Where to show the references. Falls back to the `lsp_results_location`
     /// setting when omitted. A single result is always opened directly.
     pub open_results_in: Option<OpenResultsIn>,
-}
-
-impl Default for FindAllReferences {
-    fn default() -> Self {
-        Self { always_open_multibuffer: true, open_results_in: None }
-    }
 }

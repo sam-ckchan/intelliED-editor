@@ -25,6 +25,7 @@ use crate::Editor;
 use crate::EditorSnapshot;
 use crate::Navigated;
 use crate::references::ListKind;
+use crate::references::name_at;
 use crate::references::show_message;
 
 /// The width of one icon.
@@ -144,8 +145,10 @@ impl Editor {
         let workspace = workspace.downgrade();
         self.related_search = Some(cx.spawn_in(window, async move |editor, cx| {
             let found = related.await;
-            let opened = editor
-                .update_in(cx, |editor, window, cx| editor.show_related(found, direction, &workspace, window, cx));
+            let opened = editor.update_in(cx, |editor, window, cx| {
+                let name = name_at(&buffer, position, cx);
+                editor.show_related(found, name, direction, &workspace, window, cx)
+            });
             if let Ok(Some(opened)) = opened {
                 opened.await.log_err();
             }
@@ -157,6 +160,7 @@ impl Editor {
     fn show_related(
         &mut self,
         found: Result<References>,
+        name: String,
         direction: Direction,
         workspace: &WeakEntity<Workspace>,
         window: &mut Window,
@@ -184,7 +188,7 @@ impl Editor {
             Direction::Down => ListKind::Implementations,
             Direction::Up => ListKind::Overridden,
         };
-        Self::open_list(found, kind, window, cx);
+        Self::open_list(found, kind, name, window, cx);
         None
     }
 }

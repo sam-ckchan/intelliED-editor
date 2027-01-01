@@ -66,8 +66,10 @@ struct Found {
     name: String,
     declaration: Option<Place>,
     initial_value: Option<Place>,
+    declared_at: Vec<Place>,
     usages: KindedRanges,
     unsure: KindedRanges,
+    imports: Ranges,
     called_by_library: bool,
 }
 
@@ -186,13 +188,16 @@ impl Project {
             })
         });
         cx.spawn(async move |this, cx| {
-            let Found { name, declaration, initial_value, usages, unsure, called_by_library } = found.await?;
+            let Found { name, declaration, initial_value, declared_at, usages, unsure, imports, called_by_library } =
+                found.await?;
             let names = [name.as_str(), "this", "super"];
-            let declared = |place: Option<Place>| {
-                place.into_iter().map(|(path, at)| (PathBuf::from(path), vec![at..at + name.len()])).collect()
+            let declared = |places: Vec<Place>| {
+                by_file(places.into_iter().map(|(path, at)| (path, at..at + name.len())).collect())
             };
-            let mut opened: [Vec<Location>; 4] = Default::default();
-            let places = [declared(declaration), declared(initial_value), usages.0, unsure.0];
+            let mut opened: [Vec<Location>; 6] = Default::default();
+            let [declaration, initial_value] =
+                [declaration, initial_value].map(|place| declared(place.into_iter().collect()));
+            let places = [declaration, initial_value, declared(declared_at), usages.0, unsure.0, imports];
             // Files of the repository open as a library, which can't be changed.
             this.update(cx, |project, cx| {
                 for (path, _) in places.iter().flatten() {
@@ -204,7 +209,7 @@ impl Project {
                     opened.extend(ranges.into_iter().map(|range| Location { buffer: buffer.clone(), range }));
                 }
             }
-            let [declaration, initial_value, used, maybe_used] = opened;
+            let [declaration, initial_value, declared_at, used, maybe_used, imports] = opened;
             let with_kinds = |locations: Vec<Location>, kinds: Vec<UsageKind>| {
                 locations.into_iter().zip(kinds).map(|(location, kind)| Usage { location, kind: Some(kind) }).collect()
             };
@@ -215,6 +220,8 @@ impl Project {
                 initial_value: initial_value.into_iter().next(),
                 called_by_library,
                 declaration: declaration.into_iter().next(),
+                declared_at,
+                imports,
             }))
         })
     }
@@ -299,17 +306,20 @@ fn find(query: &JavaQuery) -> Result<Found> {
         }
         _ => None,
     };
+    let declared_at = declared.iter().map(|(_, (file, at))| (index.files[*file].path.clone(), *at)).collect();
     drop(index);
     let mut usages = Vec::new();
     let mut unsure = Vec::new();
+    let mut imports = Vec::new();
     for found in search(&query.effort, &scan, &targets) {
         usages.extend(found.usages);
         unsure.extend(found.unsure);
+        imports.extend(found.imports);
     }
     unsure.retain(|place| !usages.contains(place));
     let called_by_library = targets.iter().any(|target| target.called_by_library);
-    let (usages, unsure) = (with_kinds(usages), with_kinds(unsure));
-    Ok(Found { name, declaration, initial_value, usages, unsure, called_by_library })
+    let (usages, unsure, imports) = (with_kinds(usages), with_kinds(unsure), by_file(imports));
+    Ok(Found { name, declaration, initial_value, declared_at, usages, unsure, imports, called_by_library })
 }
 
 fn with_kinds(mut places: Vec<(String, Range<usize>, UsageKind)>) -> KindedRanges {
@@ -519,6 +529,8 @@ pub(crate) fn annotations<'t>(
 pub(crate) struct Places {
     pub(crate) usages: Vec<(String, Range<usize>, UsageKind)>,
     pub(crate) unsure: Vec<(String, Range<usize>, UsageKind)>,
+    /// They are no usages.
+    pub(crate) imports: Vec<(String, Range<usize>)>,
 }
 
 /// The syntax doesn't tell a type from a variable in `Name.member`, nor a record's accessor from other methods.
@@ -555,7 +567,7 @@ pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Pl
     let constructors = targets.iter().any(|target| target.kind == SymbolKind::Constructor);
     let mut found: Vec<Places> = targets.iter().map(|_| Places::default()).collect();
     for (path, occurrences) in occurrences(effort, &scan.sources, &files, &names, constructors) {
-        for occurrence in occurrences.into_iter().filter(|occurrence| !occurrence.only_named) {
+        for occurrence in occurrences.into_iter().filter(|it| !it.only_named || it.is_import) {
             let place = (path.clone(), occurrence.range.start);
             for number in &named[occurrence.name] {
                 let target = &targets[*number];
@@ -566,6 +578,10 @@ pub(crate) fn search(effort: &Effort, scan: &Scan, targets: &[Target]) -> Vec<Pl
                 }
                 let place = || (path.clone(), occurrence.range.clone(), kind_for(target.kind, occurrence.kind));
                 match belongs(target.kind, &target.places, &target.arities, occurrence.role, &occurrence.meaning) {
+                    Belongs::Yes | Belongs::Shared if occurrence.is_import => {
+                        found[*number].imports.push((path.clone(), occurrence.range.clone()));
+                    }
+                    _ if occurrence.is_import => {}
                     Belongs::Yes => found[*number].usages.push(place()),
                     Belongs::Maybe | Belongs::Shared => found[*number].unsure.push(place()),
                     Belongs::No => {}
@@ -591,6 +607,8 @@ mod tests {
         usages: Vec<String>,
         unsure: Vec<String>,
         declaration: Option<String>,
+        declared_at: Vec<String>,
+        imports: Vec<String>,
     }
 
     /// Finds the usages of what `^` is in front of.
@@ -614,6 +632,8 @@ mod tests {
             usages: lines(found.usages.0),
             unsure: lines(found.unsure.0),
             declaration: found.declaration.map(|(path, at)| line(&path, at)),
+            declared_at: found.declared_at.iter().map(|(path, at)| line(path, *at)).collect(),
+            imports: lines(found.imports),
         })
     }
 
@@ -662,6 +682,31 @@ mod tests {
         let caret = ("core/src/main/java/core/All.java", "package core;\nclass All { ^Query<String> all; }");
         let (_directory, query) = project_and_repository(&[], &[&LIBRARY[..], &[query, caret]].concat())?;
         assert_eq!(usages_of(&query)?.declaration.as_deref(), Some("Query.java:2"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_imports_and_the_declaration_are_found_but_are_no_usages() -> Result<()> {
+        let tool = "package a;\npublic class ^Tool {\n  Tool() {}\n  public static void run(int n) {}\n  public static void run() {}\n}";
+        let user =
+            "package b;\nimport a.Tool;\nimport static a.Tool.run;\nclass User { Tool tool; void b() { run(1); } }";
+        let star = "package b;\nimport a.*;\nclass Star { Tool tool; }";
+        let files = |tool| {
+            [
+                ("src/main/java/a/Tool.java", tool),
+                ("src/main/java/b/User.java", user),
+                ("src/main/java/b/Star.java", star),
+            ]
+        };
+        let found = usages(&files(tool))?;
+        assert_eq!(found.usages, ["Star.java:3", "User.java:4"]);
+        assert_eq!(found.imports, ["User.java:2", "User.java:3"]);
+        assert_eq!((found.declaration, found.declared_at), (None, vec!["Tool.java:2".to_string()]));
+        // One import names both methods.
+        let method = tool.replace('^', "").replace("run(int", "^run(int");
+        let found = usages(&files(&method))?;
+        assert_eq!((found.usages, found.imports), (vec!["User.java:4".to_string()], vec!["User.java:3".to_string()]));
+        assert!(found.unsure.is_empty());
         Ok(())
     }
 
