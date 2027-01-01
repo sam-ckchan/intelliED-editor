@@ -25,6 +25,7 @@
 - Keep comments minimal and focused on intent or non-obvious behaviour
 - Prefer straightforward code over unnecessary encapsulation and abstraction
 - Format Rust code with `cargo +nightly fmt --all`
+- Whoever adds or changes a shortcut also writes what it does, in plain English, in `crates/settings/src/shortcuts.rs`
 - Fix all warnings reported by `cargo clippy --workspace --all-targets`
 
 # spec

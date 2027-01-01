@@ -1,6 +1,7 @@
 use std::fmt::Display;
 mod built_in_keymap;
 mod keymap;
+mod shortcuts;
 
 use std::fmt;
 
@@ -9,6 +10,9 @@ pub use ::settings_content::*;
 pub use built_in_keymap::keymap as built_in_keymap;
 pub use keymap::KeyBindingSpec;
 pub use keymap::built_in_key_bindings;
+pub use shortcuts::Shortcut;
+pub use shortcuts::ShortcutGroup;
+pub use shortcuts::shortcut_groups;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct WorktreeId(usize);

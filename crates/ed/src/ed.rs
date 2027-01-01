@@ -7,6 +7,7 @@ use ui::utils::TRAFFIC_LIGHT_POSITION;
 mod app_menus;
 pub(crate) mod control_server;
 pub(crate) mod cpu_usage;
+mod keymap_cheatsheet;
 
 pub(crate) mod mac_only_instance;
 
@@ -313,6 +314,7 @@ fn initialize_panels(window: &Window, cx: &Context<Workspace>) -> Task<anyhow::R
 }
 
 fn register_actions(app_state: Arc<AppState>, workspace: &mut Workspace, _: &mut Window, _cx: &mut Context<Workspace>) {
+    keymap_cheatsheet::register(workspace);
     workspace
         .register_action(|_, _: &Minimize, window, _| {
             window.minimize_window();
@@ -725,7 +727,7 @@ fn init_app_appearance(cx: &App) {
 pub fn initialize_keymap(cx: &mut App) {
     let bindings = settings::built_in_key_bindings(cx);
     cx.bind_keys(bindings);
-    let menus = app_menus(cx);
+    let menus = app_menus();
     cx.set_menus(menus);
     cx.set_dock_menu(vec![gpui::MenuItem::action("New Window", workspace::NewWindow)]);
 }

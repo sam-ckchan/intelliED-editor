@@ -3,14 +3,15 @@ use ed_actions::command_palette;
 use ed_actions::git_panel;
 use ed_actions::project_panel;
 use editor::actions;
-use gpui::App;
 use gpui::Menu;
 use gpui::MenuItem;
 use gpui::OsAction;
 use search::buffer_search;
 use terminal_view::terminal_panel;
 
-pub fn app_menus(_cx: &mut App) -> Vec<Menu> {
+use super::keymap_cheatsheet::ShowAllShortcuts;
+
+pub fn app_menus() -> Vec<Menu> {
     let mut view_items = vec![
         MenuItem::action("Zoom In", ed_actions::IncreaseBufferFontSize),
         MenuItem::action("Zoom Out", ed_actions::DecreaseBufferFontSize),
@@ -155,5 +156,41 @@ pub fn app_menus(_cx: &mut App) -> Vec<Menu> {
                 MenuItem::separator(),
             ],
         },
+        Menu {
+            name: "Keymap".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Show All Shortcuts", ShowAllShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("Open File by Name", workspace::ToggleFileFinder::default()),
+                MenuItem::action("Switch to Recent Tab", tab_switcher::Toggle::default()),
+                MenuItem::action("Find in All Files", workspace::DeploySearch::default()),
+                MenuItem::action("Find and Run Any Command", command_palette::Toggle),
+                MenuItem::separator(),
+                MenuItem::action("Go to Declaration or Usages", actions::GoToDefinition::default()),
+                MenuItem::action("Show All Usages", actions::FindAllReferences::default()),
+                MenuItem::action("Show Fixes and Refactorings", actions::ToggleCodeActions::default()),
+                MenuItem::action("Rename Everywhere", actions::Rename),
+                MenuItem::action("Reformat Code", actions::Format),
+                MenuItem::separator(),
+                MenuItem::action("Open Commit Panel", git_panel::ToggleFocus),
+            ],
+        },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keymap_is_right_of_window() {
+        let menus = app_menus();
+        let names = menus.iter().map(|menu| menu.name.as_ref()).collect::<Vec<_>>();
+        assert!(names.ends_with(&["Window", "Keymap"]), "{names:?}");
+        let Some(MenuItem::Action { name, .. }) = menus.last().and_then(|menu| menu.items.first()) else {
+            panic!("the Keymap menu has no entry");
+        };
+        assert_eq!(name.as_ref(), "Show All Shortcuts");
+    }
 }

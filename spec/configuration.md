@@ -184,6 +184,15 @@ migrator, or Vim/Helix mode.
   layout is supported: macOS has no per-layout key-equivalent remapping, so
   shortcuts always bind to the literal key. The keymap, menu bar, and dock menu
   are built once at startup.
+- Keymap > Show All Shortcuts (right of Window in the menu bar, no shortcut of its own) lists what every shortcut does, by
+  group: one plain line, where it works if not everywhere, and the keys as macOS shows them. It is read only, filters by
+  words or by keys (`⇧⌘F`, `cmd shift f`), and closes with Escape. Mouse gestures and double Shift are in the list too.
+  The basics every Mac app has are a folded last group. The menu also holds ten common actions.
+  - The keys come from the built-in keymap; only the lines are written by hand (`settings::shortcuts`). Tests fail when a
+    binding has no line, when a line has no binding left, and when two bindings in the same context have the same keys.
+    Plain arrows, Enter, Tab and Escape, bindings without effect and accepted clashes are listed there by name.
+  - In files, a binding for every text field gives way to a later one for files or for everywhere, so its keys are not
+    shown.
 - Keybindings should be simple single keystrokes. There is no UI for pending
   multi-stroke input (no which-key popup or status bar indicator).
 - Personal bindings are applied last: global `cmd-[`/`cmd-]` navigate backward/
